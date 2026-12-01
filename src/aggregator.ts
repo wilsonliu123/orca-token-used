@@ -6,6 +6,7 @@ import {
   isGenericTerminalTabLabel,
   type JournalIndex
 } from './journal'
+import { isUncPath, resolveBotEntryForPath } from './orca-cli'
 import type { ParsedTurnUsage, SessionTranscriptState, SpawnedSubagentMeta } from './parsers'
 import { type PricingEngine, providerLabelForAgent } from './pricing'
 import type {
@@ -52,6 +53,8 @@ export interface WorkspaceRuntimeContext {
   focusedPath: string | null
   knownWorkspaces?: KnownOrcaWorkspace[]
   liveAgents: OrcaLiveAgentInfo[]
+  /** Cached local workspace path -> Orcabot name (or null manual sentinel) mapping populated asynchronously. */
+  botByWorkspacePath?: ReadonlyMap<string, string | null>
   /** Agents switched off in the plugin settings. */
   disabledAgents?: ReadonlySet<AgentKind>
 }
@@ -87,7 +90,15 @@ const realpathCache = new Map<string, string>()
 
 export function normalizeFsPath(p: string | null | undefined): string | null {
   if (!p) return null
-  const trimmed = p.trim().replace(/[\\/]+$/, '')
+  const rawTrimmed = p.trim()
+  if (!rawTrimmed) return null
+  if (/^[a-zA-Z]:[\\/]+$/.test(rawTrimmed)) {
+    return `${rawTrimmed.slice(0, 2)}${rawTrimmed.includes('\\') ? '\\' : '/'}`
+  }
+  if (isUncPath(rawTrimmed)) {
+    return rawTrimmed.replace(/[\\/]+$/, '') || rawTrimmed
+  }
+  const trimmed = rawTrimmed === '/' ? '/' : rawTrimmed.replace(/[\\/]+$/, '')
   if (!trimmed) return null
   const cached = realpathCache.get(trimmed)
   if (cached) return cached
@@ -115,6 +126,85 @@ export function isSameOrChildWorktreePath(
   if (!sNorm || !wNorm) return false
   if (sNorm === wNorm) return true
   return sNorm.startsWith(wNorm + path.sep)
+}
+
+function resolveWorkspaceBotEntry(
+  workspacePath: string | null | undefined,
+  botByWorkspacePath: ReadonlyMap<string, string | null> | undefined
+): { matched: boolean; botName: string | null } {
+  if (!workspacePath || !botByWorkspacePath || botByWorkspacePath.size === 0) {
+    return { matched: false, botName: null }
+  }
+  const direct = resolveBotEntryForPath(workspacePath, botByWorkspacePath)
+  if (direct.matched) return direct
+  if (isUncPath(workspacePath)) return { matched: false, botName: null }
+  const real = normalizeFsPath(workspacePath)
+  if (real && real !== workspacePath) {
+    return resolveBotEntryForPath(real, botByWorkspacePath)
+  }
+  return { matched: false, botName: null }
+}
+
+function resolveWorkspaceBotName(
+  workspacePath: string | null | undefined,
+  botByWorkspacePath: ReadonlyMap<string, string | null> | undefined
+): string | null {
+  return resolveWorkspaceBotEntry(workspacePath, botByWorkspacePath).botName
+}
+
+interface SessionBotLookupNode {
+  workspacePath: string | null
+  parentSessionKey: string | null
+}
+
+function buildSessionBotLookup(
+  sessions: Iterable<EnrichedSession> | undefined,
+  liveAgents: readonly OrcaLiveAgentInfo[]
+): Map<string, SessionBotLookupNode> {
+  const lookup = new Map<string, SessionBotLookupNode>()
+  if (sessions) {
+    for (const s of sessions) {
+      const key = `${s.state.agent}:${s.state.sessionId}`
+      lookup.set(key, {
+        workspacePath: s.workspacePath,
+        parentSessionKey: parentSessionKey(s.state.agent, s.state.parentSessionId)
+      })
+    }
+  }
+  for (const la of liveAgents) {
+    const key = liveSessionKey(la)
+    if (!key) continue
+    const prev = lookup.get(key)
+    if (!prev) {
+      lookup.set(key, { workspacePath: la.workspacePath ?? null, parentSessionKey: null })
+    } else if (!prev.workspacePath && la.workspacePath) {
+      lookup.set(key, { ...prev, workspacePath: la.workspacePath })
+    }
+  }
+  return lookup
+}
+
+function resolveSessionBotName(
+  sessionKey: string,
+  directPath: string | null | undefined,
+  initialParentKey: string | null | undefined,
+  botByWorkspacePath: ReadonlyMap<string, string | null> | undefined,
+  lookup: ReadonlyMap<string, SessionBotLookupNode>
+): string | null {
+  if (!botByWorkspacePath || botByWorkspacePath.size === 0) return null
+  const direct = resolveWorkspaceBotEntry(directPath, botByWorkspacePath)
+  if (direct.matched) return direct.botName
+  const visited = new Set<string>([sessionKey])
+  let curParent = initialParentKey ?? null
+  while (curParent && !visited.has(curParent)) {
+    visited.add(curParent)
+    const parentNode = lookup.get(curParent)
+    if (!parentNode) break
+    const inherited = resolveWorkspaceBotEntry(parentNode.workspacePath, botByWorkspacePath)
+    if (inherited.matched) return inherited.botName
+    curParent = parentNode.parentSessionKey
+  }
+  return null
 }
 
 interface EnrichedSession {
@@ -827,6 +917,7 @@ export function buildDashboardSnapshot(
         projectName: s.projectName,
         workspaceName: s.workspaceName,
         workspacePath: s.workspacePath,
+        botName: resolveWorkspaceBotName(s.workspacePath, runtime.botByWorkspacePath),
         updatedAt: s.state.updatedAtMs,
         createdAt: s.state.createdAtMs,
         active,
@@ -1359,6 +1450,7 @@ function buildLiveAgentCards(params: {
   const sessionsByKey = new Map<string, EnrichedSession>(sortedByRecent.map((session) =>
     [`${session.state.agent}:${session.state.sessionId}`, session] as const
   ))
+  const sessionBotLookup = buildSessionBotLookup(allSessions ?? userSessions, runtime.liveAgents)
   const liveByKey = indexLiveAgents(runtime.liveAgents)
 
   for (const la of runtime.liveAgents) {
@@ -1406,13 +1498,14 @@ function buildLiveAgentCards(params: {
       )
       const backgroundTasks =
         resolvedState !== 'done' && activeBgTasks.length > 0 ? activeBgTasks : undefined
+      const matchedParentKey = parentSessionKey(
+        matchedSession.state.agent,
+        matchedSession.state.parentSessionId
+      )
       cards.push({
         id: la.terminalId || sKey,
         sessionKey: sKey,
-        parentSessionKey: parentSessionKey(
-          matchedSession.state.agent,
-          matchedSession.state.parentSessionId
-        ),
+        parentSessionKey: matchedParentKey,
         terminalId: la.terminalId,
         agent: matchedSession.state.agent,
         providerLabel: matchedSession.providerLabel,
@@ -1423,6 +1516,13 @@ function buildLiveAgentCards(params: {
         projectName: matchedSession.projectName,
         workspaceName: matchedSession.workspaceName,
         workspacePath: matchedSession.workspacePath,
+        botName: resolveSessionBotName(
+          sKey,
+          matchedSession.workspacePath ?? termWsPath,
+          matchedParentKey,
+          runtime.botByWorkspacePath,
+          sessionBotLookup
+        ),
         updatedAt: Math.max(matchedSession.state.updatedAtMs, la.stateStartedAt || 0),
         tps: liveCardTps(matchedSession.tps, io.liveOutRate),
         sparkline: matchedSession.sparkline,
@@ -1461,6 +1561,7 @@ function buildLiveAgentCards(params: {
         projectName: resolvedWs.projectName,
         workspaceName: resolvedWs.workspaceName,
         workspacePath: termWsPath,
+        botName: resolveWorkspaceBotName(termWsPath, runtime.botByWorkspacePath),
         updatedAt: la.stateStartedAt || now,
         tps: emptyTpsStats(),
         sparkline: [],
@@ -1497,10 +1598,11 @@ function buildLiveAgentCards(params: {
     }
     const io = compute60sIoSeries(s.state.turnsByKey.values(), isWorking, now)
     const backgroundTasks = state !== 'done' && activeBgTasks.length > 0 ? activeBgTasks : undefined
+    const cardParentKey = parentSessionKey(s.state.agent, s.state.parentSessionId)
     cards.push({
       id: sKey,
       sessionKey: sKey,
-      parentSessionKey: parentSessionKey(s.state.agent, s.state.parentSessionId),
+      parentSessionKey: cardParentKey,
       terminalId: null,
       agent: s.state.agent,
       providerLabel: s.providerLabel,
@@ -1511,6 +1613,13 @@ function buildLiveAgentCards(params: {
       projectName: s.projectName,
       workspaceName: s.workspaceName,
       workspacePath: s.workspacePath,
+      botName: resolveSessionBotName(
+        sKey,
+        s.workspacePath,
+        cardParentKey,
+        runtime.botByWorkspacePath,
+        sessionBotLookup
+      ),
       updatedAt: s.state.updatedAtMs,
       tps: liveCardTps(s.tps, io.liveOutRate),
       sparkline: s.sparkline,
@@ -1610,10 +1719,12 @@ export function pollSingleLiveAgent(
   )
   const backgroundTasks = state !== 'done' && activeBgTasks.length > 0 ? activeBgTasks : undefined
   const sKey = `${fallback.state.agent}:${fallback.state.sessionId}`
+  const fallbackParentKey = parentSessionKey(fallback.state.agent, fallback.state.parentSessionId)
+  const fallbackBotLookup = buildSessionBotLookup(enrichedAll, runtime.liveAgents)
   return {
     id: sKey,
     sessionKey: sKey,
-    parentSessionKey: parentSessionKey(fallback.state.agent, fallback.state.parentSessionId),
+    parentSessionKey: fallbackParentKey,
     terminalId: null,
     agent: fallback.state.agent,
     providerLabel: fallback.providerLabel,
@@ -1624,6 +1735,13 @@ export function pollSingleLiveAgent(
     projectName: fallback.projectName,
     workspaceName: fallback.workspaceName,
     workspacePath: fallback.workspacePath,
+    botName: resolveSessionBotName(
+      sKey,
+      fallback.workspacePath,
+      fallbackParentKey,
+      runtime.botByWorkspacePath,
+      fallbackBotLookup
+    ),
     updatedAt: fallback.state.updatedAtMs,
     tps: liveCardTps(fallback.tps, io.liveOutRate),
     sparkline: fallback.sparkline,

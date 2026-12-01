@@ -30,6 +30,10 @@ export interface UiMessages {
   raceThinking: (count: number) => string
   raceWaiting: (count: number) => string
   raceSubagentsShort: (count: number) => string
+  raceFilterAll: string
+  raceFilterManual: string
+  raceManualWorkspace: string
+  raceFilterAriaLabel: string
   subagentsHeader: string
   backgroundTasksHeader: string
   reasoningLabel: string
@@ -154,6 +158,10 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     raceThinking: (count) => `${count} 思考中`,
     raceWaiting: (count) => `${count} 等待中`,
     raceSubagentsShort: (count) => `${count} 子任務`,
+    raceFilterAll: '全部',
+    raceFilterManual: '手動',
+    raceManualWorkspace: '手動工作區',
+    raceFilterAriaLabel: '依 Orcabot 篩選活躍工作階段',
     subagentsHeader: 'Subagent 工作階段',
     backgroundTasksHeader: '背景任務',
     reasoningLabel: '推理等級',
@@ -286,6 +294,10 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     raceThinking: (count) => `${count} 思考中`,
     raceWaiting: (count) => `${count} 等待中`,
     raceSubagentsShort: (count) => `${count} 子任务`,
+    raceFilterAll: '全部',
+    raceFilterManual: '手动',
+    raceManualWorkspace: '手动工作区',
+    raceFilterAriaLabel: '按 Orcabot 筛选活跃会话',
     subagentsHeader: 'Subagent 会话',
     backgroundTasksHeader: '后台任务',
     reasoningLabel: '推理等级',
@@ -418,6 +430,10 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     raceThinking: (count) => `${count} thinking`,
     raceWaiting: (count) => `${count} waiting`,
     raceSubagentsShort: (count) => `${count} sub`,
+    raceFilterAll: 'All',
+    raceFilterManual: 'Manual',
+    raceManualWorkspace: 'Manual workspace',
+    raceFilterAriaLabel: 'Filter active sessions by Orcabot',
     subagentsHeader: 'SUBAGENT SESSIONS',
     backgroundTasksHeader: 'BACKGROUND TASKS',
     reasoningLabel: 'REASONING',
@@ -550,6 +566,10 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     raceThinking: (count) => `${count} 思考中`,
     raceWaiting: (count) => `${count} 待機中`,
     raceSubagentsShort: (count) => `サブ ${count}`,
+    raceFilterAll: 'すべて',
+    raceFilterManual: '手動',
+    raceManualWorkspace: '手動ワークスペース',
+    raceFilterAriaLabel: 'Orcabot でアクティブセッションを絞り込み',
     subagentsHeader: 'サブエージェント セッション',
     backgroundTasksHeader: 'バックグラウンドタスク',
     reasoningLabel: '推論レベル',
@@ -682,6 +702,10 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     raceThinking: (count) => `${count} 생각 중`,
     raceWaiting: (count) => `${count} 대기 중`,
     raceSubagentsShort: (count) => `서브 ${count}`,
+    raceFilterAll: '전체',
+    raceFilterManual: '수동',
+    raceManualWorkspace: '수동 워크스페이스',
+    raceFilterAriaLabel: 'Orcabot별 활성 세션 필터',
     subagentsHeader: '서브에이전트 세션',
     backgroundTasksHeader: '백그라운드 작업',
     reasoningLabel: '추론 레벨',
@@ -814,6 +838,10 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     raceThinking: (count) => `${count} přemýšlí`,
     raceWaiting: (count) => `${count} čeká`,
     raceSubagentsShort: (count) => `${count} sub`,
+    raceFilterAll: 'Vše',
+    raceFilterManual: 'Ruční',
+    raceManualWorkspace: 'Ruční pracovní prostor',
+    raceFilterAriaLabel: 'Filtrovat aktivní relace podle Orcabota',
     subagentsHeader: 'RELACE SUBAGENTŮ',
     backgroundTasksHeader: 'ÚLOHY NA POZADÍ',
     reasoningLabel: 'ÚROVEŇ ODVOZOVÁNÍ',
