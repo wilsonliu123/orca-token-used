@@ -344,19 +344,25 @@ function decodeFileUriOrPath(raw: unknown): string | null {
   return cleaned.length > 0 ? cleaned : null
 }
 
-function normalizePathForMatch(p: string): string {
+function normalizePathForMatch(p: string, cache?: Map<string, string>): string {
   const trimmed = p.trim().replace(/[\\/]+$/, '')
   if (!trimmed) return ''
+  const cached = cache?.get(trimmed)
+  if (cached !== undefined) return cached
+  let normalized: string
   try {
-    return fs.realpathSync.native(trimmed)
+    normalized = fs.realpathSync.native(trimmed)
   } catch {
-    return path.resolve(trimmed)
+    normalized = path.resolve(trimmed)
   }
+  cache?.set(trimmed, normalized)
+  return normalized
 }
 
 function decodeWorkspaceUris(
   rawUris: unknown,
-  preferredNormPaths: Set<string>
+  preferredNormPaths: Set<string>,
+  normCache?: Map<string, string>
 ): { primary: string | null; all: string[] } {
   const candidates: string[] = []
   if (Array.isArray(rawUris)) {
@@ -396,7 +402,7 @@ function decodeWorkspaceUris(
   if (candidates.length === 0) return { primary: null, all: [] }
   if (preferredNormPaths.size > 0 && candidates.length > 1) {
     for (const c of candidates) {
-      const cNorm = normalizePathForMatch(c)
+      const cNorm = normalizePathForMatch(c, normCache)
       for (const pref of preferredNormPaths) {
         if (cNorm === pref || cNorm.startsWith(pref + path.sep)) {
           return { primary: c, all: candidates }
@@ -451,7 +457,8 @@ function collectAntigravityDataDirs(
 function readAntigravityMetadata(
   agDirs: string[],
   DatabaseCtor: SqliteDbConstructor | null,
-  preferredNormPaths: Set<string>
+  preferredNormPaths: Set<string>,
+  normCache?: Map<string, string>
 ): {
   summaries: Map<string, AntigravityConversationSummaryMeta>
   historyByConvId: Map<string, string>
@@ -517,7 +524,7 @@ function readAntigravityMetadata(
 
           const cleanTitle = cleanConversationTitle(r.title)
           const cleanedAgentName = cleanAgentName(r.agent_name)
-          const decoded = decodeWorkspaceUris(r.workspace_uris, preferredNormPaths)
+          const decoded = decodeWorkspaceUris(r.workspace_uris, preferredNormPaths, normCache)
           const rowUpdatedMs = parseJournalTimestampMs(r.last_modified_time ?? r.updated_at)
           const parentCol =
             typeof r.parent_conversation_id === 'string' ? r.parent_conversation_id.trim() : ''
@@ -552,7 +559,7 @@ function readAntigravityMetadata(
               : existing.workspacePath || decoded.primary
             if (preferredNormPaths.size > 0 && mergedPaths.length > 1) {
               for (const mp of mergedPaths) {
-                const mpNorm = normalizePathForMatch(mp)
+                const mpNorm = normalizePathForMatch(mp, normCache)
                 if (
                   Array.from(preferredNormPaths).some(
                     (pref) => mpNorm === pref || mpNorm.startsWith(pref + path.sep)
@@ -696,9 +703,10 @@ export function readOrcaJournalIndex(
     accountHomes.set(agent, new Set([home]))
   }
 
+  const normCache = new Map<string, string>()
   const preferredNormPaths = new Set<string>()
   for (const kp of extraKnownPaths ?? []) {
-    if (kp) preferredNormPaths.add(normalizePathForMatch(kp))
+    if (kp) preferredNormPaths.add(normalizePathForMatch(kp, normCache))
   }
   preferredNormPaths.delete('')
 
@@ -711,7 +719,8 @@ export function readOrcaJournalIndex(
     : readAntigravityMetadata(
         collectAntigravityDataDirs(homeDir, orcaDirs),
         loadSqliteConstructor(),
-        preferredNormPaths
+        preferredNormPaths,
+        normCache
       )
   return {
     byNativeId: new Map(),

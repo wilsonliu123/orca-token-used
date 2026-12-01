@@ -206,12 +206,14 @@ export class PricingEngine {
   private lastError: string | null = null
   private fetchImpl: typeof fetch
   private activeControllers = new Set<AbortController>()
+  private aborted = false
 
   constructor(fetchImpl: typeof fetch = globalThis.fetch) {
     this.fetchImpl = fetchImpl
   }
 
   abortInFlight(): void {
+    this.aborted = true
     for (const c of this.activeControllers) {
       try {
         c.abort()
@@ -274,33 +276,40 @@ export class PricingEngine {
   }
 
   async syncOnline(timeoutMs = 5000): Promise<PricingStatus> {
+    this.aborted = false
     const merged: Record<string, ModelRatePerMillion> = { ...BUILTIN_MODEL_RATES }
     let fetchedAny = false
     const errors: string[] = []
 
     // 1. OpenRouter (live market/official rates)
-    try {
-      const orData = await this.fetchJson('https://openrouter.ai/api/v1/models', timeoutMs)
-      const parsed = parseOpenRouterPayload(orData)
-      if (Object.keys(parsed).length > 0) {
-        Object.assign(merged, parsed)
-        fetchedAny = true
+    if (!this.aborted) {
+      try {
+        const orData = await this.fetchJson('https://openrouter.ai/api/v1/models', timeoutMs)
+        const parsed = parseOpenRouterPayload(orData)
+        if (Object.keys(parsed).length > 0) {
+          Object.assign(merged, parsed)
+          fetchedAny = true
+        }
+      } catch (err) {
+        errors.push(`openrouter: ${err instanceof Error ? err.message : String(err)}`)
       }
-    } catch (err) {
-      errors.push(`openrouter: ${err instanceof Error ? err.message : String(err)}`)
     }
 
     // 2. models.dev (structured official provider rates including cache_read & cache_write)
-    try {
-      const mdData = await this.fetchJson('https://models.dev/api.json', timeoutMs)
-      const parsed = parseModelsDevPayload(mdData)
-      if (Object.keys(parsed).length > 0) {
-        Object.assign(merged, parsed)
-        fetchedAny = true
+    if (!this.aborted) {
+      try {
+        const mdData = await this.fetchJson('https://models.dev/api.json', timeoutMs)
+        const parsed = parseModelsDevPayload(mdData)
+        if (Object.keys(parsed).length > 0) {
+          Object.assign(merged, parsed)
+          fetchedAny = true
+        }
+      } catch (err) {
+        errors.push(`models.dev: ${err instanceof Error ? err.message : String(err)}`)
       }
-    } catch (err) {
-      errors.push(`models.dev: ${err instanceof Error ? err.message : String(err)}`)
     }
+
+    if (this.aborted) return this.getStatus()
 
     // Propagate latest flagship rates to CLI-internal codenames if not explicitly listed online
     this.applyCliAliasPropagation(merged)

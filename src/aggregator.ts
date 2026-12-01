@@ -399,24 +399,36 @@ function enrichSessions(
   const homeNorm = normalizeFsPath(os.homedir())
   const spawnedSubagentIndex = indexSpawnedSubagents(parentContextSessions)
 
-  // Deduplicate by `${agent}:${sessionId}` so archived or multi-home copies never double-count
-  const dedupedStates = new Map<string, SessionTranscriptState>()
+  // Deduplicate by `${agent}:${sessionId}` so archived or multi-home copies never double-count.
+  // Compare total tokens first (then lastSizeBytes / turnsByKey.size / updatedAtMs) so compacted
+  // >7d archives (which have 1 summary turn per day) are never beaten by smaller partial copies.
+  const sessionTokenTotal = (st: SessionTranscriptState): number => {
+    let total = 0
+    for (const t of st.turnsByKey.values()) total += t.total
+    return total
+  }
+  const dedupedStates = new Map<string, { state: SessionTranscriptState; totalTokens: number }>()
   for (const st of sessions) {
     if (st.isInternalHelper) continue
     const key = `${st.agent}:${st.sessionId}`
+    const totalTokens = sessionTokenTotal(st)
     const prev = dedupedStates.get(key)
     if (
       !prev ||
-      st.turnsByKey.size > prev.turnsByKey.size ||
-      (st.turnsByKey.size === prev.turnsByKey.size && st.updatedAtMs > prev.updatedAtMs)
+      totalTokens > prev.totalTokens ||
+      (totalTokens === prev.totalTokens &&
+        (st.lastSizeBytes > prev.state.lastSizeBytes ||
+          (st.lastSizeBytes === prev.state.lastSizeBytes &&
+            (st.turnsByKey.size > prev.state.turnsByKey.size ||
+              (st.turnsByKey.size === prev.state.turnsByKey.size && st.updatedAtMs > prev.state.updatedAtMs)))))
     ) {
-      dedupedStates.set(key, st)
+      dedupedStates.set(key, { state: st, totalTokens })
     }
   }
 
   const out: EnrichedSession[] = []
 
-  for (const st of dedupedStates.values()) {
+  for (const { state: st } of dedupedStates.values()) {
     const jMeta = sessionMetadata(journal, st)
     const liveAgent = liveBySessionKey.get(`${st.agent}:${st.sessionId}`)
     const workspacePath = liveAgent?.workspacePath || jMeta?.workspacePath || st.cwd || null
