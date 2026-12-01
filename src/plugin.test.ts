@@ -3,11 +3,13 @@ import { createRequire } from 'node:module'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { assert, describe, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import {
   buildDashboardSnapshot,
   compute60sIoSeries,
   isSameOrChildWorktreePath,
+  normalizeFsPath,
   pollSingleLiveAgent,
   resolveSessionRunState,
   withoutDisabledLiveAgents
@@ -18,12 +20,17 @@ import {
   normalizeConfiguredModelSlug
 } from './journal'
 import {
+  captureFocusAnchor,
   computeCacheHitPercent,
   escapeHtml,
   formatProjectWorktreeLabel,
+  patchLiveDetailBotSlot,
+  reconcileSpotlightAfterRender,
   renderDashboardShellHtml,
   renderIoWaveformSvg,
   renderLiveAgentDetailHtml,
+  resolveLiveEscapeAction,
+  restoreFocusAnchor,
   updateBgElapsedNodes
 } from './panel/app'
 import {
@@ -6980,9 +6987,9 @@ describe('Live Race Orcabot Attribution & Style A1 v2 Regressions', () => {
     assert.equal(parseOrcaWorktreeBots({ ok: false }).size, 0)
   })
 
-  test('worker bot-ownership resolver is strictly non-blocking, honors 60s TTL, aborts cleanly on deactivate, and never touches private Orca bot files', async () => {
+  test('worker bot-ownership resolver is strictly non-blocking, uses --limit 500 without --since, honors 60s TTL, preserves cache on { ok: false }, invalidates on workspace.removed, aborts cleanly on deactivate, and never touches private Orca bot files', async () => {
     // 1) Static compliance check: ZERO references to ~/.orca/bots, bot.json, or avatar.png anywhere in src/ (excluding tests)
-    const srcDir = path.resolve(path.dirname(new URL(import.meta.url).pathname))
+    const srcDir = path.dirname(fileURLToPath(import.meta.url))
     const collectSourceFiles = (dir: string): string[] => {
       const out: string[] = []
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -7003,6 +7010,18 @@ describe('Live Race Orcabot Attribution & Style A1 v2 Regressions', () => {
         `Forbidden private Orca bot reference found in ${filePath}`
       )
     }
+
+    // Verify CLI arguments use --limit 500 and NEVER --since (prevents 15s cross-server federation fanout)
+    assert.deepEqual([...workerModule.WORKTREE_PS_ARGS], [
+      'worktree',
+      'ps',
+      '--environment',
+      'local',
+      '--limit',
+      '500',
+      '--json'
+    ])
+    assert.equal(workerModule.WORKTREE_PS_ARGS.includes('--since' as never), false)
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-bot-worker-'))
     const orcaDir = path.join(tmpDir, 'orca-data')
@@ -7027,43 +7046,35 @@ describe('Live Race Orcabot Attribution & Style A1 v2 Regressions', () => {
       'utf8'
     )
 
-    const createCliStub = (name: string, jsBody: string): string => {
-      const jsPath = path.join(tmpDir, `${name}.cjs`)
-      fs.writeFileSync(jsPath, jsBody, 'utf8')
-      if (process.platform === 'win32') {
-        const cmdPath = path.join(tmpDir, `${name}.cmd`)
-        fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${jsPath}" %*\r\n`, 'utf8')
-        return cmdPath
-      }
-      const shPath = path.join(tmpDir, `${name}.sh`)
-      fs.writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${jsPath}" "$@"\n`, 'utf8')
-      fs.chmodSync(shPath, 0o755)
-      return shPath
-    }
-
     const prevHome = process.env.TOKEN_PULSE_HOME_DIR
     const prevOrca = process.env.TOKEN_PULSE_ORCA_DATA_DIR
     const prevBin = process.env.ORCA_BIN
     process.env.TOKEN_PULSE_HOME_DIR = tmpDir
     process.env.TOKEN_PULSE_ORCA_DATA_DIR = orcaDir
+    process.env.ORCA_BIN = '/nonexistent/orca-for-tests'
 
     try {
-      // 2) Slow CLI stub (sleeps 4000ms): activate(), dashboard.get, agent.livePoll, workspace.changed must NOT block,
-      //    and deactivate() must abort the in-flight CLI quickly with zero refusals.
-      const slowMarker = path.join(tmpDir, 'slow-started.txt')
-      const slowCli = createCliStub(
-        'slow-orca',
-        `const fs = require('node:fs');
-         if (process.argv[2] === 'worktree' && process.argv[3] === 'ps') {
-           fs.appendFileSync(${JSON.stringify(slowMarker)}, 'started\\n');
-           setTimeout(() => {
-             process.stdout.write(JSON.stringify({ ok: true, result: { worktrees: [] } }));
-           }, 4000);
-         } else {
-           process.stdout.write(JSON.stringify({ ok: true, result: { visualLayouts: [] } }));
-         }`
-      )
-      process.env.ORCA_BIN = slowCli
+      // 2) Slow runner (4000ms): activate(), dashboard.get, agent.livePoll, workspace.changed must NOT block,
+      //    and deactivate() must deterministically abort the started in-flight lookup with zero refusals (cross-platform).
+      let slowStarted = false
+      let slowAborted = false
+      let observedArgs: readonly string[] = []
+      workerModule.setWorktreePsRunnerForTests((args, signal) => {
+        slowStarted = true
+        observedArgs = args
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => resolve({ ok: true, result: { worktrees: [] } }), 4000)
+          signal.addEventListener(
+            'abort',
+            () => {
+              slowAborted = true
+              clearTimeout(timer)
+              reject(new Error('aborted'))
+            },
+            { once: true }
+          )
+        })
+      })
 
       const slowHost = mockHost({
         settings: { pricingSyncHours: 6, livePollSeconds: 10 },
@@ -7093,15 +7104,13 @@ describe('Live Race Orcabot Attribution & Style A1 v2 Regressions', () => {
         assert.ok(hotPathMs < 1500, `Hot paths must not block on slow worktree ps (took ${hotPathMs}ms)`)
         assert.ok(snap.live.agents.some((a) => a.sessionKey === 'claude:bot-live-sess'))
         assert.equal(polled.agent?.sessionKey, 'claude:bot-live-sess')
+        assert.equal(slowStarted, true, 'Slow worktree ps runner must have actually started before deactivate()')
+        assert.deepEqual([...observedArgs], [...workerModule.WORKTREE_PS_ARGS])
 
-        // Wait briefly to ensure slow worktree ps is in-flight, then deactivate and assert fast abort + zero refusals
-        const waitDeadline = Date.now() + 800
-        while (!fs.existsSync(slowMarker) && Date.now() < waitDeadline) {
-          await new Promise((r) => setTimeout(r, 15))
-        }
         const tDeact = Date.now()
         await slowWorker.deactivate()
         const deactMs = Date.now() - tDeact
+        assert.equal(slowAborted, true, 'deactivate() must abort the in-flight worktree ps AbortSignal')
         assert.ok(deactMs < 1500, `deactivate() must abort in-flight worktree ps quickly (took ${deactMs}ms)`)
         assert.deepEqual(slowWorker.refusals, [])
       } catch (err) {
@@ -7109,28 +7118,24 @@ describe('Live Race Orcabot Attribution & Style A1 v2 Regressions', () => {
         throw err
       }
 
-      // 3) Fast CLI stub: populates botName asynchronously, honors 60s TTL cache (no redundant calls),
-      //    and refreshes when an unknown local workspace appears via workspace.created.
-      const callLog = path.join(tmpDir, 'calls.log')
-      const fastCli = createCliStub(
-        'fast-orca',
-        `const fs = require('node:fs');
-         if (process.argv[2] === 'worktree' && process.argv[3] === 'ps') {
-           fs.appendFileSync(${JSON.stringify(callLog)}, 'ps\\n');
-           process.stdout.write(JSON.stringify({
-             ok: true,
-             result: {
-               worktrees: [
-                 { path: ${JSON.stringify(wt1)}, bot: '插件开发者', hostId: 'local', workspaceKind: 'git' },
-                 { path: ${JSON.stringify(wt2)}, bot: 'Evaluator', hostId: 'local', workspaceKind: 'git' }
-               ]
-             }
-           }));
-         } else {
-           process.stdout.write(JSON.stringify({ ok: true, result: { visualLayouts: [] } }));
-         }`
-      )
-      process.env.ORCA_BIN = fastCli
+      // 3) Fast runner: populates botName asynchronously, honors 60s TTL cache, preserves cache on { ok: false },
+      //    invalidates removed workspace path on workspace.removed, and refreshes on workspace.created.
+      let callCount = 0
+      let nextPayload: unknown = {
+        ok: true,
+        result: {
+          worktrees: [
+            { path: wt1, bot: '插件开发者', hostId: 'local', workspaceKind: 'git' },
+            { path: wt2, bot: 'Evaluator', hostId: 'local', workspaceKind: 'git' },
+            { path: String.raw`\\wsl.localhost\Ubuntu\home\dev\repo`, bot: 'WslShouldBeIgnored', hostId: 'local', workspaceKind: 'git' }
+          ]
+        }
+      }
+      workerModule.setWorktreePsRunnerForTests(async (args) => {
+        callCount++
+        assert.deepEqual([...args], [...workerModule.WORKTREE_PS_ARGS])
+        return nextPayload
+      })
 
       let includeWt2 = false
       const fastHost = mockHost({
@@ -7162,7 +7167,7 @@ describe('Live Race Orcabot Attribution & Style A1 v2 Regressions', () => {
           Date.now() < deadline &&
           snap.live.agents.find((a) => a.sessionKey === 'claude:bot-live-sess')?.botName !== '插件开发者'
         ) {
-          await new Promise((r) => setTimeout(r, 25))
+          await new Promise((r) => setTimeout(r, 20))
           snap = await fastWorker.request('dashboard.get', { forceScan: false })
         }
         assert.equal(
@@ -7177,30 +7182,58 @@ describe('Live Race Orcabot Attribution & Style A1 v2 Regressions', () => {
         await fastWorker.emit('workspace.changed', {
           context: { workspaceId: 'ws-1', branch: 'main', displayName: 'wt1', terminals: [] }
         })
-        await new Promise((r) => setTimeout(r, 60))
-        const callsBeforeNewWs = fs.readFileSync(callLog, 'utf8').trim().split('\n').filter(Boolean).length
-        assert.equal(callsBeforeNewWs, 1, '60s TTL cache must avoid redundant worktree ps CLI calls')
+        await new Promise((r) => setTimeout(r, 40))
+        assert.equal(callCount, 1, '60s TTL cache must avoid redundant worktree ps CLI calls')
 
-        // Adding a new unknown local workspace triggers a background refresh
+        // Transient { ok: false } response during workspace.created MUST preserve existing valid botByWorkspacePath!
         includeWt2 = true
+        nextPayload = { ok: false, error: 'temporary host hiccup' }
         await fastWorker.emit('workspace.created', {
           workspaceId: 'ws-2',
           kind: 'worktree',
           path: wt2,
           branch: 'feat'
         })
-        const refreshDeadline = Date.now() + 2000
-        let callsAfterNewWs = callsBeforeNewWs
-        while (Date.now() < refreshDeadline && callsAfterNewWs < 2) {
-          await new Promise((r) => setTimeout(r, 25))
-          callsAfterNewWs = fs.readFileSync(callLog, 'utf8').trim().split('\n').filter(Boolean).length
+        await new Promise((r) => setTimeout(r, 60))
+        assert.equal(callCount, 2, 'workspace.created must trigger background refresh')
+        const afterTransientErr = await fastWorker.request('agent.livePoll', { sessionKey: 'claude:bot-live-sess' })
+        assert.equal(
+          afterTransientErr.agent?.botName,
+          '插件开发者',
+          '{ ok: false } response must preserve existing valid bot ownership cache'
+        )
+
+        // Removing ws-2 clears its path from seenLocalWorkspacePaths so recreating/reappearing triggers refresh
+        includeWt2 = false
+        await fastWorker.emit('workspace.removed', {
+          workspaceId: 'ws-2',
+          kind: 'worktree',
+          path: wt2
+        })
+        nextPayload = {
+          ok: true,
+          result: {
+            worktrees: [
+              { path: wt1, bot: '插件开发者', hostId: 'local', workspaceKind: 'git' },
+              { path: wt2, bot: 'EvaluatorV2', hostId: 'local', workspaceKind: 'git' }
+            ]
+          }
         }
-        assert.equal(callsAfterNewWs, 2, 'Unknown local workspace must trigger background bot-ownership refresh')
+        includeWt2 = true
+        await fastWorker.emit('workspace.changed', {
+          context: { workspaceId: 'ws-1', branch: 'main', displayName: 'wt1', terminals: [] }
+        })
+        const refreshDeadline = Date.now() + 2000
+        while (Date.now() < refreshDeadline && callCount < 3) {
+          await new Promise((r) => setTimeout(r, 20))
+        }
+        assert.equal(callCount, 3, 'Reappearing path after workspace.removed must trigger fresh bot-ownership lookup')
         assert.deepEqual(fastWorker.refusals, [])
       } finally {
         await fastWorker.deactivate()
       }
     } finally {
+      workerModule.setWorktreePsRunnerForTests(null)
       if (prevHome === undefined) delete process.env.TOKEN_PULSE_HOME_DIR
       else process.env.TOKEN_PULSE_HOME_DIR = prevHome
       if (prevOrca === undefined) delete process.env.TOKEN_PULSE_ORCA_DATA_DIR
@@ -7319,5 +7352,263 @@ describe('Live Race Orcabot Attribution & Style A1 v2 Regressions', () => {
     assert.ok(!xssHtml.includes('onerror=alert(1)>'))
     assert.ok(xssHtml.includes('&quot;&gt;&lt;img src=x onerror=alert(1)&gt;'))
     assert.ok(!xssHtml.includes('data-bot-filter-kind="manual"'), 'Manual chip must be omitted when all active sessions belong to bots')
+
+    // 5) Round 2 UI fixes: .tp-race-runner carries tp-bot-tone-N (I-10), narrow-sidebar <=36/>=64 tooltip alignment (I-12),
+    //    pinnedTipSessionKey adds tp-race-tip-instant (I-4), and done-parent active subagent promotes under filter (I-11)
+    const xssTone = getBotToneIndex(xssBot)
+    assert.ok(xssHtml.includes(`class="tp-race-runner tp-race-train tp-race-sprinting tp-bot-tone-${xssTone}"`))
+    const pinnedHtml = renderDashboardShellHtml({
+      snap,
+      tab: 'live',
+      scope: 'all',
+      locale: 'en',
+      pinnedTipSessionKey: 'claude:xss-bot',
+      nowMs: now
+    })
+    assert.ok(pinnedHtml.includes('tp-race-tip-instant'))
+    assert.ok(pinnedHtml.includes('tp-race-tip-right'), 'Right-side runner at >=64% must use tp-race-tip-right')
+
+    const leftRunner = makeLive('claude:left-bot', 'Slow left runner', 1, 'LeftBot', 'wt-l')
+    snap.live.agents = [leftRunner]
+    const leftHtml = renderDashboardShellHtml({ snap, tab: 'live', scope: 'all', locale: 'en', nowMs: now })
+    assert.ok(leftHtml.includes('tp-race-tip-left'), 'Runner at <=36% must use tp-race-tip-left')
+
+    // I-11: done parent with null botName + active child subagent with ChildBot -> filtering by ChildBot promotes child
+    const doneParent = makeLive('claude:done-parent', 'Finished parent', 0, null, 'main', 'done')
+    const activeChild: DashboardSnapshot['live']['agents'][number] = {
+      ...makeLive('claude:active-child', 'Working child', 55, 'ChildBot', 'child-wt', 'working'),
+      parentSessionKey: 'claude:done-parent'
+    }
+    snap.live.agents = [doneParent]
+    snap.live.subagents = [activeChild]
+    const promotedHtml = renderDashboardShellHtml({
+      snap,
+      tab: 'live',
+      scope: 'all',
+      locale: 'en',
+      liveBotFilter: { kind: 'bot', botName: 'ChildBot' },
+      nowMs: now
+    })
+    assert.ok(promotedHtml.includes('data-live-agent-key="claude:active-child"'), 'Active child under excluded done parent must be promoted when filtered by its botName')
+    assert.ok(!promotedHtml.includes('data-live-agent-key="claude:done-parent"'))
+  })
+
+  test('Round 2 regressions: subagent botName inheritance with cycle guard (I-7), Windows C:\\ root (I-8), detail bot slot patch (I-5), focus/spotlight reconciliation and document Escape (I-3, I-4)', () => {
+    const now = Date.now()
+    // I-8: normalizeFsPath preserves Windows drive root trailing slash
+    assert.equal(normalizeFsPath('C:\\'), 'C:\\')
+    assert.equal(normalizeFsPath('C:/'), 'C:/')
+    assert.equal(normalizeFsPath('\\\\wsl.localhost\\Ubuntu\\home\\dev\\'), '\\\\wsl.localhost\\Ubuntu\\home\\dev')
+
+    // I-7: subagent without cwd inherits botName from parent (and handles cycles safely)
+    const pricing = new PricingEngine()
+    const parentSt = createEmptySessionState('parent-1', 'claude', '/tmp/p1.jsonl')
+    parentSt.cwd = '/repo/bot-wt'
+    parentSt.updatedAtMs = now - 500
+    parentSt.lastEventState = 'working'
+    parentSt.turnsByKey.set('t1', {
+      turnKey: 't1',
+      timestampMs: now - 500,
+      input: 100,
+      output: 50,
+      reasoning: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total: 150,
+      durationSec: 1,
+      tps: 50,
+      model: 'claude-sonnet-4-6',
+      explicitCostUsd: null
+    })
+
+    const childSt = createEmptySessionState('child-1', 'claude', '/tmp/c1.jsonl')
+    childSt.isSubagent = true
+    childSt.parentSessionId = 'parent-1'
+    childSt.cwd = null
+    childSt.updatedAtMs = now - 300
+    childSt.lastEventState = 'working'
+    childSt.turnsByKey.set('t2', {
+      turnKey: 't2',
+      timestampMs: now - 300,
+      input: 80,
+      output: 40,
+      reasoning: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      total: 120,
+      durationSec: 1,
+      tps: 40,
+      model: 'claude-sonnet-4-6',
+      explicitCostUsd: null
+    })
+
+    const cycA = createEmptySessionState('cyc-a', 'claude', '/tmp/ca.jsonl')
+    cycA.isSubagent = true
+    cycA.parentSessionId = 'cyc-b'
+    cycA.updatedAtMs = now - 200
+    cycA.lastEventState = 'working'
+    cycA.turnsByKey.set('ta', { ...childSt.turnsByKey.get('t2')!, turnKey: 'ta' })
+
+    const cycB = createEmptySessionState('cyc-b', 'claude', '/tmp/cb.jsonl')
+    cycB.isSubagent = true
+    cycB.parentSessionId = 'cyc-a'
+    cycB.updatedAtMs = now - 200
+    cycB.lastEventState = 'working'
+    cycB.turnsByKey.set('tb', { ...childSt.turnsByKey.get('t2')!, turnKey: 'tb' })
+
+    const botMap = new Map<string, string | null>([
+      ['/repo/bot-wt', 'ParentBot'],
+      ['/repo/bot-wt/.worktrees/manual', null]
+    ])
+    const snap = buildDashboardSnapshot(
+      [parentSt, childSt, cycA, cycB],
+      createTestJournalIndex(),
+      pricing,
+      {
+        focusedId: null,
+        focusedProject: null,
+        focusedName: null,
+        focusedBranch: null,
+        focusedPath: null,
+        liveAgents: [],
+        botByWorkspacePath: botMap
+      },
+      now
+    )
+    const childCard = snap.live.subagents.find((c) => c.sessionKey === 'claude:child-1')
+    assert.equal(childCard?.botName, 'ParentBot', 'Subagent with null cwd must inherit parent botName')
+    const cycCard = snap.live.subagents.find((c) => c.sessionKey === 'claude:cyc-a')
+    assert.equal(cycCard?.botName, null, 'Cyclic parent chain must terminate cleanly with null botName')
+
+    // I-5: Detail view renders dedicated bot slot and patchLiveDetailBotSlot updates it in-place
+    const detailHtml = renderLiveAgentDetailHtml(
+      {
+        ...snap.live.agents[0],
+        botName: null
+      },
+      getMessages('en'),
+      now
+    )
+    assert.ok(detailHtml.includes('data-io-bot-slot'))
+    assert.ok(detailHtml.includes('data-io-bot-name=""'))
+
+    const fakeSlot = {
+      dataset: { ioBotName: '' } as Record<string, string>,
+      innerHTML: ''
+    }
+    const fakeRoot = {
+      querySelector: (sel: string) => (sel === '[data-io-bot-slot]' ? fakeSlot : null)
+    } as unknown as ParentNode
+    assert.equal(patchLiveDetailBotSlot(fakeRoot, null), false)
+    assert.equal(patchLiveDetailBotSlot(fakeRoot, '插件开发者'), true)
+    assert.equal(fakeSlot.dataset.ioBotName, '插件开发者')
+    assert.ok(fakeSlot.innerHTML.includes('tp-bot-pill'))
+    assert.ok(fakeSlot.innerHTML.includes('插件开发者'))
+    assert.equal(patchLiveDetailBotSlot(fakeRoot, '插件开发者'), false)
+    assert.equal(patchLiveDetailBotSlot(fakeRoot, '"><img src=x onerror=alert(1)>'), true)
+    assert.ok(!fakeSlot.innerHTML.includes('<img'))
+    assert.equal(patchLiveDetailBotSlot(fakeRoot, null), true)
+    assert.equal(fakeSlot.innerHTML, '')
+
+    // I-3 & I-4: Document-level Escape actions, focus anchor capture/restore, and post-render spotlight reconciliation
+    assert.equal(
+      resolveLiveEscapeAction({
+        key: 'Escape',
+        currentTab: 'live',
+        selectedLiveAgentKey: null,
+        activeBotFilter: { kind: 'bot', botName: 'ParentBot' },
+        hoveredSpotlight: null
+      }),
+      'reset-filter'
+    )
+    assert.equal(
+      resolveLiveEscapeAction({
+        key: 'Escape',
+        currentTab: 'live',
+        selectedLiveAgentKey: null,
+        activeBotFilter: { kind: 'all' },
+        hoveredSpotlight: { kind: 'session', sessionKey: 'claude:parent-1' }
+      }),
+      'clear-spotlight'
+    )
+    assert.equal(
+      resolveLiveEscapeAction({
+        key: 'Escape',
+        currentTab: 'live',
+        selectedLiveAgentKey: 'claude:parent-1',
+        activeBotFilter: { kind: 'bot', botName: 'ParentBot' },
+        hoveredSpotlight: null
+      }),
+      'close-detail'
+    )
+
+    // Mock DOM nodes to test focus preservation + pointer drift clearing across innerHTML re-render
+    let focusedCount = 0
+    const makeEl = (attrs: Record<string, string>) => {
+      const el = {
+        dataset: { ...attrs },
+        closest: (sel: string) => {
+          if (sel === '[data-bot-filter-kind]' && 'botFilterKind' in el.dataset) return el
+          if (sel === '[data-race-agent-key]' && 'raceAgentKey' in el.dataset) return el
+          if (sel === '[data-live-agent-key]' && 'liveAgentKey' in el.dataset) return el
+          if (sel === '[data-tab]' && 'tab' in el.dataset) return el
+          return null
+        },
+        focus: () => {
+          focusedCount++
+        }
+      }
+      return el as unknown as HTMLElement
+    }
+    const oldChip = makeEl({ botFilterKind: 'bot', botFilter: 'ParentBot' })
+    const newChip = makeEl({ botFilterKind: 'bot', botFilter: 'ParentBot' })
+    const runnerEl = makeEl({ raceAgentKey: 'claude:parent-1' })
+    const mockRoot = {
+      contains: (node: unknown) => node === oldChip || node === newChip || node === runnerEl,
+      querySelectorAll: (sel: string) => {
+        if (sel === '[data-bot-filter-kind]') return [newChip]
+        if (sel === '[data-race-agent-key]') return [runnerEl]
+        return []
+      }
+    } as unknown as HTMLElement
+
+    const anchor = captureFocusAnchor(mockRoot, oldChip)
+    assert.deepEqual(anchor, { kind: 'bot-chip', filterKind: 'bot', botFilter: 'ParentBot' })
+    const restored = restoreFocusAnchor(mockRoot, anchor)
+    assert.equal(restored, newChip)
+    assert.equal(focusedCount, 1)
+
+    // When focus disappears AND pointer no longer hits any runner (shifted away), spotlight clears to null (no stuck dim!)
+    const clearedSpot = reconcileSpotlightAfterRender({
+      root: mockRoot,
+      currentTab: 'live',
+      selectedLiveAgentKey: null,
+      restoredFocusEl: null,
+      lastPointerPos: { x: 100, y: 50 },
+      elementFromPoint: () => null
+    })
+    assert.equal(clearedSpot, null)
+
+    // When pointer still hits runnerEl after re-render, spotlight stays locked to that runner
+    const keptSpot = reconcileSpotlightAfterRender({
+      root: mockRoot,
+      currentTab: 'live',
+      selectedLiveAgentKey: null,
+      restoredFocusEl: null,
+      lastPointerPos: { x: 100, y: 50 },
+      elementFromPoint: () => runnerEl
+    })
+    assert.deepEqual(keptSpot, { kind: 'session', sessionKey: 'claude:parent-1' })
+
+    // When leaving live tab, spotlight clears to null
+    const leftTabSpot = reconcileSpotlightAfterRender({
+      root: mockRoot,
+      currentTab: 'sessions',
+      selectedLiveAgentKey: null,
+      restoredFocusEl: restored,
+      lastPointerPos: { x: 100, y: 50 },
+      elementFromPoint: () => runnerEl
+    })
+    assert.equal(leftTabSpot, null)
   })
 })

@@ -865,12 +865,25 @@ html.light .tp-race-crown {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  min-width: 148px;
-  max-width: 228px;
+  min-width: min(148px, calc(100vw - 42px));
+  max-width: min(216px, calc(100vw - 42px));
   opacity: 0;
   pointer-events: none;
   z-index: 30;
   transition: opacity 0.14s ease;
+}
+
+.tp-race-tip.tp-race-tip-instant {
+  transition: none;
+}
+
+.tp-io-bot-slot {
+  display: inline-flex;
+  align-items: center;
+}
+
+.tp-io-bot-slot:empty {
+  display: none;
 }
 
 .tp-race-tip-hdr {

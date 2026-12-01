@@ -14,7 +14,14 @@ import {
   type WorkspaceRuntimeContext
 } from './aggregator'
 import { cleanConversationTitle, inferAgentFromTerminalTitle, isGenericTerminalTabLabel, type JournalIndex } from './journal'
-import { normalizeWorktreePathForBotMap, parseOrcaTabTitles, parseOrcaWorktreeBots, runOrcaJson } from './orca-cli'
+import {
+  isOrcaCliErrorPayload,
+  isUncPath,
+  normalizeWorktreePathForBotMap,
+  parseOrcaTabTitles,
+  parseOrcaWorktreeBots,
+  runOrcaJson
+} from './orca-cli'
 import { formatTokens, formatUsd, getMessages } from './panel/i18n'
 import type { SessionTranscriptState } from './parsers'
 import { PRICING_STORAGE_KEY, PricingEngine } from './pricing'
@@ -26,10 +33,23 @@ const LOCALE_STORAGE_KEY = 'lastLocale.v1'
 const VALID_TABS: readonly ViewTab[] = ['live', 'sessions', 'day', 'week', 'month', 'quotas']
 export const MAX_TAB_TITLE_CONCURRENCY = 3
 export const BOT_OWNERSHIP_TTL_MS = 60_000
+export const WORKTREE_PS_ARGS = ['worktree', 'ps', '--environment', 'local', '--limit', '500', '--json'] as const
 const HOT_PASS_WINDOW_MS = 24 * 3600_000
 const BACKFILL_PROGRESS_INTERVAL_MS = 1500
 const SCAN_YIELD_BUDGET_MS = 20
 const SCAN_SLICE_BYTES = 4 * 1024 * 1024
+
+export type WorktreePsRunner = (
+  args: readonly string[],
+  signal: AbortSignal,
+  timeoutMs: number
+) => Promise<unknown>
+
+let customWorktreePsRunner: WorktreePsRunner | null = null
+
+export function setWorktreePsRunnerForTests(runner: WorktreePsRunner | null): void {
+  customWorktreePsRunner = runner
+}
 
 let activeCleanup: (() => Promise<void>) | null = null
 
@@ -134,7 +154,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let lastHistoryRequestMs = 0
   let historyDone: Promise<void> = Promise.resolve()
 
-  let botByWorkspacePath = new Map<string, string>()
+  let botByWorkspacePath = new Map<string, string | null>()
   let botOwnershipExpiresAt = 0
   let botOwnershipInFlight: Promise<void> | null = null
   let botOwnershipPendingRefresh = false
@@ -153,10 +173,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     botByWorkspacePath
   }
 
-  function mapsEqual(a: ReadonlyMap<string, string>, b: ReadonlyMap<string, string>): boolean {
+  function mapsEqual(
+    a: ReadonlyMap<string, string | null>,
+    b: ReadonlyMap<string, string | null>
+  ): boolean {
     if (a.size !== b.size) return false
     for (const [k, v] of a) {
-      if (b.get(k) !== v) return false
+      if (!b.has(k) || b.get(k) !== v) return false
     }
     return true
   }
@@ -172,15 +195,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     const run = (async () => {
       try {
-        const payload = await runOrcaJson(
-          ['worktree', 'ps', '--environment', 'local', '--since', '7d', '--json'],
-          botOwnershipAbort.signal,
-          1500
-        )
+        const runner = customWorktreePsRunner ?? runOrcaJson
+        const payload = await runner(WORKTREE_PS_ARGS, botOwnershipAbort.signal, 1500)
         if (stopped || botOwnershipAbort.signal.aborted) return
+        if (!payload || typeof payload !== 'object' || isOrcaCliErrorPayload(payload)) {
+          botOwnershipExpiresAt = Date.now() + BOT_OWNERSHIP_TTL_MS
+          return
+        }
         const parsed = parseOrcaWorktreeBots(payload)
-        const enriched = new Map<string, string>(parsed)
+        const enriched = new Map<string, string | null>(parsed)
         for (const [normPath, botName] of parsed) {
+          if (isUncPath(normPath)) continue
           const real = normalizeFsPath(normPath)
           const normReal = normalizeWorktreePathForBotMap(real)
           if (normReal && !enriched.has(normReal)) {
@@ -310,7 +335,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         ))
       })
     }
-    const removedIds = new Set(workspaceListCache.filter((w) => !next.has(w.id)).map((w) => w.id))
+    const removedWorkspaces = workspaceListCache.filter((w) => !next.has(w.id))
+    const removedIds = new Set(removedWorkspaces.map((w) => w.id))
+    for (const removed of removedWorkspaces) {
+      const norm = normalizeWorktreePathForBotMap(removed.path)
+      if (norm) seenLocalWorkspacePaths.delete(norm)
+    }
     workspaceListCache = [...next.values()]
     runtime.knownWorkspaces = workspaceListCache.filter(isLocalWorkspace)
     scanner.setKnownWorkspacePaths(runtime.knownWorkspaces.map((w) => w.path))
@@ -1125,9 +1155,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   disposables.push(
-    orca.events.on('workspace.created', async () => {
+    orca.events.on('workspace.created', async (ev) => {
       if (stopped) return
-      refreshBotOwnershipInBackground(false)
+      const createdNorm = normalizeWorktreePathForBotMap(ev?.path)
+      if (createdNorm) seenLocalWorkspacePaths.add(createdNorm)
+      refreshBotOwnershipInBackground(true)
       await computeAndPublish(true, !phase1Done || phase2Running ? { hotOnly: true } : undefined)
     })
   )
@@ -1137,6 +1169,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (stopped) return
       const workspaceId = ev.workspaceListId ?? ev.workspaceId
       tabTitlesByWorkspace.delete(workspaceId)
+      const removedPath = normalizeWorktreePathForBotMap(ev.path)
+      if (removedPath) seenLocalWorkspacePaths.delete(removedPath)
+      for (const workspace of workspaceListCache) {
+        if (workspace.id === workspaceId) {
+          const norm = normalizeWorktreePathForBotMap(workspace.path)
+          if (norm) seenLocalWorkspacePaths.delete(norm)
+        }
+      }
       workspaceListCache = workspaceListCache.filter((workspace) => workspace.id !== workspaceId)
       runtime.liveAgents = runtime.liveAgents.filter((agent) => agent.workspaceId !== workspaceId)
       if (lastReadContext?.workspaceId === workspaceId) lastReadContext = null

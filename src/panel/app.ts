@@ -490,6 +490,19 @@ export function updateBgElapsedNodes(root: ParentNode, nowMs = Date.now()): numb
   return updated
 }
 
+export function patchLiveDetailBotSlot(
+  root: ParentNode,
+  botName: string | null | undefined
+): boolean {
+  const slot = root.querySelector<HTMLElement>('[data-io-bot-slot]')
+  if (!slot) return false
+  const nextBot = normalizeBotName(botName) ?? ''
+  if ((slot.dataset.ioBotName ?? '') === nextBot) return false
+  slot.dataset.ioBotName = nextBot
+  slot.innerHTML = renderBotPillHtml(nextBot)
+  return true
+}
+
 export function renderLiveAgentDetailHtml(
   agent: LiveAgentCard,
   msg: UiMessages,
@@ -497,6 +510,7 @@ export function renderLiveAgentDetailHtml(
 ): string {
   const providerModel = `${agent.providerLabel} · ${agent.modelLabel}`
   const projWt = formatProjectWorktreeLabel(agent.projectName, agent.workspaceName)
+  const detailBotName = normalizeBotName(agent.botName) ?? ''
   const outTotal = Math.max(0, agent.tokens.output + agent.tokens.reasoning)
   const inTotal = Math.max(0, agent.tokens.input + agent.tokens.cacheWrite)
   const cacheTotal = Math.max(0, agent.tokens.cacheRead)
@@ -524,7 +538,7 @@ export function renderLiveAgentDetailHtml(
           <span class="tp-state tp-state-${agent.state}" data-io-state-wrap>
             <span class="tp-state-dot"></span><span data-io-text="state-label">${escapeHtml(msg.states[agent.state])}</span>
           </span>
-          ${renderBotPillHtml(agent.botName)}
+          <span class="tp-io-bot-slot" data-io-bot-slot data-io-bot-name="${escapeHtml(detailBotName)}">${renderBotPillHtml(detailBotName)}</span>
           <span class="tp-row-left" style="gap:5px">
             <span class="tp-model-chip" title="${escapeHtml(providerModel)}">${providerLogoHtml(agent.providerLabel, agent.agent)}<span data-io-text="model">${escapeHtml(agent.modelLabel)}</span></span>
             ${reasoningBadgeHtml(agent.reasoningLevels, msg)}
@@ -657,7 +671,8 @@ function renderLiveView(
   msg: UiMessages,
   collapsedGroups: CollapsedGroups = {},
   nowMs = Date.now(),
-  liveBotFilter: LiveBotFilter = { kind: 'all' }
+  liveBotFilter: LiveBotFilter = { kind: 'all' },
+  pinnedTipSessionKey: string | null = null
 ): string {
   const { tokens, tps, agents, subagents = [] } = snap.live
   const todayCost = snap.periods.all.day.tokens.costUsd
@@ -669,7 +684,8 @@ function renderLiveView(
     mascotByKey,
     formatRateTokPerSec,
     msg,
-    effectiveBotFilter
+    effectiveBotFilter,
+    pinnedTipSessionKey
   )
 
   const squadLeadByKey = new Map<string, string>()
@@ -849,14 +865,41 @@ function renderLiveView(
     effectiveBotFilter.kind === 'all'
       ? orphanSubagents
       : orphanSubagents.filter((agent) => matchesLiveBotFilter(agent.botName, effectiveBotFilter))
-  const rootCount = filteredAgents.length + filteredOrphanSubagents.length
+  const promotedSubagents: LiveAgentCard[] = []
+  if (effectiveBotFilter.kind !== 'all') {
+    const includedRoots = new Set(filteredAgents.map((agent) => agent.sessionKey))
+    const seenPromoted = new Set(filteredOrphanSubagents.map((agent) => agent.sessionKey))
+    const collectMatchingActiveChildren = (parentKey: string, visited: Set<string>): void => {
+      const children = childrenByParent.get(parentKey)
+      if (!children) return
+      for (const child of children) {
+        if (visited.has(child.sessionKey)) continue
+        visited.add(child.sessionKey)
+        if (child.state !== 'done' && matchesLiveBotFilter(child.botName, effectiveBotFilter)) {
+          if (!seenPromoted.has(child.sessionKey)) {
+            seenPromoted.add(child.sessionKey)
+            promotedSubagents.push(child)
+          }
+        } else {
+          collectMatchingActiveChildren(child.sessionKey, visited)
+        }
+      }
+    }
+    for (const agent of agents) {
+      if (!includedRoots.has(agent.sessionKey)) {
+        collectMatchingActiveChildren(agent.sessionKey, new Set([agent.sessionKey]))
+      }
+    }
+  }
+  const visibleOrphanSubagents = [...filteredOrphanSubagents, ...promotedSubagents]
+  const rootCount = filteredAgents.length + visibleOrphanSubagents.length
   const cardsHtml =
     rootCount === 0
       ? `<div class="tp-empty">${escapeHtml(msg.noLiveAgents)}</div>`
       : groupOrder
           .map((state) => {
             const rootItems = filteredAgents.filter((agent) => agent.state === state)
-            const orphanItems = filteredOrphanSubagents.filter((agent) => agent.state === state)
+            const orphanItems = visibleOrphanSubagents.filter((agent) => agent.state === state)
             const totalItems = rootItems.length + orphanItems.length
             if (totalItems === 0) return ''
             const key = `live:${state}`
@@ -1753,6 +1796,7 @@ export function renderDashboardShellHtml(params: {
   selectedLiveAgentKey?: string | null
   liveDetailAgent?: LiveAgentCard | null
   liveBotFilter?: LiveBotFilter
+  pinnedTipSessionKey?: string | null
   isRefreshing?: boolean
   isRefreshingQuotas?: boolean
   isSyncingPricing?: boolean
@@ -1770,6 +1814,7 @@ export function renderDashboardShellHtml(params: {
     selectedLiveAgentKey = null,
     liveDetailAgent = null,
     liveBotFilter = { kind: 'all' },
+    pinnedTipSessionKey = null,
     isRefreshing = false,
     isRefreshingQuotas = false,
     isSyncingPricing = false,
@@ -1846,7 +1891,14 @@ export function renderDashboardShellHtml(params: {
       if (resolvedExpandedAgent) {
         mainBodyHtml = `<div id="tp-live-detail-root">${renderLiveAgentDetailHtml(resolvedExpandedAgent, msg, nowMs)}</div>`
       } else {
-        mainBodyHtml = renderLiveView(snap, msg, collapsedGroups, nowMs, liveBotFilter)
+        mainBodyHtml = renderLiveView(
+          snap,
+          msg,
+          collapsedGroups,
+          nowMs,
+          liveBotFilter,
+          pinnedTipSessionKey
+        )
       }
     } else if (tab === 'sessions') {
       mainBodyHtml = renderSessionsView(snap, msg, nowMs, collapsedGroups)
@@ -1925,6 +1977,161 @@ export function renderDashboardShellHtml(params: {
   `
 }
 
+export type HoverSpotlight =
+  | { kind: 'bot'; botName: string }
+  | { kind: 'manual' }
+  | { kind: 'session'; sessionKey: string }
+
+export type FocusAnchor =
+  | { kind: 'bot-chip'; filterKind: string; botFilter: string }
+  | { kind: 'runner'; sessionKey: string }
+  | { kind: 'card'; sessionKey: string }
+  | { kind: 'tab'; tab: string }
+
+export function resolveSpotlightTarget(
+  el: HTMLElement | null,
+  currentTab: ViewTab,
+  selectedLiveAgentKey: string | null
+): HoverSpotlight | null {
+  if (!el || currentTab !== 'live' || selectedLiveAgentKey || typeof el.closest !== 'function') {
+    return null
+  }
+  const chip = el.closest<HTMLElement>('[data-bot-filter-kind]')
+  if (chip) {
+    const kind = chip.dataset.botFilterKind
+    if (kind === 'bot') return { kind: 'bot', botName: chip.dataset.botFilter ?? '' }
+    if (kind === 'manual') return { kind: 'manual' }
+    return null
+  }
+  const runner = el.closest<HTMLElement>('[data-race-agent-key]')
+  if (runner) {
+    const key = (runner.dataset.raceAgentKey ?? '').trim()
+    return key ? { kind: 'session', sessionKey: key } : null
+  }
+  const card = el.closest<HTMLElement>('[data-live-agent-key]')
+  if (card) {
+    const key = (card.dataset.squadKey || card.dataset.liveAgentKey || '').trim()
+    return key ? { kind: 'session', sessionKey: key } : null
+  }
+  return null
+}
+
+export function captureFocusAnchor(
+  root: HTMLElement,
+  activeElement: Element | null
+): FocusAnchor | null {
+  if (!activeElement || !root.contains(activeElement)) return null
+  const el = activeElement as HTMLElement
+  if (typeof el.closest !== 'function') return null
+  const chip = el.closest<HTMLElement>('[data-bot-filter-kind]')
+  if (chip) {
+    return {
+      kind: 'bot-chip',
+      filterKind: chip.dataset.botFilterKind ?? '',
+      botFilter: chip.dataset.botFilter ?? ''
+    }
+  }
+  const runner = el.closest<HTMLElement>('[data-race-agent-key]')
+  if (runner && runner.dataset.raceAgentKey) {
+    return { kind: 'runner', sessionKey: runner.dataset.raceAgentKey }
+  }
+  const card = el.closest<HTMLElement>('[data-live-agent-key]')
+  if (card && card.dataset.liveAgentKey) {
+    return { kind: 'card', sessionKey: card.dataset.liveAgentKey }
+  }
+  const tabBtn = el.closest<HTMLElement>('[data-tab]')
+  if (tabBtn && tabBtn.dataset.tab) {
+    return { kind: 'tab', tab: tabBtn.dataset.tab }
+  }
+  return null
+}
+
+export function restoreFocusAnchor(
+  root: HTMLElement,
+  anchor: FocusAnchor | null
+): HTMLElement | null {
+  if (!anchor) return null
+  let match: HTMLElement | null = null
+  if (anchor.kind === 'bot-chip') {
+    for (const el of Array.from(root.querySelectorAll<HTMLElement>('[data-bot-filter-kind]'))) {
+      if (
+        (el.dataset.botFilterKind ?? '') === anchor.filterKind &&
+        (el.dataset.botFilter ?? '') === anchor.botFilter
+      ) {
+        match = el
+        break
+      }
+    }
+  } else if (anchor.kind === 'runner') {
+    for (const el of Array.from(root.querySelectorAll<HTMLElement>('[data-race-agent-key]'))) {
+      if (el.dataset.raceAgentKey === anchor.sessionKey) {
+        match = el
+        break
+      }
+    }
+  } else if (anchor.kind === 'card') {
+    for (const el of Array.from(root.querySelectorAll<HTMLElement>('[data-live-agent-key]'))) {
+      if (el.dataset.liveAgentKey === anchor.sessionKey) {
+        match = el
+        break
+      }
+    }
+  } else if (anchor.kind === 'tab') {
+    for (const el of Array.from(root.querySelectorAll<HTMLElement>('[data-tab]'))) {
+      if (el.dataset.tab === anchor.tab) {
+        match = el
+        break
+      }
+    }
+  }
+  if (match && typeof match.focus === 'function') {
+    try {
+      match.focus({ preventScroll: true })
+    } catch {
+      match.focus()
+    }
+  }
+  return match
+}
+
+export function reconcileSpotlightAfterRender(params: {
+  root: HTMLElement
+  currentTab: ViewTab
+  selectedLiveAgentKey: string | null
+  restoredFocusEl: HTMLElement | null
+  lastPointerPos: { x: number; y: number } | null
+  elementFromPoint?: ((x: number, y: number) => HTMLElement | null) | null
+}): HoverSpotlight | null {
+  const { root, currentTab, selectedLiveAgentKey, restoredFocusEl, lastPointerPos, elementFromPoint } =
+    params
+  if (currentTab !== 'live' || selectedLiveAgentKey) return null
+  const focusSpot = resolveSpotlightTarget(restoredFocusEl, currentTab, selectedLiveAgentKey)
+  if (focusSpot) return focusSpot
+  if (lastPointerPos && elementFromPoint) {
+    const pointerEl = elementFromPoint(lastPointerPos.x, lastPointerPos.y)
+    if (pointerEl && root.contains(pointerEl)) {
+      return resolveSpotlightTarget(pointerEl, currentTab, selectedLiveAgentKey)
+    }
+  }
+  return null
+}
+
+export function resolveLiveEscapeAction(params: {
+  key: string
+  currentTab: ViewTab
+  selectedLiveAgentKey: string | null
+  activeBotFilter: LiveBotFilter
+  hoveredSpotlight: HoverSpotlight | null
+}): 'none' | 'close-detail' | 'reset-filter' | 'clear-spotlight' {
+  if (params.key !== 'Escape' || params.currentTab !== 'live') return 'none'
+  if (params.selectedLiveAgentKey) return 'close-detail'
+  if (params.activeBotFilter.kind !== 'all') return 'reset-filter'
+  if (params.hoveredSpotlight !== null) return 'clear-spotlight'
+  return 'none'
+}
+
+let activeDocumentKeydownHandler: ((ev: KeyboardEvent) => void) | null = null
+
 function initBrowserPanel(): void {
   if (typeof document === 'undefined' || typeof window === 'undefined') return
   const appRoot = document.getElementById('app')
@@ -1938,11 +2145,9 @@ function initBrowserPanel(): void {
   let selectedLiveAgentKey: string | null = null
   let liveDetailAgent: LiveAgentCard | null = null
   let activeBotFilter: LiveBotFilter = { kind: 'all' }
-  type HoverSpotlight =
-    | { kind: 'bot'; botName: string }
-    | { kind: 'manual' }
-    | { kind: 'session'; sessionKey: string }
   let hoveredSpotlight: HoverSpotlight | null = null
+  let lastPointerPos: { x: number; y: number } | null = null
+  let restoringFocus = false
   let liveDetailGeneratedAt = 0
   let livePollTimer: ReturnType<typeof setInterval> | null = null
   let bgElapsedTimer: ReturnType<typeof setInterval> | null = null
@@ -2327,6 +2532,8 @@ function initBrowserPanel(): void {
       }
     }
 
+    patchLiveDetailBotSlot(detailRoot, agent.botName)
+
     const nextBgSig = bgTasksSignature(agent.backgroundTasks)
     const existingBgSection = monitorEl.querySelector<HTMLElement>('[data-io-bg-tasks]')
     const prevBgSig = existingBgSection?.dataset.bgSig ?? ''
@@ -2434,31 +2641,19 @@ function initBrowserPanel(): void {
   }
 
   function resolveSpotlightFromElement(el: HTMLElement | null): HoverSpotlight | null {
-    if (!el || currentTab !== 'live' || selectedLiveAgentKey) return null
-    const chip = el.closest<HTMLElement>('[data-bot-filter-kind]')
-    if (chip) {
-      const kind = chip.dataset.botFilterKind
-      if (kind === 'bot') return { kind: 'bot', botName: chip.dataset.botFilter ?? '' }
-      if (kind === 'manual') return { kind: 'manual' }
-      return null
-    }
-    const runner = el.closest<HTMLElement>('[data-race-agent-key]')
-    if (runner) {
-      const key = (runner.dataset.raceAgentKey ?? '').trim()
-      return key ? { kind: 'session', sessionKey: key } : null
-    }
-    const card = el.closest<HTMLElement>('[data-live-agent-key]')
-    if (card) {
-      const key = (card.dataset.squadKey || card.dataset.liveAgentKey || '').trim()
-      return key ? { kind: 'session', sessionKey: key } : null
-    }
-    return null
+    return resolveSpotlightTarget(el, currentTab, selectedLiveAgentKey)
   }
 
   function renderApp(): void {
     const locale = resolveEffectiveLocale()
     document.documentElement.lang = locale
     syncActiveBotFilter()
+
+    const focusAnchor = captureFocusAnchor(appRoot!, document.activeElement)
+    const pinnedTipSessionKey =
+      currentTab === 'live' && !selectedLiveAgentKey && hoveredSpotlight?.kind === 'session'
+        ? hoveredSpotlight.sessionKey
+        : null
 
     const activeExpandedAgent =
       currentTab === 'live' && selectedLiveAgentKey
@@ -2485,11 +2680,31 @@ function initBrowserPanel(): void {
       selectedLiveAgentKey,
       liveDetailAgent,
       liveBotFilter: activeBotFilter,
+      pinnedTipSessionKey,
       isRefreshing,
       isRefreshingQuotas,
       isSyncingPricing,
       quotasError,
       collapsedGroups
+    })
+
+    let restoredFocusEl: HTMLElement | null = null
+    restoringFocus = true
+    try {
+      restoredFocusEl = restoreFocusAnchor(appRoot!, focusAnchor)
+    } finally {
+      restoringFocus = false
+    }
+    hoveredSpotlight = reconcileSpotlightAfterRender({
+      root: appRoot!,
+      currentTab,
+      selectedLiveAgentKey,
+      restoredFocusEl,
+      lastPointerPos,
+      elementFromPoint:
+        typeof document.elementFromPoint === 'function'
+          ? (x, y) => document.elementFromPoint(x, y) as HTMLElement | null
+          : null
     })
 
     if (activeExpandedAgent) {
@@ -2628,6 +2843,10 @@ function initBrowserPanel(): void {
             : { kind: 'bot', botName }
       }
       hoveredSpotlight = null
+      if (activeBotFilter.kind === 'all') {
+        lastPointerPos = null
+        blurActiveInApp()
+      }
       renderApp()
       return
     }
@@ -2800,6 +3019,14 @@ function initBrowserPanel(): void {
     }
   })
 
+  appRoot.addEventListener('pointermove', (ev) => {
+    lastPointerPos = { x: ev.clientX, y: ev.clientY }
+  })
+
+  appRoot.addEventListener('mousemove', (ev) => {
+    lastPointerPos = { x: ev.clientX, y: ev.clientY }
+  })
+
   appRoot.addEventListener('mouseover', (ev) => {
     const next = resolveSpotlightFromElement(ev.target as HTMLElement | null)
     if (!sameSpotlight(hoveredSpotlight, next)) {
@@ -2816,7 +3043,16 @@ function initBrowserPanel(): void {
     }
   })
 
+  appRoot.addEventListener('pointerleave', () => {
+    lastPointerPos = null
+    if (hoveredSpotlight !== null) {
+      hoveredSpotlight = null
+      applySpotlightDom()
+    }
+  })
+
   appRoot.addEventListener('mouseleave', () => {
+    lastPointerPos = null
     if (hoveredSpotlight !== null) {
       hoveredSpotlight = null
       applySpotlightDom()
@@ -2824,6 +3060,7 @@ function initBrowserPanel(): void {
   })
 
   appRoot.addEventListener('focusin', (ev) => {
+    if (restoringFocus) return
     const next = resolveSpotlightFromElement(ev.target as HTMLElement | null)
     if (!sameSpotlight(hoveredSpotlight, next)) {
       hoveredSpotlight = next
@@ -2832,6 +3069,7 @@ function initBrowserPanel(): void {
   })
 
   appRoot.addEventListener('focusout', (ev) => {
+    if (restoringFocus) return
     const next = resolveSpotlightFromElement(ev.relatedTarget as HTMLElement | null)
     if (!sameSpotlight(hoveredSpotlight, next)) {
       hoveredSpotlight = next
@@ -2839,19 +3077,47 @@ function initBrowserPanel(): void {
     }
   })
 
-  appRoot.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && currentTab === 'live' && selectedLiveAgentKey) {
+  const blurActiveInApp = (): void => {
+    const active = document.activeElement as HTMLElement | null
+    if (active && appRoot.contains(active) && typeof active.blur === 'function') {
+      active.blur()
+    }
+  }
+
+  const handleDocumentKeydown = (ev: KeyboardEvent): void => {
+    const action = resolveLiveEscapeAction({
+      key: ev.key,
+      currentTab,
+      selectedLiveAgentKey,
+      activeBotFilter,
+      hoveredSpotlight
+    })
+    if (action === 'close-detail') {
       ev.preventDefault()
       selectLiveAgent(null)
-      return
-    }
-    if (ev.key === 'Escape' && currentTab === 'live' && !selectedLiveAgentKey && activeBotFilter.kind !== 'all') {
+    } else if (action === 'reset-filter') {
       ev.preventDefault()
       activeBotFilter = { kind: 'all' }
       hoveredSpotlight = null
+      lastPointerPos = null
+      blurActiveInApp()
       renderApp()
-      return
+    } else if (action === 'clear-spotlight') {
+      ev.preventDefault()
+      hoveredSpotlight = null
+      lastPointerPos = null
+      blurActiveInApp()
+      applySpotlightDom()
     }
+  }
+
+  if (activeDocumentKeydownHandler) {
+    document.removeEventListener('keydown', activeDocumentKeydownHandler)
+  }
+  activeDocumentKeydownHandler = handleDocumentKeydown
+  document.addEventListener('keydown', handleDocumentKeydown)
+
+  appRoot.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter' || ev.key === ' ') {
       const target = ev.target as HTMLElement | null
       const liveCard = target?.closest<HTMLElement>('[data-live-agent-key], [data-race-agent-key]')
@@ -2883,6 +3149,10 @@ function initBrowserPanel(): void {
     if (localeSyncTimer !== null) {
       clearInterval(localeSyncTimer)
       localeSyncTimer = null
+    }
+    if (activeDocumentKeydownHandler === handleDocumentKeydown) {
+      document.removeEventListener('keydown', handleDocumentKeydown)
+      activeDocumentKeydownHandler = null
     }
     stopStreamRaf()
   })
@@ -2974,6 +3244,10 @@ function initBrowserPanel(): void {
       } else if (currentTab !== 'live') {
         selectedLiveAgentKey = null
         liveDetailAgent = null
+      }
+      if (currentTab !== 'live' || selectedLiveAgentKey !== null) {
+        hoveredSpotlight = null
+        lastPointerPos = null
       }
       dropDisabledLiveDetail()
       if (prevKey !== selectedLiveAgentKey) {

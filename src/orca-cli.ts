@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
-import { win32 } from 'node:path'
+import { posix, win32 } from 'node:path'
 import { cleanConversationTitle, isGenericTerminalTabLabel } from './journal'
 
 const MAC_ORCA_BIN = '/Applications/Orca.app/Contents/Resources/bin/orca'
@@ -117,6 +117,19 @@ export function parseOrcaTabTitles(payload: unknown): Map<string, string> {
   return titles
 }
 
+export function isUncPath(rawPath: string | null | undefined): boolean {
+  return typeof rawPath === 'string' && /^(?:\\\\|\/\/)/.test(rawPath.trim())
+}
+
+export function isOrcaCliErrorPayload(payload: unknown): boolean {
+  return Boolean(
+    payload &&
+      typeof payload === 'object' &&
+      !Array.isArray(payload) &&
+      (payload as Record<string, unknown>).ok === false
+  )
+}
+
 export function normalizeWorktreePathForBotMap(
   rawPath: string | null | undefined,
   platform: NodeJS.Platform = process.platform
@@ -127,22 +140,30 @@ export function normalizeWorktreePathForBotMap(
 
   const isWindowsStyle =
     platform === 'win32' || /^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith('\\\\')
-  let normalized = isWindowsStyle ? trimmed.replace(/\\/g, '/') : trimmed
-
-  if (isWindowsStyle && normalized.startsWith('//')) {
-    normalized = `//${normalized.slice(2).replace(/\/+/g, '/')}`
-  } else {
-    normalized = normalized.replace(/\/+/g, '/')
+  let normalized: string
+  if (isWindowsStyle) {
+    normalized = win32.normalize(trimmed).replace(/\\/g, '/')
+    if (normalized.startsWith('//')) {
+      normalized = `//${normalized.slice(2).replace(/\/+/g, '/')}`
+    } else {
+      normalized = normalized.replace(/\/+/g, '/')
+    }
+    if (/^[a-zA-Z]:\/+$/.test(normalized)) {
+      normalized = `${normalized.slice(0, 2)}/`
+    } else if (normalized.length > 1) {
+      normalized = normalized.replace(/\/+$/, '') || '/'
+    }
+    return normalized.toLowerCase()
   }
 
-  if (isWindowsStyle && /^[a-zA-Z]:\/+$/.test(normalized)) {
-    normalized = `${normalized.slice(0, 2)}/`
-  } else if (normalized.length > 1) {
+  normalized = posix.normalize(trimmed).replace(/\/+/g, '/')
+  if (normalized.length > 1) {
     normalized = normalized.replace(/\/+$/, '') || '/'
   }
-
-  return isWindowsStyle ? normalized.toLowerCase() : normalized
+  return normalized
 }
+
+const WSL_UNC_PATH_RE = /^(?:\\\\|\/\/)(?:wsl\.localhost|wsl\$)(?:[\\/]|$)/i
 
 function isRemoteWorktreeEntry(node: Record<string, unknown>): boolean {
   const hostId = typeof node.hostId === 'string' ? node.hostId.trim().toLowerCase() : ''
@@ -154,27 +175,60 @@ function isRemoteWorktreeEntry(node: Record<string, unknown>): boolean {
     return true
   }
 
+  if (typeof node.wslDistro === 'string' && node.wslDistro.trim()) return true
+  if (typeof node.connectionId === 'string' && node.connectionId.trim()) return true
+
+  if (typeof node.path === 'string' && WSL_UNC_PATH_RE.test(node.path.trim())) {
+    return true
+  }
+
   if (node.identity && typeof node.identity === 'object' && !Array.isArray(node.identity)) {
-    const execHost = (node.identity as Record<string, unknown>).executionHostId
+    const idObj = node.identity as Record<string, unknown>
+    const execHost = idObj.executionHostId
     if (typeof execHost === 'string' && execHost.trim() && execHost.trim().toLowerCase() !== 'local') {
       return true
     }
+    if (typeof idObj.wslDistro === 'string' && idObj.wslDistro.trim()) return true
+    if (typeof idObj.connectionId === 'string' && idObj.connectionId.trim()) return true
   }
 
   return false
 }
 
+function isArchivedOrRemovingWorktreeEntry(node: Record<string, unknown>): boolean {
+  if (node.isArchived === true || node.archived === true || node.removing === true) return true
+  const status = typeof node.status === 'string' ? node.status.trim().toLowerCase() : ''
+  const wsStatus =
+    typeof node.workspaceStatus === 'string' ? node.workspaceStatus.trim().toLowerCase() : ''
+  return (
+    status === 'archived' ||
+    status === 'removing' ||
+    wsStatus === 'archived' ||
+    wsStatus === 'removing'
+  )
+}
+
+function isWorktreeRecordNode(node: Record<string, unknown>): boolean {
+  if (typeof node.path !== 'string') return false
+  return (
+    'bot' in node ||
+    'workspaceKind' in node ||
+    'worktreeId' in node ||
+    'branch' in node ||
+    'hostId' in node ||
+    'isArchived' in node ||
+    'workspaceStatus' in node
+  )
+}
+
 export function parseOrcaWorktreeBots(
   payload: unknown,
   platform: NodeJS.Platform = process.platform
-): Map<string, string> {
-  const botsByPath = new Map<string, string>()
-  if (!payload || typeof payload !== 'object') return botsByPath
+): Map<string, string | null> {
+  const botsByPath = new Map<string, string | null>()
+  if (!payload || typeof payload !== 'object' || isOrcaCliErrorPayload(payload)) return botsByPath
 
-  if (!Array.isArray(payload) && (payload as Record<string, unknown>).ok === false) {
-    return botsByPath
-  }
-
+  const priorityByPath = new Map<string, number>()
   const visited = new WeakSet<object>()
   const containerKeys = ['result', 'worktrees', 'repos', 'repositories', 'workspaces', 'items']
 
@@ -189,11 +243,18 @@ export function parseOrcaWorktreeBots(
     }
 
     const node = value as Record<string, unknown>
-    if (typeof node.path === 'string' && typeof node.bot === 'string' && !isRemoteWorktreeEntry(node)) {
-      const botName = node.bot.trim()
-      const normPath = normalizeWorktreePathForBotMap(node.path, platform)
-      if (botName && normPath) {
-        botsByPath.set(normPath, botName)
+    if (isWorktreeRecordNode(node) && !isRemoteWorktreeEntry(node)) {
+      const normPath = normalizeWorktreePathForBotMap(node.path as string, platform)
+      if (normPath) {
+        const rawBot = typeof node.bot === 'string' ? node.bot.trim() : ''
+        const botName = rawBot ? rawBot : null
+        const prio = isArchivedOrRemovingWorktreeEntry(node) ? 1 : 2
+        const prevPrio = priorityByPath.get(normPath) ?? 0
+        const prevVal = botsByPath.get(normPath)
+        if (prio > prevPrio || (prio === prevPrio && (prevVal === undefined || (prevVal === null && botName !== null)))) {
+          priorityByPath.set(normPath, prio)
+          botsByPath.set(normPath, botName)
+        }
       }
     }
 
@@ -208,27 +269,38 @@ export function parseOrcaWorktreeBots(
   return botsByPath
 }
 
-export function resolveBotNameForPath(
+export function resolveBotEntryForPath(
   candidatePath: string | null | undefined,
-  botByWorkspacePath: ReadonlyMap<string, string> | undefined,
+  botByWorkspacePath: ReadonlyMap<string, string | null> | undefined,
   platform: NodeJS.Platform = process.platform
-): string | null {
-  if (!candidatePath || !botByWorkspacePath || botByWorkspacePath.size === 0) return null
+): { matched: boolean; botName: string | null } {
+  if (!candidatePath || !botByWorkspacePath || botByWorkspacePath.size === 0) {
+    return { matched: false, botName: null }
+  }
   const norm = normalizeWorktreePathForBotMap(candidatePath, platform)
-  if (!norm) return null
+  if (!norm) return { matched: false, botName: null }
 
-  const exact = botByWorkspacePath.get(norm)
-  if (exact) return exact
+  if (botByWorkspacePath.has(norm)) {
+    return { matched: true, botName: botByWorkspacePath.get(norm) ?? null }
+  }
 
   let bestLen = -1
   let bestBot: string | null = null
   for (const [root, bot] of botByWorkspacePath.entries()) {
-    if (!root || !bot) continue
+    if (!root) continue
     const matches = root.endsWith('/') ? norm.startsWith(root) : norm.startsWith(`${root}/`)
     if (matches && root.length > bestLen) {
       bestLen = root.length
-      bestBot = bot
+      bestBot = bot ?? null
     }
   }
-  return bestBot
+  return bestLen >= 0 ? { matched: true, botName: bestBot } : { matched: false, botName: null }
+}
+
+export function resolveBotNameForPath(
+  candidatePath: string | null | undefined,
+  botByWorkspacePath: ReadonlyMap<string, string | null> | undefined,
+  platform: NodeJS.Platform = process.platform
+): string | null {
+  return resolveBotEntryForPath(candidatePath, botByWorkspacePath, platform).botName
 }

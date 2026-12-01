@@ -515,7 +515,8 @@ export function renderSessionRaceTrackHtml(
   mascotByKey: Map<string, SessionMascot>,
   formatRate: (rate: number) => string,
   msg: UiMessages,
-  activeFilter: LiveBotFilter = { kind: 'all' }
+  activeFilter: LiveBotFilter = { kind: 'all' },
+  pinnedTipSessionKey: string | null = null
 ): string {
   if (squads.length === 0) return ''
 
@@ -612,7 +613,11 @@ export function renderSessionRaceTrackHtml(
         subSummary.trim()
       ].filter(Boolean)
       const ariaLabel = ariaParts.join(' · ')
-      const tipAlignCls = pct <= 24 ? ' tp-race-tip-left' : pct >= 76 ? ' tp-race-tip-right' : ''
+      const tipAlignCls = pct <= 36 ? ' tp-race-tip-left' : pct >= 64 ? ' tp-race-tip-right' : ''
+      const tipInstantCls =
+        pinnedTipSessionKey && pinnedTipSessionKey === sq.lead.sessionKey
+          ? ' tp-race-tip-instant'
+          : ''
 
       const tipHeaderOwner = botName
         ? renderBotPillHtml(botName, 'tp-bot-pill-tip')
@@ -622,7 +627,7 @@ export function renderSessionRaceTrackHtml(
         sq.subagents.length > 0 ? msg.raceSubagentsShort(sq.subagents.length) : ''
       ].filter(Boolean)
       const tipHtml = `
-        <span class="tp-race-tip${tipAlignCls}" role="tooltip">
+        <span class="tp-race-tip${tipAlignCls}${tipInstantCls}" role="tooltip">
           <span class="tp-race-tip-hdr">${tipHeaderOwner}<span class="tp-race-tip-rate">${escapeRaceHtml(ratePart)}</span></span>
           <span class="tp-race-tip-title">${escapeRaceHtml(truncateRaceLabel(sq.lead.title, 28))}</span>
           ${tipMetaParts.length > 0 ? `<span class="tp-race-tip-meta">${escapeRaceHtml(tipMetaParts.join(' · '))}</span>` : ''}
@@ -655,7 +660,7 @@ export function renderSessionRaceTrackHtml(
 
       return `
         <div
-          class="tp-race-runner tp-race-train ${stateCls}${isFilterDim ? ' tp-filter-dim' : ''}"
+          class="tp-race-runner tp-race-train ${stateCls}${botTone !== null ? ` tp-bot-tone-${botTone}` : ''}${isFilterDim ? ' tp-filter-dim' : ''}"
           role="button"
           tabindex="0"
           data-race-agent-key="${escapeRaceHtml(sq.lead.sessionKey)}"

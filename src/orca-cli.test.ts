@@ -2,6 +2,8 @@ import os from 'node:os'
 import path, { win32 } from 'node:path'
 import { assert, test } from 'orca/testing'
 import {
+  isOrcaCliErrorPayload,
+  isUncPath,
   normalizeWorktreePathForBotMap,
   parseOrcaTabTitles,
   parseOrcaWorktreeBots,
@@ -36,42 +38,70 @@ test('joins custom tab labels to their exact connected terminal handles', () => 
   assert.equal(parseOrcaTabTitles({ ok: false }).size, 0)
 })
 
-test('parses flat and nested worktree ps payloads, normalizes paths, prevents prefix collisions, and skips remote hosts', () => {
+test('parses flat and nested worktree ps payloads, normalizes paths, prevents prefix collisions, and skips remote/WSL hosts', () => {
   const envelopePayload = {
     ok: true,
     result: {
       worktrees: [
         { path: '/repo/a/', bot: 'BotAlpha', hostId: 'local', workspaceKind: 'git' },
         { path: '/repo/a/nested///', bot: 'BotNested', hostId: 'local', workspaceKind: 'git' },
+        { path: '/repo/a/.worktrees/manual', bot: null, hostId: 'local', workspaceKind: 'git' },
         { path: '/repo/manual', bot: '   ', hostId: 'local', workspaceKind: 'git' },
+        { path: '/repo/archived-swap', bot: 'OldArchivedBot', hostId: 'local', workspaceKind: 'git', isArchived: true },
+        { path: '/repo/archived-swap', bot: null, hostId: 'local', workspaceKind: 'git', isArchived: false },
+        { path: '/repo/active-beats-archived', bot: 'ActiveBot', hostId: 'local', workspaceKind: 'git', isArchived: false },
+        { path: '/repo/active-beats-archived', bot: 'ArchivedOther', hostId: 'local', workspaceKind: 'git', isArchived: true },
         { path: '/repo/ssh', bot: 'RemoteBot', hostId: 'ssh:prod', workspaceKind: 'ssh' },
-        { path: '/repo/wsl', bot: 'WslBot', hostId: 'local', workspaceKind: 'wsl' },
+        { path: '/repo/legacy-ssh', bot: 'LegacySshBot', connectionId: 'ssh:legacy-host', workspaceKind: 'git' },
+        { path: '/repo/wsl-kind', bot: 'WslBot', hostId: 'local', workspaceKind: 'wsl' },
+        { path: '/repo/wsl-distro', bot: 'WslDistroBot', hostId: 'local', workspaceKind: 'git', wslDistro: 'Ubuntu-24.04' },
+        { path: '/repo/wsl-conn', bot: 'WslConnBot', hostId: 'local', workspaceKind: 'folder-workspace', connectionId: 'wsl:Ubuntu' },
+        { path: String.raw`\\wsl.localhost\Ubuntu\home\dev\repo`, bot: 'WslUncBot', hostId: 'local', workspaceKind: 'git' },
+        { path: String.raw`\\wsl$\Ubuntu\home\dev\repo2`, bot: 'WslDollarBot', hostId: 'local', workspaceKind: 'git' },
         {
           path: '/repo/exec-remote',
           bot: 'ExecRemoteBot',
           identity: { executionHostId: 'remote-box' }
         },
-        { path: String.raw`C:\Users\Dev\Work\BotWin\\`, bot: 'WinBot', hostId: 'local' }
+        { path: 'C:\\Users\\Dev\\Work\\BotWin\\', bot: 'WinBot', hostId: 'local' }
       ]
     }
   }
   const map = parseOrcaWorktreeBots(envelopePayload)
   assert.equal(map.get('/repo/a'), 'BotAlpha')
   assert.equal(map.get('/repo/a/nested'), 'BotNested')
+  assert.equal(map.get('/repo/a/.worktrees/manual'), null)
+  assert.equal(map.get('/repo/manual'), null)
+  assert.equal(map.get('/repo/archived-swap'), null)
+  assert.equal(map.get('/repo/active-beats-archived'), 'ActiveBot')
   assert.equal(map.get('c:/users/dev/work/botwin'), 'WinBot')
-  assert.equal(map.has('/repo/manual'), false)
   assert.equal(map.has('/repo/ssh'), false)
-  assert.equal(map.has('/repo/wsl'), false)
+  assert.equal(map.has('/repo/legacy-ssh'), false)
+  assert.equal(map.has('/repo/wsl-kind'), false)
+  assert.equal(map.has('/repo/wsl-distro'), false)
+  assert.equal(map.has('/repo/wsl-conn'), false)
+  assert.equal(map.has('//wsl.localhost/ubuntu/home/dev/repo'), false)
+  assert.equal(map.has('//wsl$/ubuntu/home/dev/repo2'), false)
   assert.equal(map.has('/repo/exec-remote'), false)
 
-  // Safe path matching: exact match, child prefix, longest nested root, no /repo/a -> /repo/a2 collision
+  // Safe path matching: exact match, child prefix, longest nested root, manual sentinel override, dot-dot normalization
   assert.equal(resolveBotNameForPath('/repo/a', map), 'BotAlpha')
   assert.equal(resolveBotNameForPath('/repo/a/sub/dir', map), 'BotAlpha')
   assert.equal(resolveBotNameForPath('/repo/a/nested/file', map), 'BotNested')
+  assert.equal(resolveBotNameForPath('/repo/a/.worktrees/manual', map), null)
+  assert.equal(resolveBotNameForPath('/repo/a/.worktrees/manual/src/index.ts', map), null)
+  assert.equal(resolveBotNameForPath('/repo/a/../b', map), null)
+  assert.equal(resolveBotNameForPath('/repo/a/./sub', map), 'BotAlpha')
   assert.equal(resolveBotNameForPath('/repo/a2', map), null)
   assert.equal(resolveBotNameForPath('/repo/a2/sub', map), null)
   assert.equal(resolveBotNameForPath(String.raw`c:\users\dev\work\botwin\src`, map, 'win32'), 'WinBot')
+  assert.equal(resolveBotNameForPath(String.raw`C:\Users\Dev\Work\BotWin\..\Other`, map, 'win32'), null)
   assert.equal(resolveBotNameForPath(String.raw`C:\Users\Dev\Work\BotWin2`, map, 'win32'), null)
+  assert.equal(isUncPath(String.raw`\\server\share\repo`), true)
+  assert.equal(isUncPath('//wsl.localhost/Ubuntu/repo'), true)
+  assert.equal(isUncPath('/Users/dev/repo'), false)
+  assert.equal(isOrcaCliErrorPayload({ ok: false, error: 'offline' }), true)
+  assert.equal(isOrcaCliErrorPayload({ ok: true, result: {} }), false)
 
   // Flat array and nested repo objects
   const flatMap = parseOrcaWorktreeBots([{ path: '/flat/wt/', bot: 'FlatBot' }])
