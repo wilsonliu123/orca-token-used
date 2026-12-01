@@ -15,7 +15,7 @@ The plugin uses Orca's `trusted-worker` profile. Orca will show the requested ac
 ## Features
 
 - Compact 4-tab navigation (**Live**, **Sessions**, **Stats** with Today/Week/Month switcher, and **Quotas**) with a sticky tab bar and sticky Live KPI header while scrolling.
-- Shared **Live Race** track grouping each active parent session and its child subagents into a family squad train (same species and palette, distinct accessories, up to 3 mini subagent ducklings + `+N` overflow badge, racing by combined squad TPS) with click-to-focus navigation and full 6-locale labels.
+- Shared **Live Race** track with vector SVG chrome, family squad trains for active parents and subagents (same species and palette, distinct accessories, up to 3 mini ducklings + `+N` overflow badge, racing by combined squad TPS), deterministic 6-tone **Orcabot** attribution pills and `6px` track pins across the leader bar, active cards, and I/O detail view, a progressive interactive Orcabot spotlight/filter strip with bidirectional hover highlight and `Escape` reset, click-to-focus navigation, and full 6-locale labels.
 - Live output and input token rates with 60-second waveforms and inline back navigation.
 - Session, day, week, and month token summaries with **Agent**, **Model**, and **Project** breakdowns, plus today's cumulative cost in the live dashboard.
 - Inline **Cache hit rate** (`Cache XX%`, highlighted below 50%) across Live cards, Live I/O detail, Sessions history, and Stats summaries.
@@ -78,7 +78,8 @@ Per-turn usage, TPS, costs, and subagent relationships come from the agent's own
 files. When Orca cannot supply a session match, the session uses its transcript
 metadata. Terminal focus is available when the host supplies a terminal linked
 to the session. Token Pulse reads local tab labels from the Orca CLI's public
-terminal layout and matches them by terminal handle. Custom Codex and Claude
+terminal layout and matches them by terminal handle, and resolves local Orcabot
+worktree attribution via `orca worktree ps` with a 60-second cache. Custom Codex and Claude
 homes are discovered through `CODEX_HOME` and `CLAUDE_CONFIG_DIR` when those
 variables are available to the plugin worker.
 To read quota windows and pool usage, Token Pulse also runs
