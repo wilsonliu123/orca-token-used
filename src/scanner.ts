@@ -35,7 +35,9 @@ export const HISTORICAL_CACHE_STORAGE_KEY = 'historicalSessions.v6'
 
 const MAX_HISTORICAL_CACHE_FILES = 2500
 const MAX_HISTORICAL_SKIP_FILES = 3000
-const MAX_HISTORICAL_CACHE_BYTES = 920 * 1024
+export const MAX_HISTORICAL_CACHE_BYTES = 920 * 1024
+const RECENT_FULL_DETAIL_BUDGET_BYTES = 320 * 1024
+const MAX_SINGLE_FULL_ENTRY_BYTES = 64 * 1024
 const FULL_TURN_RETENTION_DAYS = 7
 const FULL_TITLE_ARCHIVE_COUNT = 120
 const DEFAULT_YIELD_BUDGET_MS = 20
@@ -55,6 +57,8 @@ export interface CachedTurnSummary {
   tps?: number | null
   m?: string | null
   cost?: number | null
+  /** Aggregated turn count when compacted (>1) */
+  n?: number
 }
 
 export interface CachedFileSummary {
@@ -67,6 +71,7 @@ export interface CachedFileSummary {
   cliCustomTitle?: string | null
   titleHint?: string | null
   isInternalHelper?: boolean
+  compacted?: boolean
   isSubagent?: boolean
   parentSessionId?: string | null
   parentMessageUuid?: string | null
@@ -121,6 +126,7 @@ function resolveCanonicalPathCached(
   filePath: string,
   dirRealpathCache: Map<string, string | null>
 ): string {
+  if (!path.isAbsolute(filePath)) return filePath
   const dir = path.dirname(filePath)
   let realDir = dirRealpathCache.get(dir)
   if (realDir === undefined) {
@@ -138,6 +144,10 @@ function isAgentKind(value: unknown): value is AgentKind {
   return value === 'claude' || value === 'codex' || value === 'antigravity' || value === 'gemini'
 }
 
+function jsonUtf8Bytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value), 'utf8')
+}
+
 function compactTurnForCache(
   t: {
     k: string
@@ -152,6 +162,7 @@ function compactTurnForCache(
     tps: number | null
     m: string | null
     cost: number | null
+    n?: number
   },
   defaultModel: string | null
 ): CachedTurnSummary {
@@ -169,7 +180,144 @@ function compactTurnForCache(
   if (t.tps !== null) out.tps = t.tps
   if (t.m !== defaultModel) out.m = t.m
   if (t.cost !== null) out.cost = t.cost
+  if (t.n !== undefined && t.n > 1) out.n = t.n
   return out
+}
+
+function buildCompactedTurnsForCache(st: SessionTranscriptState): CachedTurnSummary[] {
+  const dayMap = new Map<
+    string,
+    {
+      k: string
+      ts: number
+      in: number
+      out: number
+      rs: number
+      cr: number
+      cw: number
+      tot: number
+      dur: number | null
+      tps: number | null
+      m: string | null
+      cost: number | null
+      n: number
+    }
+  >()
+  let bucketIdx = 0
+  for (const t of st.turnsByKey.values()) {
+    const d = new Date(t.timestampMs)
+    const dayKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
+    const hasCost = t.explicitCostUsd !== null && t.explicitCostUsd > 0 ? 1 : 0
+    const hasDur = t.durationSec !== null && t.tps !== null && t.tps > 0 ? 1 : 0
+    const bucketKey = `${dayKey}:${t.model || ''}:${hasCost}:${hasDur}`
+    const weight = t.turnCount && t.turnCount > 0 ? t.turnCount : 1
+    const prev = dayMap.get(bucketKey)
+    if (!prev) {
+      dayMap.set(bucketKey, {
+        k: `d${bucketIdx++}`,
+        ts: t.timestampMs,
+        in: t.input,
+        out: t.output,
+        rs: t.reasoning,
+        cr: t.cacheRead,
+        cw: t.cacheWrite,
+        tot: t.total,
+        dur: hasDur ? t.durationSec : null,
+        tps: hasDur ? t.tps : null,
+        m: t.model,
+        cost: hasCost ? t.explicitCostUsd : null,
+        n: weight
+      })
+    } else {
+      prev.in += t.input
+      prev.out += t.output
+      prev.rs += t.reasoning
+      prev.cr += t.cacheRead
+      prev.cw += t.cacheWrite
+      prev.tot += t.total
+      prev.n += weight
+      if (t.timestampMs > prev.ts) prev.ts = t.timestampMs
+      if (hasDur && t.durationSec !== null && t.tps !== null) {
+        prev.dur = (prev.dur ?? 0) + t.durationSec
+        // Preserve exact peakTps while aggregator computes weighted avgTps from (out + rs) / dur
+        prev.tps = Math.max(prev.tps ?? 0, t.tps)
+      }
+      if (hasCost && t.explicitCostUsd !== null) {
+        prev.cost = (prev.cost ?? 0) + t.explicitCostUsd
+      }
+    }
+  }
+  return Array.from(dayMap.values()).map((t) => compactTurnForCache(t, st.latestModel))
+}
+
+function buildCachedFileSummary(
+  filePath: string,
+  st: SessionTranscriptState,
+  keepFullDetail: boolean,
+  keepSessionMeta: boolean,
+  subagentMetaByFile: Map<string, SubagentMetaStamp | null>
+): CachedFileSummary {
+  const serializedTurns = keepFullDetail
+    ? Array.from(st.turnsByKey.values()).map((t) =>
+        compactTurnForCache(
+          {
+            k: t.turnKey,
+            ts: t.timestampMs,
+            in: t.input,
+            out: t.output,
+            rs: t.reasoning,
+            cr: t.cacheRead,
+            cw: t.cacheWrite,
+            tot: t.total,
+            dur: t.durationSec,
+            tps: t.tps,
+            m: t.model,
+            cost: t.explicitCostUsd,
+            n: t.turnCount
+          },
+          st.latestModel
+        )
+      )
+    : buildCompactedTurnsForCache(st)
+
+  const metaStamp =
+    st.agent === 'claude' && st.isSubagent ? subagentMetaByFile.get(filePath) : undefined
+  const resolvedCwd = st.cwdIsHeuristic ? null : st.cwd
+  const summary: CachedFileSummary = {
+    sessionId: st.sessionId,
+    agent: st.agent,
+    sizeBytes: st.lastSizeBytes,
+    mtimeMs: st.lastMtimeMs,
+    updatedAtMs: st.updatedAtMs,
+    turns: serializedTurns
+  }
+  if (!keepFullDetail || st.isCompacted) summary.compacted = true
+  if (resolvedCwd) summary.cwd = resolvedCwd
+  if (st.latestModel) summary.latestModel = st.latestModel
+  if (keepSessionMeta) {
+    if (st.titleHint) summary.titleHint = st.titleHint
+    if (st.cliCustomTitle) summary.cliCustomTitle = st.cliCustomTitle
+    if (st.createdAtMs !== st.updatedAtMs) summary.createdAtMs = st.createdAtMs
+    if (st.reasoningLevels.length > 0) summary.reasoningLevels = st.reasoningLevels
+  }
+  if (st.isSubagent) summary.isSubagent = true
+  if (st.parentSessionId) summary.parentSessionId = st.parentSessionId
+  if (st.parentMessageUuid) summary.parentMessageUuid = st.parentMessageUuid
+  if (st.subagentId) summary.subagentId = st.subagentId
+  if (st.subagentName) summary.subagentName = st.subagentName
+  if (st.subagentRole) summary.subagentRole = st.subagentRole
+  if (metaStamp !== undefined) {
+    summary.subagentMetaMtimeMs = metaStamp ? metaStamp.mtimeMs : null
+    summary.subagentMetaSize = metaStamp ? metaStamp.size : null
+  }
+  if (keepFullDetail) {
+    if (st.spawnedSubagentsByAgentId && Object.keys(st.spawnedSubagentsByAgentId).length > 0) {
+      summary.spawnedSubagentsByAgentId = st.spawnedSubagentsByAgentId
+    }
+    if (st.messageUuids.length > 0) summary.messageUuids = st.messageUuids
+    if (st.lastEventState) summary.lastEventState = st.lastEventState
+  }
+  return summary
 }
 
 function safeReaddir(dirPath: string): Dirent[] {
@@ -423,19 +571,40 @@ function ingestJsonlTranscript(
   existing: SessionTranscriptState | undefined,
   subagentMetaByFile?: Map<string, SubagentMetaStamp | null>,
   maxBytesPerCall?: number
-): { state: SessionTranscriptState; chunkMtimeMs: number; hasMore: boolean } | null {
-  let state = existing
-  if (!state || disc.sizeBytes < state.offsetBytes) {
-    state = createEmptySessionState(disc.sessionIdHint, disc.agent, disc.filePath)
+): { state: SessionTranscriptState; chunkMtimeMs: number; hasMore: boolean; changed: boolean } | null {
+  const liveStat = safeStat(disc.filePath)
+  if (!liveStat || !liveStat.isFile()) return null
+
+  const prevOffset = existing?.offsetBytes ?? -1
+  const prevSize = existing?.lastSizeBytes ?? -1
+  const prevMtime = existing?.lastMtimeMs ?? -1
+
+  const resetState = (): SessionTranscriptState => {
+    const fresh = createEmptySessionState(disc.sessionIdHint, disc.agent, disc.filePath)
     subagentMetaByFile?.delete(disc.filePath)
-    applyClaudeSubagentFileHints(state, subagentMetaByFile)
-    statesByFile.set(disc.filePath, state)
+    applyClaudeSubagentFileHints(fresh, subagentMetaByFile)
+    statesByFile.set(disc.filePath, fresh)
+    return fresh
+  }
+
+  let state = existing
+  // If a hydrated compacted session grew/changed on disk (e.g. `claude --resume` / `codex resume`),
+  // re-parse from byte 0 so real per-turn keys and cumulative counters are restored without double-counting.
+  const compactedChanged =
+    Boolean(state?.isCompacted) &&
+    (liveStat.size !== state!.lastSizeBytes || Math.abs(liveStat.mtimeMs - state!.lastMtimeMs) >= 1)
+  if (!state || compactedChanged || liveStat.size < state.offsetBytes) {
+    state = resetState()
   } else if (state.agent === 'claude' && state.isSubagent) {
     applyClaudeSubagentFileHints(state, subagentMetaByFile)
   }
 
   try {
     const chunk = readCompleteJsonlChunk(disc.filePath, state.offsetBytes, maxBytesPerCall)
+    if (chunk.truncated) {
+      // File shrank between safeStat and fstatSync; reset cleanly before applying lines read from offset 0
+      state = resetState()
+    }
     state.lastMtimeMs = chunk.mtimeMs
     if (chunk.lines.length > 0) {
       switch (disc.agent) {
@@ -453,9 +622,19 @@ function ingestJsonlTranscript(
     }
     state.offsetBytes = chunk.nextOffset
     state.lastSizeBytes = chunk.fileSize
+    disc.sizeBytes = chunk.fileSize
+    disc.mtimeMs = chunk.mtimeMs
     if (state.updatedAtMs === 0) state.updatedAtMs = chunk.mtimeMs
     if (state.createdAtMs === 0) state.createdAtMs = chunk.mtimeMs
-    return { state, chunkMtimeMs: chunk.mtimeMs, hasMore: chunk.hasMore }
+    const changed =
+      !existing ||
+      compactedChanged ||
+      chunk.truncated ||
+      chunk.lines.length > 0 ||
+      state.offsetBytes !== prevOffset ||
+      state.lastSizeBytes !== prevSize ||
+      Math.abs(state.lastMtimeMs - prevMtime) >= 1
+    return { state, chunkMtimeMs: chunk.mtimeMs, hasMore: chunk.hasMore, changed }
   } catch {
     // Ignore deleted or transient unreadable file mid-scan
     return null
@@ -551,6 +730,9 @@ export class TranscriptScanner {
   private lastJournalRefreshMs = 0
   private lastFullDiscoveryMs = 0
   private cachedDiscovered: DiscoveredFile[] = []
+  private hasCompletedDiscovery = false
+  private asyncScansInFlight = 0
+  private scannerGeneration = 0
   private geminiProjectMap = new Map<string, string>()
   private dirtyHistoricalCache = false
   private disabledAgents = new Set<AgentKind>()
@@ -584,8 +766,25 @@ export class TranscriptScanner {
 
     if (items && typeof items === 'object') {
       for (const [rawFilePath, item] of Object.entries(items)) {
-        if (!item || typeof item !== 'object' || item.updatedAtMs < cutoffMs) continue
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+        if (typeof item.sessionId !== 'string' || !item.sessionId.trim()) continue
         if (!isAgentKind(item.agent)) continue
+        if (
+          typeof item.updatedAtMs !== 'number' ||
+          !Number.isFinite(item.updatedAtMs) ||
+          item.updatedAtMs < cutoffMs
+        ) {
+          continue
+        }
+        if (
+          typeof item.mtimeMs !== 'number' ||
+          !Number.isFinite(item.mtimeMs) ||
+          typeof item.sizeBytes !== 'number' ||
+          !Number.isFinite(item.sizeBytes) ||
+          item.sizeBytes < 0
+        ) {
+          continue
+        }
         if (this.disabledAgents.has(item.agent)) {
           this.dirtyHistoricalCache = true
           continue
@@ -603,13 +802,14 @@ export class TranscriptScanner {
         st.offsetBytes = item.sizeBytes
         st.lastSizeBytes = item.sizeBytes
         st.lastMtimeMs = item.mtimeMs
-        st.cwd = item.cwd ?? null
-        st.cliCustomTitle = item.cliCustomTitle ?? null
-        st.titleHint = item.titleHint ?? null
+        st.cwd = typeof item.cwd === 'string' ? item.cwd : null
+        st.cliCustomTitle = typeof item.cliCustomTitle === 'string' ? item.cliCustomTitle : null
+        st.titleHint = typeof item.titleHint === 'string' ? item.titleHint : null
         st.isInternalHelper = Boolean(item.isInternalHelper)
         st.isSubagent = Boolean(item.isSubagent)
-        st.parentSessionId = item.parentSessionId ?? null
-        st.parentMessageUuid = item.parentMessageUuid ?? null
+        st.parentSessionId = typeof item.parentSessionId === 'string' ? item.parentSessionId : null
+        st.parentMessageUuid =
+          typeof item.parentMessageUuid === 'string' ? item.parentMessageUuid : null
         st.subagentId =
           typeof item.subagentId === 'string' && item.subagentId.trim() ? item.subagentId.trim() : null
         st.subagentName = cleanSubagentLabel(item.subagentName)
@@ -617,16 +817,23 @@ export class TranscriptScanner {
         if (st.agent === 'claude' && st.isSubagent) {
           if (item.subagentMetaMtimeMs === null) {
             this.subagentMetaByFile.set(filePath, null)
-          } else if (typeof item.subagentMetaMtimeMs === 'number') {
+          } else if (typeof item.subagentMetaMtimeMs === 'number' && Number.isFinite(item.subagentMetaMtimeMs)) {
             this.subagentMetaByFile.set(filePath, {
               mtimeMs: item.subagentMetaMtimeMs,
-              size: typeof item.subagentMetaSize === 'number' ? item.subagentMetaSize : -1
+              size:
+                typeof item.subagentMetaSize === 'number' && Number.isFinite(item.subagentMetaSize)
+                  ? item.subagentMetaSize
+                  : -1
             })
           } else {
             this.subagentMetaByFile.delete(filePath)
           }
         }
-        if (item.spawnedSubagentsByAgentId && typeof item.spawnedSubagentsByAgentId === 'object') {
+        if (
+          item.spawnedSubagentsByAgentId &&
+          typeof item.spawnedSubagentsByAgentId === 'object' &&
+          !Array.isArray(item.spawnedSubagentsByAgentId)
+        ) {
           st.spawnedSubagentsByAgentId = item.spawnedSubagentsByAgentId
         }
         st.messageUuids = Array.isArray(item.messageUuids)
@@ -635,8 +842,11 @@ export class TranscriptScanner {
         st.reasoningLevels = Array.isArray(item.reasoningLevels)
           ? item.reasoningLevels.filter((level): level is string => typeof level === 'string')
           : []
-        st.latestModel = item.latestModel ?? null
-        st.createdAtMs = typeof item.createdAtMs === 'number' ? item.createdAtMs : item.updatedAtMs
+        st.latestModel = typeof item.latestModel === 'string' ? item.latestModel : null
+        st.createdAtMs =
+          typeof item.createdAtMs === 'number' && Number.isFinite(item.createdAtMs)
+            ? item.createdAtMs
+            : item.updatedAtMs
         st.updatedAtMs = item.updatedAtMs
         st.lastEventState =
           item.lastEventState === 'working' ||
@@ -644,24 +854,49 @@ export class TranscriptScanner {
           item.lastEventState === 'done'
             ? item.lastEventState
             : null
+        let sawSyntheticKey = false
         if (Array.isArray(item.turns)) {
           for (const t of item.turns) {
+            if (!t || typeof t !== 'object' || Array.isArray(t)) continue
+            if (
+              typeof t.k !== 'string' ||
+              typeof t.ts !== 'number' ||
+              !Number.isFinite(t.ts) ||
+              typeof t.in !== 'number' ||
+              !Number.isFinite(t.in) ||
+              typeof t.out !== 'number' ||
+              !Number.isFinite(t.out) ||
+              typeof t.tot !== 'number' ||
+              !Number.isFinite(t.tot)
+            ) {
+              continue
+            }
+            if (/^(?:d\d+|d-|hr-)/.test(t.k)) sawSyntheticKey = true
+            const turnCount =
+              typeof t.n === 'number' && Number.isFinite(t.n) && t.n > 1 ? Math.round(t.n) : undefined
             st.turnsByKey.set(t.k, {
               turnKey: t.k,
               timestampMs: t.ts,
               input: t.in,
               output: t.out,
-              reasoning: t.rs ?? 0,
-              cacheRead: t.cr ?? 0,
-              cacheWrite: t.cw ?? 0,
+              reasoning: typeof t.rs === 'number' && Number.isFinite(t.rs) ? t.rs : 0,
+              cacheRead: typeof t.cr === 'number' && Number.isFinite(t.cr) ? t.cr : 0,
+              cacheWrite: typeof t.cw === 'number' && Number.isFinite(t.cw) ? t.cw : 0,
               total: t.tot,
-              durationSec: t.dur ?? null,
-              tps: t.tps ?? null,
-              model: t.m !== undefined ? t.m : st.latestModel,
-              explicitCostUsd: t.cost ?? null
+              durationSec: typeof t.dur === 'number' && Number.isFinite(t.dur) ? t.dur : null,
+              tps: typeof t.tps === 'number' && Number.isFinite(t.tps) ? t.tps : null,
+              model:
+                t.m !== undefined
+                  ? typeof t.m === 'string'
+                    ? t.m
+                    : null
+                  : st.latestModel,
+              explicitCostUsd: typeof t.cost === 'number' && Number.isFinite(t.cost) ? t.cost : null,
+              ...(turnCount ? { turnCount } : {})
             })
           }
         }
+        st.isCompacted = Boolean(item.compacted) || sawSyntheticKey
         this.statesByFile.set(filePath, st)
       }
     }
@@ -672,7 +907,10 @@ export class TranscriptScanner {
         const [mtimeMs, sizeBytes, agent, isHelperFlag] = entry
         if (
           typeof mtimeMs !== 'number' ||
+          !Number.isFinite(mtimeMs) ||
           typeof sizeBytes !== 'number' ||
+          !Number.isFinite(sizeBytes) ||
+          sizeBytes < 0 ||
           !isAgentKind(agent) ||
           mtimeMs < cutoffMs
         ) {
@@ -699,6 +937,10 @@ export class TranscriptScanner {
     return this.dirtyHistoricalCache
   }
 
+  markHistoricalCacheDirty(): void {
+    this.dirtyHistoricalCache = true
+  }
+
   consumeHistoricalCacheSnapshot(now = Date.now()): HistoricalCachePayload | null {
     if (!this.dirtyHistoricalCache) return null
     this.dirtyHistoricalCache = false
@@ -721,140 +963,71 @@ export class TranscriptScanner {
       .sort((a, b) => b[1].updatedAtMs - a[1].updatedAtMs)
       .slice(0, MAX_HISTORICAL_CACHE_FILES)
 
-    let usedBytes = 32
-    for (let rank = 0; rank < candidates.length; rank++) {
-      const [filePath, st] = candidates[rank]
-      const keepFullDetail = st.lastMtimeMs >= fullTurnCutoffMs
-      const keepSessionMeta = keepFullDetail || rank < FULL_TITLE_ARCHIVE_COUNT
-      let serializedTurns: CachedTurnSummary[]
+    // Exact serialized JSON size accounting: {"files":{}} = 12 bytes
+    let usedBytes = 12
+    let recentFullBytes = 0
+    let addedFiles = 0
+    let nonSubagentMetaCount = 0
 
-      if (keepFullDetail) {
-        serializedTurns = Array.from(st.turnsByKey.values()).map((t) =>
-          compactTurnForCache(
-            {
-              k: t.turnKey,
-              ts: t.timestampMs,
-              in: t.input,
-              out: t.output,
-              rs: t.reasoning,
-              cr: t.cacheRead,
-              cw: t.cacheWrite,
-              tot: t.total,
-              dur: t.durationSec,
-              tps: t.tps,
-              m: t.model,
-              cost: t.explicitCostUsd
-            },
-            st.latestModel
-          )
+    for (const [filePath, st] of candidates) {
+      const wantsFullDetail = st.lastMtimeMs >= fullTurnCutoffMs
+      const keepSessionMeta =
+        wantsFullDetail || (!st.isSubagent && nonSubagentMetaCount < FULL_TITLE_ARCHIVE_COUNT)
+      const keyBytes = jsonUtf8Bytes(filePath) + 1 + (addedFiles > 0 ? 1 : 0)
+
+      let summary: CachedFileSummary
+      let entryBytes: number
+
+      if (wantsFullDetail) {
+        const fullSummary = buildCachedFileSummary(
+          filePath,
+          st,
+          true,
+          keepSessionMeta,
+          this.subagentMetaByFile
         )
+        const fullBytes = keyBytes + jsonUtf8Bytes(fullSummary)
+        if (
+          fullBytes <= MAX_SINGLE_FULL_ENTRY_BYTES &&
+          recentFullBytes + fullBytes <= RECENT_FULL_DETAIL_BUDGET_BYTES &&
+          usedBytes + fullBytes <= MAX_HISTORICAL_CACHE_BYTES
+        ) {
+          summary = fullSummary
+          entryBytes = fullBytes
+          recentFullBytes += fullBytes
+        } else {
+          // Downgrade oversized <=7d entry to compacted summary (preserving exact turnCount via `n`)
+          // so one huge session never blows the 1 MiB storage cap or starves >7d archives.
+          summary = buildCachedFileSummary(
+            filePath,
+            st,
+            false,
+            keepSessionMeta,
+            this.subagentMetaByFile
+          )
+          entryBytes = keyBytes + jsonUtf8Bytes(summary)
+        }
       } else {
-        // Older than 7 days: compact into lossless per-(localDay, model, hasCost, hasDur) summary turns
-        // so 30d Month + 30d prior-Month MoM token breakdowns, USD costs, daily buckets, and weighted avgTps stay exact.
-        const dayMap = new Map<
-          string,
-          {
-            k: string
-            ts: number
-            in: number
-            out: number
-            rs: number
-            cr: number
-            cw: number
-            tot: number
-            dur: number | null
-            tps: number | null
-            m: string | null
-            cost: number | null
-          }
-        >()
-        let bucketIdx = 0
-        for (const t of st.turnsByKey.values()) {
-          const d = new Date(t.timestampMs)
-          const dayKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
-          const hasCost = t.explicitCostUsd !== null && t.explicitCostUsd > 0 ? 1 : 0
-          const hasDur = t.durationSec !== null && t.tps !== null && t.tps > 0 ? 1 : 0
-          const bucketKey = `${dayKey}:${t.model || ''}:${hasCost}:${hasDur}`
-          const prev = dayMap.get(bucketKey)
-          if (!prev) {
-            dayMap.set(bucketKey, {
-              k: `d${bucketIdx++}`,
-              ts: t.timestampMs,
-              in: t.input,
-              out: t.output,
-              rs: t.reasoning,
-              cr: t.cacheRead,
-              cw: t.cacheWrite,
-              tot: t.total,
-              dur: hasDur ? t.durationSec : null,
-              tps: hasDur ? t.tps : null,
-              m: t.model,
-              cost: hasCost ? t.explicitCostUsd : null
-            })
-          } else {
-            prev.in += t.input
-            prev.out += t.output
-            prev.rs += t.reasoning
-            prev.cr += t.cacheRead
-            prev.cw += t.cacheWrite
-            prev.tot += t.total
-            if (t.timestampMs > prev.ts) prev.ts = t.timestampMs
-            if (hasDur && t.durationSec !== null) {
-              const nextDur = (prev.dur ?? 0) + t.durationSec
-              prev.dur = nextDur
-              prev.tps = nextDur > 0 ? +((prev.out + prev.rs) / nextDur).toFixed(1) : prev.tps
-            }
-            if (hasCost && t.explicitCostUsd !== null) {
-              prev.cost = (prev.cost ?? 0) + t.explicitCostUsd
-            }
-          }
-        }
-        serializedTurns = Array.from(dayMap.values()).map((t) => compactTurnForCache(t, st.latestModel))
+        summary = buildCachedFileSummary(
+          filePath,
+          st,
+          false,
+          keepSessionMeta,
+          this.subagentMetaByFile
+        )
+        entryBytes = keyBytes + jsonUtf8Bytes(summary)
       }
 
-      const metaStamp =
-        st.agent === 'claude' && st.isSubagent ? this.subagentMetaByFile.get(filePath) : undefined
-      const resolvedCwd = st.cwdIsHeuristic ? null : st.cwd
-      const summary: CachedFileSummary = {
-        sessionId: st.sessionId,
-        agent: st.agent,
-        sizeBytes: st.lastSizeBytes,
-        mtimeMs: st.lastMtimeMs,
-        updatedAtMs: st.updatedAtMs,
-        turns: serializedTurns
-      }
-      if (resolvedCwd) summary.cwd = resolvedCwd
-      if (st.latestModel) summary.latestModel = st.latestModel
-      if (keepSessionMeta) {
-        if (st.titleHint) summary.titleHint = st.titleHint
-        if (st.cliCustomTitle) summary.cliCustomTitle = st.cliCustomTitle
-        if (st.createdAtMs !== st.updatedAtMs) summary.createdAtMs = st.createdAtMs
-      }
-      if (st.isSubagent) summary.isSubagent = true
-      if (st.parentSessionId) summary.parentSessionId = st.parentSessionId
-      if (st.parentMessageUuid) summary.parentMessageUuid = st.parentMessageUuid
-      if (st.subagentId) summary.subagentId = st.subagentId
-      if (st.subagentName) summary.subagentName = st.subagentName
-      if (st.subagentRole) summary.subagentRole = st.subagentRole
-      if (metaStamp !== undefined) {
-        summary.subagentMetaMtimeMs = metaStamp ? metaStamp.mtimeMs : null
-        summary.subagentMetaSize = metaStamp ? metaStamp.size : null
-      }
-      if (keepFullDetail) {
-        if (st.spawnedSubagentsByAgentId && Object.keys(st.spawnedSubagentsByAgentId).length > 0) {
-          summary.spawnedSubagentsByAgentId = st.spawnedSubagentsByAgentId
-        }
-        if (st.messageUuids.length > 0) summary.messageUuids = st.messageUuids
-        if (st.reasoningLevels.length > 0) summary.reasoningLevels = st.reasoningLevels
-        if (st.lastEventState) summary.lastEventState = st.lastEventState
-      }
-
-      const entryBytes = Buffer.byteLength(filePath, 'utf8') + Buffer.byteLength(JSON.stringify(summary), 'utf8') + 6
-      if (rank > 0 && usedBytes + entryBytes > MAX_HISTORICAL_CACHE_BYTES) {
-        break
+      if (usedBytes + entryBytes > MAX_HISTORICAL_CACHE_BYTES) {
+        // Use continue instead of break so smaller >7d entries still fit remaining space
+        continue
       }
       usedBytes += entryBytes
       files[filePath] = summary
+      addedFiles++
+      if (!st.isSubagent && keepSessionMeta) {
+        nonSubagentMetaCount++
+      }
     }
 
     const skipEntries = Array.from(this.skippedFiles.entries())
@@ -871,6 +1044,8 @@ export class TranscriptScanner {
     if (skipEntries.length > 0) {
       const skipped: Record<string, CachedSkippedEntry> = {}
       let addedSkips = 0
+      // Wrapper overhead when adding first skipped key: ,"skipped":{} = 13 bytes
+      const skippedWrapperBytes = 13
       for (const [filePath, marker] of skipEntries) {
         const tuple: CachedSkippedEntry = [
           marker.mtimeMs,
@@ -878,8 +1053,12 @@ export class TranscriptScanner {
           marker.agent,
           marker.isInternalHelper ? 1 : 0
         ]
-        const entryBytes = Buffer.byteLength(filePath, 'utf8') + 48
-        if (usedBytes + entryBytes > MAX_HISTORICAL_CACHE_BYTES) break
+        const entryBytes =
+          (addedSkips === 0 ? skippedWrapperBytes : 1) +
+          jsonUtf8Bytes(filePath) +
+          1 +
+          jsonUtf8Bytes(tuple)
+        if (usedBytes + entryBytes > MAX_HISTORICAL_CACHE_BYTES) continue
         usedBytes += entryBytes
         skipped[filePath] = tuple
         addedSkips++
@@ -1013,6 +1192,7 @@ export class TranscriptScanner {
     const next = new Set(agents)
     const same = next.size === this.disabledAgents.size && [...next].every((a) => this.disabledAgents.has(a))
     if (same) return
+    this.scannerGeneration++
     this.disabledAgents = next
     for (const [filePath, st] of this.statesByFile) {
       if (!next.has(st.agent)) continue
@@ -1029,6 +1209,7 @@ export class TranscriptScanner {
     this.lastJournalRefreshMs = 0
     // Force a fresh discovery so re-enabled agents are picked up immediately.
     this.cachedDiscovered = []
+    this.hasCompletedDiscovery = false
     this.lastFullDiscoveryMs = 0
   }
 
@@ -1037,7 +1218,8 @@ export class TranscriptScanner {
     state: SessionTranscriptState,
     mtimeMs: number,
     todayStartMs: number,
-    hasMore: boolean
+    hasMore: boolean,
+    changed = true
   ): void {
     if (hasMore) {
       this.incompleteFiles.add(filePath)
@@ -1046,16 +1228,28 @@ export class TranscriptScanner {
     this.incompleteFiles.delete(filePath)
     if (mtimeMs < todayStartMs) {
       if (state.isInternalHelper || state.turnsByKey.size === 0) {
-        this.skippedFiles.set(filePath, {
-          mtimeMs: state.lastMtimeMs,
-          sizeBytes: state.lastSizeBytes,
-          agent: state.agent,
-          isInternalHelper: state.isInternalHelper
-        })
+        const prev = this.skippedFiles.get(filePath)
+        const sameMarker =
+          prev !== undefined &&
+          Math.abs(prev.mtimeMs - state.lastMtimeMs) < 1 &&
+          prev.sizeBytes === state.lastSizeBytes &&
+          prev.agent === state.agent &&
+          prev.isInternalHelper === state.isInternalHelper
+        if (!sameMarker) {
+          this.skippedFiles.set(filePath, {
+            mtimeMs: state.lastMtimeMs,
+            sizeBytes: state.lastSizeBytes,
+            agent: state.agent,
+            isInternalHelper: state.isInternalHelper
+          })
+          this.dirtyHistoricalCache = true
+        }
       } else {
-        this.skippedFiles.delete(filePath)
+        const hadSkip = this.skippedFiles.delete(filePath)
+        if (changed || hadSkip) {
+          this.dirtyHistoricalCache = true
+        }
       }
-      this.dirtyHistoricalCache = true
     } else {
       this.skippedFiles.delete(filePath)
     }
@@ -1078,7 +1272,7 @@ export class TranscriptScanner {
     return Boolean(
       existing &&
         !this.incompleteFiles.has(disc.filePath) &&
-        existing.offsetBytes === disc.sizeBytes &&
+        existing.lastSizeBytes === disc.sizeBytes &&
         Math.abs(existing.lastMtimeMs - disc.mtimeMs) < 1
     )
   }
@@ -1137,6 +1331,9 @@ export class TranscriptScanner {
    */
   pollHotFiles(now = Date.now(), targetSessionKey?: string): SessionTranscriptState[] {
     if (this.cachedDiscovered.length === 0) {
+      if (this.hasCompletedDiscovery || this.asyncScansInFlight > 0) {
+        return this.getSessions()
+      }
       return this.scan({ now })
     }
     const hotCutoff = now - 6 * 3600_000
@@ -1145,6 +1342,7 @@ export class TranscriptScanner {
     const todayStartMs = todayStart.getTime()
 
     for (const disc of this.cachedDiscovered) {
+      if (this.disabledAgents.has(disc.agent)) continue
       const existing = this.statesByFile.get(disc.filePath)
       const isTarget =
         Boolean(targetSessionKey) &&
@@ -1182,7 +1380,8 @@ export class TranscriptScanner {
           ingested.state,
           ingested.chunkMtimeMs,
           todayStartMs,
-          ingested.hasMore
+          ingested.hasMore,
+          ingested.changed
         )
       }
     }
@@ -1212,6 +1411,7 @@ export class TranscriptScanner {
 
     if (doFullWalk) {
       this.cachedDiscovered = this.discoverAllFiles(cutoffMs)
+      this.hasCompletedDiscovery = true
       this.lastFullDiscoveryMs = now
     } else {
       const hotCutoff = now - 2 * 3600_000
@@ -1232,6 +1432,7 @@ export class TranscriptScanner {
     const todayStartMs = todayStart.getTime()
 
     for (const disc of this.cachedDiscovered) {
+      if (this.disabledAgents.has(disc.agent)) continue
       activePaths.add(disc.filePath)
       if (this.isUnchangedSkipped(disc)) continue
       const existing = this.statesByFile.get(disc.filePath)
@@ -1258,7 +1459,8 @@ export class TranscriptScanner {
           ingested.state,
           ingested.chunkMtimeMs,
           todayStartMs,
-          ingested.hasMore
+          ingested.hasMore,
+          ingested.changed
         )
       }
     }
@@ -1277,150 +1479,160 @@ export class TranscriptScanner {
    * never stall on multi-GB histories.
    */
   async scanAsync(options: ScanAsyncOptions = {}): Promise<SessionTranscriptState[]> {
-    const now = options.now ?? Date.now()
-    const cutoffMs = now - this.lookbackDays * 86_400_000
-    const yieldBudgetMs = options.yieldBudgetMs ?? DEFAULT_YIELD_BUDGET_MS
-    const maxBytesPerSlice = options.maxBytesPerSlice ?? DEFAULT_MAX_BYTES_PER_SLICE
-    const progressIntervalMs = options.progressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS
-    const shouldStop = options.shouldStop
-    const yieldState = { lastYieldMs: performance.now(), budgetMs: yieldBudgetMs, shouldStop }
+    const gen = this.scannerGeneration
+    const isStopped = () => Boolean(options.shouldStop?.()) || this.scannerGeneration !== gen
+    this.asyncScansInFlight++
+    try {
+      const now = options.now ?? Date.now()
+      const cutoffMs = now - this.lookbackDays * 86_400_000
+      const yieldBudgetMs = options.yieldBudgetMs ?? DEFAULT_YIELD_BUDGET_MS
+      const maxBytesPerSlice = options.maxBytesPerSlice ?? DEFAULT_MAX_BYTES_PER_SLICE
+      const progressIntervalMs = options.progressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS
+      const yieldState = { lastYieldMs: performance.now(), budgetMs: yieldBudgetMs, shouldStop: isStopped }
 
-    const maybeYield = async (force = false): Promise<boolean> => {
-      if (shouldStop?.()) return true
-      if (force || performance.now() - yieldState.lastYieldMs >= yieldBudgetMs) {
-        await yieldToEventLoop()
-        yieldState.lastYieldMs = performance.now()
-        if (shouldStop?.()) return true
+      const maybeYield = async (force = false): Promise<boolean> => {
+        if (isStopped()) return true
+        if (force || performance.now() - yieldState.lastYieldMs >= yieldBudgetMs) {
+          await yieldToEventLoop()
+          yieldState.lastYieldMs = performance.now()
+          if (isStopped()) return true
+        }
+        return false
       }
-      return false
-    }
 
-    if (shouldStop?.()) return this.getSessions()
+      if (isStopped()) return this.getSessions()
 
-    if (options.forceFullDiscovery || now - this.lastJournalRefreshMs >= 2000) {
-      this.journalIndex = readOrcaJournalIndex(
-        this.orcaAppDirs,
-        this.homeDir,
-        this.knownWorkspacePaths,
-        this.disabledAgents
-      )
-      this.lastJournalRefreshMs = now
-      if (await maybeYield()) return this.getSessions()
-    }
-
-    const doFullWalk =
-      !options.reuseDiscovery &&
-      (Boolean(options.forceFullDiscovery) ||
-        this.cachedDiscovered.length === 0 ||
-        now - this.lastFullDiscoveryMs >= 12_000)
-
-    if (doFullWalk) {
-      const discovered = await this.discoverAllFilesAsync(cutoffMs, yieldState)
-      if (!discovered || shouldStop?.()) return this.getSessions()
-      if (options.sortNewestFirst) {
-        discovered.sort((a, b) => b.mtimeMs - a.mtimeMs)
+      if (options.forceFullDiscovery || now - this.lastJournalRefreshMs >= 2000) {
+        this.journalIndex = readOrcaJournalIndex(
+          this.orcaAppDirs,
+          this.homeDir,
+          this.knownWorkspacePaths,
+          this.disabledAgents
+        )
+        this.lastJournalRefreshMs = now
+        if (await maybeYield()) return this.getSessions()
       }
-      this.cachedDiscovered = discovered
-      this.lastFullDiscoveryMs = now
-      const activePaths = new Set<string>(discovered.map((d) => d.filePath))
-      this.pruneInactiveFiles(activePaths)
-    } else if (!options.reuseDiscovery) {
-      const hotCutoff = now - 2 * 3600_000
-      for (let i = 0; i < this.cachedDiscovered.length; i++) {
-        const item = this.cachedDiscovered[i]
-        if (item.mtimeMs >= hotCutoff) {
-          const st = safeStat(item.filePath)
-          if (st) {
-            item.mtimeMs = st.mtimeMs
-            item.sizeBytes = st.size
+
+      const doFullWalk =
+        !options.reuseDiscovery &&
+        (Boolean(options.forceFullDiscovery) ||
+          !this.hasCompletedDiscovery ||
+          now - this.lastFullDiscoveryMs >= 12_000)
+
+      if (doFullWalk) {
+        const discovered = await this.discoverAllFilesAsync(cutoffMs, yieldState)
+        if (!discovered || isStopped()) return this.getSessions()
+        if (options.sortNewestFirst) {
+          discovered.sort((a, b) => b.mtimeMs - a.mtimeMs)
+        }
+        this.cachedDiscovered = discovered
+        this.hasCompletedDiscovery = true
+        this.lastFullDiscoveryMs = now
+        const activePaths = new Set<string>(discovered.map((d) => d.filePath))
+        this.pruneInactiveFiles(activePaths)
+      } else if (!options.reuseDiscovery) {
+        const hotCutoff = now - 2 * 3600_000
+        for (let i = 0; i < this.cachedDiscovered.length; i++) {
+          const item = this.cachedDiscovered[i]
+          if (item.mtimeMs >= hotCutoff) {
+            const st = safeStat(item.filePath)
+            if (st) {
+              item.mtimeMs = st.mtimeMs
+              item.sizeBytes = st.size
+            }
+          }
+          if ((i & 31) === 31 && (await maybeYield())) return this.getSessions()
+        }
+      }
+
+      // Iterate over a local snapshot so concurrent hot passes cannot mutate the loop array
+      const targets = options.sortNewestFirst
+        ? [...this.cachedDiscovered].sort((a, b) => b.mtimeMs - a.mtimeMs)
+        : [...this.cachedDiscovered]
+
+      const todayStart = new Date(now)
+      todayStart.setHours(0, 0, 0, 0)
+      const todayStartMs = todayStart.getTime()
+
+      let lastProgressMs = performance.now()
+      let processedCount = 0
+      let newlyIngestedSinceProgress = 0
+      const totalTargets =
+        options.minMtimeMs !== undefined
+          ? targets.filter((d) => d.mtimeMs >= options.minMtimeMs!).length
+          : targets.length
+
+      for (const disc of targets) {
+        if (isStopped()) return this.getSessions()
+        if (this.disabledAgents.has(disc.agent)) continue
+        if (options.minMtimeMs !== undefined && disc.mtimeMs < options.minMtimeMs) continue
+        processedCount++
+
+        if (this.isUnchangedSkipped(disc)) {
+          if (await maybeYield()) return this.getSessions()
+          continue
+        }
+
+        let existing = this.statesByFile.get(disc.filePath)
+        if (this.isUnchangedState(disc, existing)) {
+          this.refreshUnchangedSubagentMeta(existing, disc.mtimeMs, todayStartMs)
+          if (await maybeYield()) return this.getSessions()
+          continue
+        }
+
+        if (disc.agent === 'gemini' && disc.filePath.endsWith('.json')) {
+          this.ingestGeminiJsonFile(disc, todayStartMs)
+          newlyIngestedSinceProgress++
+        } else {
+          while (true) {
+            if (isStopped()) return this.getSessions()
+            if (this.disabledAgents.has(disc.agent)) break
+            existing = this.statesByFile.get(disc.filePath)
+            const ingested = ingestJsonlTranscript(
+              this.statesByFile,
+              disc,
+              existing,
+              this.subagentMetaByFile,
+              maxBytesPerSlice
+            )
+            if (!ingested) break
+            this.recordArchivedOutcome(
+              disc.filePath,
+              ingested.state,
+              ingested.chunkMtimeMs,
+              todayStartMs,
+              ingested.hasMore,
+              ingested.changed
+            )
+            if (ingested.changed) newlyIngestedSinceProgress++
+            if (!ingested.hasMore) break
+            // Always yield between multi-MB slices of a large file
+            if (await maybeYield(true)) return this.getSessions()
           }
         }
-        if ((i & 31) === 31 && (await maybeYield())) return this.getSessions()
-      }
-    }
 
-    // Iterate over a local snapshot so concurrent hot passes cannot mutate the loop array
-    const targets = options.sortNewestFirst
-      ? [...this.cachedDiscovered].sort((a, b) => b.mtimeMs - a.mtimeMs)
-      : [...this.cachedDiscovered]
-
-    const todayStart = new Date(now)
-    todayStart.setHours(0, 0, 0, 0)
-    const todayStartMs = todayStart.getTime()
-
-    let lastProgressMs = performance.now()
-    let processedCount = 0
-    let newlyIngestedSinceProgress = 0
-    const totalTargets =
-      options.minMtimeMs !== undefined
-        ? targets.filter((d) => d.mtimeMs >= options.minMtimeMs!).length
-        : targets.length
-
-    for (const disc of targets) {
-      if (shouldStop?.()) return this.getSessions()
-      if (options.minMtimeMs !== undefined && disc.mtimeMs < options.minMtimeMs) continue
-      processedCount++
-
-      if (this.isUnchangedSkipped(disc)) {
-        if (await maybeYield()) return this.getSessions()
-        continue
-      }
-
-      let existing = this.statesByFile.get(disc.filePath)
-      if (this.isUnchangedState(disc, existing)) {
-        this.refreshUnchangedSubagentMeta(existing, disc.mtimeMs, todayStartMs)
-        if (await maybeYield()) return this.getSessions()
-        continue
-      }
-
-      if (disc.agent === 'gemini' && disc.filePath.endsWith('.json')) {
-        this.ingestGeminiJsonFile(disc, todayStartMs)
-        newlyIngestedSinceProgress++
-      } else {
-        while (true) {
-          if (shouldStop?.()) return this.getSessions()
-          existing = this.statesByFile.get(disc.filePath)
-          const ingested = ingestJsonlTranscript(
-            this.statesByFile,
-            disc,
-            existing,
-            this.subagentMetaByFile,
-            maxBytesPerSlice
-          )
-          if (!ingested) break
-          this.recordArchivedOutcome(
-            disc.filePath,
-            ingested.state,
-            ingested.chunkMtimeMs,
-            todayStartMs,
-            ingested.hasMore
-          )
-          newlyIngestedSinceProgress++
-          if (!ingested.hasMore) break
-          // Always yield between multi-MB slices of a large file
-          if (await maybeYield(true)) return this.getSessions()
+        if (
+          options.onProgress &&
+          newlyIngestedSinceProgress > 0 &&
+          performance.now() - lastProgressMs >= progressIntervalMs
+        ) {
+          this.applyJournalSessionHints(now)
+          lastProgressMs = performance.now()
+          newlyIngestedSinceProgress = 0
+          await options.onProgress({ processedFiles: processedCount, totalFiles: totalTargets })
+          yieldState.lastYieldMs = performance.now()
+          if (isStopped()) return this.getSessions()
+        } else if (await maybeYield()) {
+          return this.getSessions()
         }
       }
 
-      if (
-        options.onProgress &&
-        newlyIngestedSinceProgress > 0 &&
-        performance.now() - lastProgressMs >= progressIntervalMs
-      ) {
-        this.applyJournalSessionHints(now)
-        lastProgressMs = performance.now()
-        newlyIngestedSinceProgress = 0
-        await options.onProgress({ processedFiles: processedCount, totalFiles: totalTargets })
-        yieldState.lastYieldMs = performance.now()
-        if (shouldStop?.()) return this.getSessions()
-      } else if (await maybeYield()) {
-        return this.getSessions()
-      }
+      if (isStopped()) return this.getSessions()
+      this.applyJournalSessionHints(now)
+      return this.getSessions()
+    } finally {
+      this.asyncScansInFlight--
     }
-
-    if (shouldStop?.()) return this.getSessions()
-    this.applyJournalSessionHints(now)
-    return this.getSessions()
   }
 
   private collectDiscoveryRoots(): {

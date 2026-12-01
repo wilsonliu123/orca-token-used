@@ -22,6 +22,8 @@ export interface ParsedTurnUsage {
   tps: number | null
   model: string | null
   explicitCostUsd: number | null
+  /** Aggregated turn count represented by this entry when compacted (>1); defaults to 1 */
+  turnCount?: number
 }
 
 export type TranscriptEventState = 'working' | 'waiting' | 'done'
@@ -44,6 +46,8 @@ export interface SessionTranscriptState {
   cliCustomTitle: string | null
   titleHint: string | null
   isInternalHelper: boolean
+  /** True when turns were hydrated from compacted summary buckets rather than raw per-turn keys */
+  isCompacted?: boolean
   isSubagent: boolean
   parentSessionId: string | null
   parentMessageUuid: string | null
@@ -93,6 +97,7 @@ export function createEmptySessionState(
     cliCustomTitle: null,
     titleHint: null,
     isInternalHelper: false,
+    isCompacted: false,
     isSubagent: false,
     parentSessionId: null,
     parentMessageUuid: null,
@@ -127,24 +132,35 @@ export function readCompleteJsonlChunk(
   filePath: string,
   fromOffset: number,
   maxBytesPerCall?: number
-): { lines: string[]; nextOffset: number; fileSize: number; mtimeMs: number; hasMore: boolean } {
-  const stat = fs.statSync(filePath)
-  const fileSize = stat.size
-  const mtimeMs = stat.mtimeMs
-
-  // Handle file truncation or replacement
-  const startOffset = fromOffset > fileSize || fromOffset < 0 ? 0 : fromOffset
-  if (fileSize === startOffset) {
-    return { lines: [], nextOffset: startOffset, fileSize, mtimeMs, hasMore: false }
-  }
-
-  const byteBudget =
-    typeof maxBytesPerCall === 'number' && Number.isFinite(maxBytesPerCall) && maxBytesPerCall > 0
-      ? Math.floor(maxBytesPerCall)
-      : null
-
+): {
+  lines: string[]
+  nextOffset: number
+  fileSize: number
+  mtimeMs: number
+  hasMore: boolean
+  truncated: boolean
+} {
   const fd = fs.openSync(filePath, 'r')
   try {
+    const stat = fs.fstatSync(fd)
+    const fileSize = stat.size
+    const mtimeMs = stat.mtimeMs
+    if (!stat.isFile()) {
+      return { lines: [], nextOffset: 0, fileSize: 0, mtimeMs, hasMore: false, truncated: false }
+    }
+
+    // Handle file truncation or replacement using the live fstat size
+    const truncated = fromOffset > fileSize
+    const startOffset = truncated || fromOffset < 0 ? 0 : fromOffset
+    if (fileSize === startOffset) {
+      return { lines: [], nextOffset: startOffset, fileSize, mtimeMs, hasMore: false, truncated }
+    }
+
+    const byteBudget =
+      typeof maxBytesPerCall === 'number' && Number.isFinite(maxBytesPerCall) && maxBytesPerCall > 0
+        ? Math.floor(maxBytesPerCall)
+        : null
+
     const windowCap =
       byteBudget !== null ? Math.min(STREAM_WINDOW_BYTES, Math.max(4096, byteBudget)) : STREAM_WINDOW_BYTES
     const windowBuf = Buffer.allocUnsafe(Math.min(windowCap, fileSize - startOffset))
@@ -209,7 +225,8 @@ export function readCompleteJsonlChunk(
       nextOffset: lineStartOffset,
       fileSize,
       mtimeMs,
-      hasMore: stopEarly && lineStartOffset < fileSize
+      hasMore: stopEarly && lineStartOffset < fileSize,
+      truncated
     }
   } finally {
     fs.closeSync(fd)

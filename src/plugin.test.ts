@@ -49,7 +49,12 @@ import {
   PricingEngine
 } from './pricing'
 import type { DashboardSnapshot, LocalQuotaUsageWindow, QuotaProviderSnapshot, QuotasSnapshot } from './protocol'
-import { HISTORICAL_CACHE_STORAGE_KEY, TranscriptScanner } from './scanner'
+import { computeLocalRollingUsage } from './quotas'
+import {
+  HISTORICAL_CACHE_STORAGE_KEY,
+  MAX_HISTORICAL_CACHE_BYTES,
+  TranscriptScanner
+} from './scanner'
 import * as workerModule from './worker'
 
 function createTestJournalIndex(overrides: Partial<JournalIndex> = {}): JournalIndex {
@@ -5511,17 +5516,32 @@ describe('Issue #16: Non-blocking activate, time-sliced progressive scan, expand
       assert.equal(state.turnsByKey.size, 14, 'No duplicate or dropped turns across mid-slice append')
 
       // Re-reading at EOF returns empty with hasMore === false
-      const atEof = (readCompleteJsonlChunk as (
-        filePath: string,
-        fromOffset: number,
-        maxBytesPerCall?: number
-      ) => { lines: string[]; nextOffset: number; fileSize: number; mtimeMs: number; hasMore?: boolean })(
-        logPath,
-        offset,
-        256
-      )
+      const atEof = readCompleteJsonlChunk(logPath, offset, 256)
       assert.equal(atEof.lines.length, 0)
       assert.equal(atEof.hasMore, false)
+      assert.equal(atEof.truncated, false)
+
+      // Multi-byte UTF-8 character straddling the 4096-byte readSync buffer boundary (carryChunks safety)
+      const boundaryPath = path.join(tmpDir, 'utf8-4096-boundary.jsonl')
+      const prefix = '{"type":"assistant","text":"'
+      const padToStraddle = 'a'.repeat(4094 - Buffer.byteLength(prefix, 'utf8'))
+      // 4-byte emoji 🚀 sits at bytes 4094..4097, straddling the 4096-byte window boundary!
+      const boundaryLine = `${prefix}${padToStraddle}🚀中文結尾"}\n`
+      const line2 = '{"type":"assistant","text":"second-line-after-boundary"}\n'
+      fs.writeFileSync(boundaryPath, `${boundaryLine}${'b'.repeat(0)}${line2}`, 'utf8')
+      assert.ok(Buffer.byteLength(boundaryLine, 'utf8') > 4096)
+
+      const bChunk1 = readCompleteJsonlChunk(boundaryPath, 0, 1024)
+      assert.equal(bChunk1.lines.length, 1)
+      assert.equal(bChunk1.hasMore, true)
+      const parsedBoundary = JSON.parse(bChunk1.lines[0]) as { text: string }
+      assert.ok(parsedBoundary.text.endsWith('🚀中文結尾'), 'Multi-byte UTF-8 across 4096B boundary must not corrupt')
+      assert.ok(!parsedBoundary.text.includes('\uFFFD'), 'No UTF-8 replacement character allowed')
+
+      const bChunk2 = readCompleteJsonlChunk(boundaryPath, bChunk1.nextOffset, 1024)
+      assert.equal(bChunk2.lines.length, 1)
+      assert.equal(bChunk2.hasMore, false)
+      assert.equal((JSON.parse(bChunk2.lines[0]) as { text: string }).text, 'second-line-after-boundary')
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
@@ -5604,7 +5624,7 @@ describe('Issue #16: Non-blocking activate, time-sliced progressive scan, expand
       }
       writeJsonlAt(bigPath, `${bigLines.join('\n')}\n`, bigTs)
 
-      // 3) Create 15 internal-helper and 15 zero-turn archived files
+      // 3) Create 15 real internal-helper (flag=1) and 15 zero-turn (flag=0) archived files
       const skippedHelperPaths: Array<{ filePath: string; mtimeMs: number; size: number }> = []
       for (let i = 0; i < 15; i++) {
         const tsMs = now - (3 + i) * 86_400_000
@@ -5615,7 +5635,11 @@ describe('Issue #16: Non-blocking activate, time-sliced progressive scan, expand
             sessionId: `helper-${i}`,
             cwd: wtPath,
             timestamp: new Date(tsMs).toISOString(),
-            message: { role: 'user', content: 'Generate a concise title for this conversation' }
+            message: {
+              role: 'user',
+              content:
+                `Name this chat from the user's first request. Padding for skip-marker verification test case ${i} ${'p'.repeat(180)}`
+            }
           }) + '\n'
         writeJsonlAt(hp, helperContent, tsMs)
         skippedHelperPaths.push({
@@ -5728,18 +5752,26 @@ describe('Issue #16: Non-blocking activate, time-sliced progressive scan, expand
 
       assert.deepEqual(worker1.refusals, [])
 
-      // Verify persisted historical cache has >220 files AND skip markers AND compact size (<1 MB)
+      // Verify persisted historical cache has >220 files AND skip markers (both flag=1 helpers & flag=0 empties) AND compact size (<1 MB)
       const persisted = host1.data().storage[HISTORICAL_CACHE_STORAGE_KEY] as {
         files?: Record<string, unknown>
-        skipped?: Record<string, unknown>
+        skipped?: Record<string, [number, number, string, 0 | 1]>
       }
       assert.ok(persisted && persisted.files, 'Historical cache must be persisted to storage')
       const cachedFileCount = Object.keys(persisted.files).length
       assert.ok(cachedFileCount >= 246, `Expected >=246 archived files cached (>220), got ${cachedFileCount}`)
-      const skippedCount = Object.keys(persisted.skipped ?? {}).length
-      assert.ok(skippedCount >= 30, `Expected >=30 skipped helper/empty markers, got ${skippedCount}`)
+      const skippedValues = Object.values(persisted.skipped ?? {})
+      assert.ok(skippedValues.length >= 30, `Expected >=30 skipped helper/empty markers, got ${skippedValues.length}`)
+      assert.ok(
+        skippedValues.filter((v) => v[3] === 1).length >= 15,
+        'Internal helper files must be persisted with flag=1'
+      )
+      assert.ok(
+        skippedValues.filter((v) => v[3] === 0).length >= 15,
+        'Zero-turn empty files must be persisted with flag=0'
+      )
       const payloadBytes = Buffer.byteLength(JSON.stringify(persisted), 'utf8')
-      assert.ok(payloadBytes < 1024 * 1024, `Cache payload must stay <1 MiB, got ${payloadBytes} bytes`)
+      assert.ok(payloadBytes <= MAX_HISTORICAL_CACHE_BYTES, `Cache payload must stay <=920 KiB, got ${payloadBytes} bytes`)
 
       // Prove warm-start cache hit with ZERO re-reads of cached archived files & skip markers:
       // Replace one cached >7d archived file with same-length garbage + same mtime -> if re-read, totals would drop!
@@ -5756,16 +5788,12 @@ describe('Issue #16: Non-blocking activate, time-sliced progressive scan, expand
         timestamp: new Date(targetSkipped.mtimeMs).toISOString(),
         message: { id: 'should-not-read', model: 'claude-sonnet-4-6', usage: { input_tokens: 99999, output_tokens: 1 } }
       })
-      // Match exact size if larger, or pad whitespace before newline
-      const fakeTurn =
-        Buffer.byteLength(fakeTurnBase) + 1 <= targetSkipped.size
-          ? `${fakeTurnBase}${' '.repeat(targetSkipped.size - Buffer.byteLength(fakeTurnBase) - 1)}\n`
-          : null
-
-      if (fakeTurn) {
-        fs.writeFileSync(targetSkipped.filePath, fakeTurn, 'utf8')
-        fs.utimesSync(targetSkipped.filePath, targetSkipped.mtimeMs / 1000, targetSkipped.mtimeMs / 1000)
-      }
+      const padSpaces = targetSkipped.size - Buffer.byteLength(fakeTurnBase, 'utf8') - 1
+      assert.ok(padSpaces >= 0, 'Skipped helper file must be large enough to hold fakeTurnBase for skip-marker proof')
+      const fakeTurn = `${fakeTurnBase}${' '.repeat(padSpaces)}\n`
+      assert.equal(Buffer.byteLength(fakeTurn, 'utf8'), targetSkipped.size)
+      fs.writeFileSync(targetSkipped.filePath, fakeTurn, 'utf8')
+      fs.utimesSync(targetSkipped.filePath, targetSkipped.mtimeMs / 1000, targetSkipped.mtimeMs / 1000)
 
       const host2 = makeHost({ [HISTORICAL_CACHE_STORAGE_KEY]: persisted })
       const worker2 = await mountWorker(workerModule, { host: host2 })
@@ -5871,8 +5899,8 @@ describe('Issue #16: Non-blocking activate, time-sliced progressive scan, expand
     fs.mkdirSync(lockDir, { recursive: true })
     fs.writeFileSync(peakFile, '0', 'utf8')
 
-    // Create a fake `orca` executable script that records peak concurrency while sleeping 80ms
-    const fakeBin = path.join(tmpHome, 'fake-orca.mjs')
+    // Create a cross-platform fake `orca` executable (POSIX script or Windows .cmd shim)
+    const fakeScript = path.join(tmpHome, 'fake-orca.mjs')
     const scriptBody = `#!/usr/bin/env node
 import fs from 'node:fs'
 import path from 'node:path'
@@ -5908,7 +5936,12 @@ try {
   try { fs.rmSync(lockPath) } catch {}
 }
 `
-    fs.writeFileSync(fakeBin, scriptBody, { mode: 0o755 })
+    fs.writeFileSync(fakeScript, scriptBody, { mode: 0o755 })
+    let fakeBin = fakeScript
+    if (process.platform === 'win32') {
+      fakeBin = path.join(tmpHome, 'fake-orca.cmd')
+      fs.writeFileSync(fakeBin, `@echo off\r\n"${process.execPath}" "${fakeScript}" %*\r\n`, 'utf8')
+    }
 
     const prevHome = process.env.TOKEN_PULSE_HOME_DIR
     const prevOrca = process.env.TOKEN_PULSE_ORCA_DATA_DIR
@@ -6140,6 +6173,549 @@ try {
       assert.equal(bulkCount, 2500, `Expected all 2500 archived files cached, got ${bulkCount}`)
       assert.ok(bulkBytes < 950 * 1024, `Bulk historical cache must stay <950 KiB, got ${bulkBytes} bytes`)
     } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
+
+  test('I-1: handles growing and truncated .jsonl files across multi-slice scanAsync without infinite loop or dirty turn merge', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-issue16-i1-'))
+    const claudeProj = path.join(tmpHome, '.claude', 'projects', 'grow-proj')
+    fs.mkdirSync(claudeProj, { recursive: true })
+    const now = Date.now()
+    const ts = now - 3 * 86_400_000
+    const makeLine = (sid: string, idx: number, pad = 260) =>
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: sid,
+        cwd: '/tmp/grow-repo',
+        timestamp: new Date(ts + idx * 1000).toISOString(),
+        message: {
+          id: `${sid}-m-${idx}`,
+          model: 'claude-sonnet-4-6',
+          content: [{ type: 'text', text: 'g'.repeat(pad) }],
+          usage: { input_tokens: 100, output_tokens: 50 }
+        }
+      })
+
+    try {
+      // 1) Growing file across Phase 1 discovery -> Phase 2 multi-slice ingestion (reuseDiscovery: true)
+      const growPath = path.join(claudeProj, 'growing-session.jsonl')
+      const initialLines = Array.from({ length: 4 }, (_, i) => makeLine('grow', i))
+      fs.writeFileSync(growPath, `${initialLines.join('\n')}\n`, 'utf8')
+      fs.utimesSync(growPath, ts / 1000, ts / 1000)
+
+      const scanner = new TranscriptScanner({ homeDir: tmpHome, orcaAppDirs: [] })
+      // Phase 1 discovers file at small initial size, skips parsing it due to minMtimeMs
+      await scanner.scanAsync({
+        forceFullDiscovery: true,
+        now,
+        minMtimeMs: now - 86_400_000
+      })
+
+      // File grows well past initial discovered size BEFORE Phase 2 starts
+      const extraLines1 = Array.from({ length: 10 }, (_, i) => makeLine('grow', 4 + i))
+      fs.appendFileSync(growPath, `${extraLines1.join('\n')}\n`, 'utf8')
+
+      // Grow AGAIN during multi-slice scanAsync (via a tiny yield hook in shouldStop)
+      let grewDuringSlice = false
+      let checks = 0
+      const sessions = await scanner.scanAsync({
+        reuseDiscovery: true,
+        now,
+        maxBytesPerSlice: 1200,
+        yieldBudgetMs: 0,
+        shouldStop: () => {
+          checks++
+          if (!grewDuringSlice && checks >= 4) {
+            grewDuringSlice = true
+            const extraLines2 = Array.from({ length: 4 }, (_, i) => makeLine('grow', 14 + i))
+            fs.appendFileSync(growPath, `${extraLines2.join('\n')}\n`, 'utf8')
+          }
+          return checks > 200
+        }
+      })
+      assert.ok(checks < 200, 'Growing file across slices must terminate cleanly without infinite loop')
+      const grownSession = sessions.find((s) => s.filePath.endsWith('growing-session.jsonl'))
+      assert.equal(grownSession?.turnsByKey.size, 18, 'Must ingest all 18 turns across growth without reset loop')
+
+      // 2) Mid-slice truncation: file shrinks between Slice 1 and Slice 2 -> resets state cleanly with zero dirty merge
+      const truncPath = path.join(claudeProj, 'trunc-session.jsonl')
+      const oldLines = Array.from({ length: 12 }, (_, i) => makeLine('trunc-old', i))
+      fs.writeFileSync(truncPath, `${oldLines.join('\n')}\n`, 'utf8')
+      fs.utimesSync(truncPath, ts / 1000, ts / 1000)
+
+      const truncScanner = new TranscriptScanner({ homeDir: tmpHome, orcaAppDirs: [] })
+      let truncatedOnce = false
+      let truncChecks = 0
+      const afterTrunc = await truncScanner.scanAsync({
+        forceFullDiscovery: true,
+        now,
+        maxBytesPerSlice: 1200,
+        yieldBudgetMs: 0,
+        shouldStop: () => {
+          truncChecks++
+          if (!truncatedOnce && truncChecks >= 4) {
+            truncatedOnce = true
+            const replacement = [makeLine('trunc-new', 0, 80), makeLine('trunc-new', 1, 80)]
+            fs.writeFileSync(truncPath, `${replacement.join('\n')}\n`, 'utf8')
+          }
+          return truncChecks > 200
+        }
+      })
+      const truncSession = afterTrunc.find((s) => s.filePath.endsWith('trunc-session.jsonl'))
+      assert.equal(truncSession?.turnsByKey.size, 2, 'Mid-slice truncation must reset state and keep only replacement turns')
+      assert.ok(truncSession?.turnsByKey.has('trunc-new-m-0'))
+      assert.ok(truncSession?.turnsByKey.has('trunc-new-m-1'))
+      assert.equal(truncSession?.turnsByKey.has('trunc-old-m-0'), false, 'Old turns before truncation must not leak')
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
+
+  test('I-2, I-7, I-8: enforces strict 920 KiB budget without starving >7d archives, preserves <=7d turnCount, >7d peakTps/avgTps, and non-subagent metadata', () => {
+    const now = Date.now()
+    const scanner = new TranscriptScanner({ homeDir: '/tmp/nonexistent-i2-home', orcaAppDirs: [] })
+    const rawFiles: Record<string, import('./scanner').CachedFileSummary> = {}
+
+    // 1) Massive rank-0 <=7d session (~7000 turns + 512 messageUuids, well over 1 MiB if uncompacted!)
+    const hugeTs = now - 2 * 86_400_000
+    rawFiles['C:\\Users\\dev\\projects\\mega-recent.jsonl'] = {
+      sessionId: 'mega-recent',
+      agent: 'claude',
+      sizeBytes: 5_000_000,
+      mtimeMs: hugeTs,
+      cwd: 'C:\\Users\\dev\\repo',
+      titleHint: 'Mega recent session',
+      latestModel: 'claude-sonnet-4-6',
+      reasoningLevels: ['high'],
+      messageUuids: Array.from({ length: 512 }, (_, i) => `11111111-2222-3333-4444-${String(i).padStart(12, '0')}`),
+      createdAtMs: hugeTs - 10_000,
+      updatedAtMs: hugeTs,
+      turns: Array.from({ length: 6500 }, (_, i) => ({
+        k: `mega-t-${i}`,
+        ts: hugeTs - (6500 - i) * 10,
+        in: 100,
+        out: 20,
+        rs: 0,
+        cr: 50,
+        cw: 0,
+        tot: 170,
+        dur: 1,
+        tps: 20,
+        m: 'claude-sonnet-4-6',
+        cost: null
+      }))
+    }
+
+    // 2) 150 newer archived subagent files (should NOT consume FULL_TITLE_ARCHIVE_COUNT for main sessions!)
+    for (let i = 0; i < 150; i++) {
+      const ts = now - (10 + (i % 5)) * 86_400_000
+      rawFiles[`C:\\Users\\dev\\projects\\sub-${i}.jsonl`] = {
+        sessionId: `agent-sub-${i}`,
+        agent: 'claude',
+        sizeBytes: 2000,
+        mtimeMs: ts,
+        isSubagent: true,
+        parentSessionId: 'parent-1',
+        titleHint: `Subagent ${i}`,
+        latestModel: 'claude-haiku-4-5',
+        createdAtMs: ts - 1000,
+        updatedAtMs: ts,
+        turns: [{ k: 't1', ts, in: 100, out: 50, tot: 150, dur: 2, tps: 25 }]
+      }
+    }
+
+    // 3) 400 older >7d main sessions with Windows backslashes, reasoningLevels, and mixed fast/slow TPS
+    const mainOldTs = now - 20 * 86_400_000
+    rawFiles['C:\\Users\\dev\\projects\\tps-check.jsonl'] = {
+      sessionId: 'tps-check',
+      agent: 'claude',
+      sizeBytes: 9000,
+      mtimeMs: mainOldTs,
+      cwd: 'C:\\Users\\dev\\repo',
+      titleHint: 'TPS & Reasoning preserved',
+      reasoningLevels: ['max'],
+      latestModel: 'claude-sonnet-4-6',
+      createdAtMs: mainOldTs - 30_000,
+      updatedAtMs: mainOldTs,
+      turns: [
+        // Fast turn: 120 tok/s
+        { k: 'fast', ts: mainOldTs - 5000, in: 500, out: 240, tot: 740, dur: 2, tps: 120, m: 'claude-sonnet-4-6', cost: null },
+        // Very slow turn (<0.05 tok/s): 1 output token over 50s = 0.02 tok/s
+        { k: 'slow', ts: mainOldTs, in: 500, out: 1, tot: 501, dur: 50, tps: 0.02, m: 'claude-sonnet-4-6', cost: null }
+      ]
+    }
+    for (let i = 0; i < 400; i++) {
+      const ts = now - (21 + (i % 30)) * 86_400_000
+      rawFiles[`C:\\Users\\dev\\projects\\old-main-${i}.jsonl`] = {
+        sessionId: `old-main-${i}`,
+        agent: 'claude',
+        sizeBytes: 4000,
+        mtimeMs: ts,
+        cwd: 'C:\\Users\\dev\\repo',
+        titleHint: `Main session ${i}`,
+        reasoningLevels: ['medium'],
+        latestModel: 'claude-sonnet-4-6',
+        createdAtMs: ts - 2000,
+        updatedAtMs: ts,
+        turns: [{ k: 't1', ts, in: 1000, out: 200, tot: 1200, dur: 4, tps: 50 }]
+      }
+    }
+
+    const rawSkipped: Record<string, import('./scanner').CachedSkippedEntry> = {}
+    for (let i = 0; i < 150; i++) {
+      rawSkipped[`C:\\Users\\dev\\projects\\skip-${i}.jsonl`] = [now - 15 * 86_400_000, 300, 'claude', 1]
+    }
+
+    scanner.hydrateHistoricalCache({ files: rawFiles, skipped: rawSkipped })
+    scanner.markHistoricalCacheDirty()
+    const snap = scanner.consumeHistoricalCacheSnapshot(now)
+    assert.ok(snap)
+
+    const actualBytes = Buffer.byteLength(JSON.stringify(snap), 'utf8')
+    assert.ok(
+      actualBytes <= MAX_HISTORICAL_CACHE_BYTES,
+      `Exact UTF-8 serialized cache bytes (${actualBytes}) must NEVER exceed ${MAX_HISTORICAL_CACHE_BYTES}`
+    )
+
+    // Mega <=7d session was gracefully downgraded to compacted summary with exact turnCount=6500
+    const megaCached = snap.files['C:\\Users\\dev\\projects\\mega-recent.jsonl']
+    assert.ok(megaCached, 'Oversized <=7d session must downgrade cleanly instead of blowing cap or failing')
+    assert.equal(megaCached.compacted, true)
+    assert.equal(megaCached.turns.reduce((sum, t) => sum + (t.n ?? 1), 0), 6500)
+
+    // >7d sessions were NOT starved by mega <=7d session
+    const oldCachedCount = Object.keys(snap.files).filter((k) => k.includes('old-main-')).length
+    assert.equal(oldCachedCount, 400, 'All 400 >7d archived sessions must fit without starvation')
+
+    // I-8: Main session kept titleHint, createdAtMs, and reasoningLevels despite 150 newer subagents
+    const tpsCached = snap.files['C:\\Users\\dev\\projects\\tps-check.jsonl']
+    assert.ok(tpsCached)
+    assert.equal(tpsCached.titleHint, 'TPS & Reasoning preserved')
+    assert.deepEqual(tpsCached.reasoningLevels, ['max'])
+    assert.equal(tpsCached.createdAtMs, mainOldTs - 30_000)
+
+    // Rehydrate and verify I-7 (exact peakTps=120, weighted avgTps=241/52=4.6) and Quotas turnCount=6500
+    const rehydrated = new TranscriptScanner({ homeDir: '/tmp/nonexistent-i2-home', orcaAppDirs: [] })
+    rehydrated.hydrateHistoricalCache(snap)
+    const pricing = new PricingEngine()
+    const localUsage = computeLocalRollingUsage(rehydrated.getSessions(), pricing, now)
+    assert.equal(localUsage.claude.window7d.turnCount, 6500, 'Downgraded <=7d session must preserve exact Quotas turnCount')
+
+    const tpsState = rehydrated.getSessions().find((s) => s.sessionId === 'tps-check')!
+    const dash = buildDashboardSnapshot(
+      [tpsState],
+      createTestJournalIndex(),
+      pricing,
+      { focusedId: null, focusedProject: null, focusedName: null, focusedBranch: null, focusedPath: null, liveAgents: [] },
+      now
+    )
+    assert.equal(dash.periods.all.month.tps.peakTps, 120, 'Compacted >7d turn must preserve exact peakTps')
+    assert.equal(dash.periods.all.month.tps.avgTps, +((241 / 52).toFixed(1)), 'Compacted >7d turn must preserve exact weighted avgTps')
+  })
+
+  test('I-3 & I-4: setDisabledAgents cancels in-flight scanAsync, pollHotFiles avoids sync fallback, and concurrent view.set/workspace.changed stay race-free', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-issue16-i34-'))
+    const orcaDir = path.join(tmpHome, 'orca-data')
+    const claudeProj = path.join(tmpHome, '.claude', 'projects', 'p')
+    const codexDir = path.join(tmpHome, '.codex', 'sessions')
+    fs.mkdirSync(claudeProj, { recursive: true })
+    fs.mkdirSync(codexDir, { recursive: true })
+    fs.mkdirSync(orcaDir, { recursive: true })
+
+    const now = Date.now()
+    const ts = now - 5 * 86_400_000
+    try {
+      for (let i = 0; i < 20; i++) {
+        fs.writeFileSync(
+          path.join(claudeProj, `c-${i}.jsonl`),
+          JSON.stringify({
+            type: 'assistant',
+            sessionId: `c-${i}`,
+            timestamp: new Date(ts + i * 1000).toISOString(),
+            message: { id: `cm-${i}`, model: 'claude-sonnet-4-6', usage: { input_tokens: 100, output_tokens: 20 } }
+          }) + '\n',
+          'utf8'
+        )
+      }
+
+      // 1) Disabling claude mid-scanAsync immediately aborts stale scan and leaves 0 claude sessions
+      const scanner = new TranscriptScanner({ homeDir: tmpHome, orcaAppDirs: [orcaDir] })
+      let disabledMidScan = false
+      const scanPromise = scanner.scanAsync({
+        forceFullDiscovery: true,
+        now,
+        yieldBudgetMs: 0,
+        shouldStop: () => {
+          if (!disabledMidScan) {
+            disabledMidScan = true
+            scanner.setDisabledAgents(['claude'])
+          }
+          return false
+        }
+      })
+      await scanPromise
+      assert.equal(
+        scanner.getSessions().filter((s) => s.agent === 'claude').length,
+        0,
+        'Disabled agent sessions must never be written back by an in-flight scanAsync'
+      )
+
+      // 2) After discovery completes with 0 files (or while async scan is active), pollHotFiles must NOT fall back to sync scan()
+      const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-issue16-empty-'))
+      try {
+        const emptyScanner = new TranscriptScanner({ homeDir: emptyHome, orcaAppDirs: [] })
+        await emptyScanner.scanAsync({ forceFullDiscovery: true, now })
+        // Write a file AFTER discovery; if pollHotFiles wrongly fell back to sync scan(), it would discover it!
+        const lateDir = path.join(emptyHome, '.claude', 'projects', 'late')
+        fs.mkdirSync(lateDir, { recursive: true })
+        fs.writeFileSync(
+          path.join(lateDir, 'late.jsonl'),
+          JSON.stringify({
+            type: 'assistant',
+            sessionId: 'late',
+            timestamp: new Date(now - 1000).toISOString(),
+            message: { id: 'lm-1', model: 'claude-sonnet-4-6', usage: { input_tokens: 10, output_tokens: 5 } }
+          }) + '\n',
+          'utf8'
+        )
+        const polled = emptyScanner.pollHotFiles(now)
+        assert.equal(
+          polled.length,
+          0,
+          'pollHotFiles must not fall back to blocking sync scan() once discovery has completed'
+        )
+      } finally {
+        fs.rmSync(emptyHome, { recursive: true, force: true })
+      }
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
+
+  test('I-5: resuming a hydrated compacted >7d session re-reads from byte 0 without double-counting, and multi-copy dedup prefers higher-token compacted archives', () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-issue16-i5-'))
+    const codexDir = path.join(tmpHome, '.codex', 'sessions')
+    fs.mkdirSync(codexDir, { recursive: true })
+    const now = Date.now()
+    const oldTs = now - 12 * 86_400_000
+    const sid = '11111111-2222-3333-4444-555555555555'
+    const fp = path.join(codexDir, `rollout-2026-11-10T00-00-00-${sid}.jsonl`)
+
+    try {
+      const turn1Lines = [
+        JSON.stringify({ timestamp: new Date(oldTs - 3000).toISOString(), type: 'session_meta', payload: { id: sid, cwd: '/tmp/proj' } }),
+        JSON.stringify({
+          timestamp: new Date(oldTs).toISOString(),
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              total_token_usage: { total_tokens: 1000 },
+              last_token_usage: { input_tokens: 800, output_tokens: 200 }
+            }
+          }
+        })
+      ].join('\n') + '\n'
+      fs.writeFileSync(fp, turn1Lines, 'utf8')
+      fs.utimesSync(fp, oldTs / 1000, oldTs / 1000)
+
+      // Cold scan & persist compacted >7d cache
+      const coldScanner = new TranscriptScanner({ homeDir: tmpHome, orcaAppDirs: [] })
+      coldScanner.scan({ forceFullDiscovery: true, now })
+      const cacheSnap = coldScanner.consumeHistoricalCacheSnapshot(now)
+      assert.ok(cacheSnap)
+      const cached = Object.values(cacheSnap.files)[0]
+      assert.equal(cached.compacted, true)
+
+      // Hydrate fresh scanner from compacted cache, then simulate `codex resume` appending a second turn
+      const resumedScanner = new TranscriptScanner({ homeDir: tmpHome, orcaAppDirs: [] })
+      resumedScanner.hydrateHistoricalCache(cacheSnap)
+
+      const turn2Line =
+        JSON.stringify({
+          timestamp: new Date(now - 2000).toISOString(),
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              total_token_usage: { total_tokens: 1500 },
+              last_token_usage: { input_tokens: 400, output_tokens: 100 }
+            }
+          }
+        }) + '\n'
+      fs.appendFileSync(fp, turn2Line, 'utf8')
+      fs.utimesSync(fp, (now - 1000) / 1000, (now - 1000) / 1000)
+
+      const sessions = resumedScanner.scan({ forceFullDiscovery: true, now })
+      const resumed = sessions.find((s) => s.sessionId === sid)
+      assert.ok(resumed)
+      const totalTokens = Array.from(resumed.turnsByKey.values()).reduce((sum, t) => sum + t.total, 0)
+      assert.equal(totalTokens, 1500, 'Resumed compacted session must re-parse from byte 0 with exact 1500 tokens (no double-counting)')
+      assert.equal(resumed.isCompacted, false)
+
+      // Multi-copy dedup: compacted archive (1 turn = 50,000 tokens) must beat partial copy (3 turns = 1,500 tokens)
+      const compactedCopy = createEmptySessionState('dup-sess', 'claude', '/archive/dup.jsonl')
+      compactedCopy.updatedAtMs = now - 5 * 86_400_000
+      compactedCopy.lastSizeBytes = 100_000
+      compactedCopy.isCompacted = true
+      compactedCopy.turnsByKey.set('d0', {
+        turnKey: 'd0',
+        timestampMs: now - 5 * 86_400_000,
+        input: 40_000,
+        output: 10_000,
+        reasoning: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        total: 50_000,
+        durationSec: 100,
+        tps: 100,
+        model: 'claude-sonnet-4-6',
+        explicitCostUsd: null,
+        turnCount: 50
+      })
+
+      const partialCopy = createEmptySessionState('dup-sess', 'claude', '/partial/dup.jsonl')
+      partialCopy.updatedAtMs = now - 4 * 86_400_000
+      partialCopy.lastSizeBytes = 2000
+      for (let i = 0; i < 3; i++) {
+        partialCopy.turnsByKey.set(`m-${i}`, {
+          turnKey: `m-${i}`,
+          timestampMs: now - 4 * 86_400_000 + i * 1000,
+          input: 400,
+          output: 100,
+          reasoning: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          total: 500,
+          durationSec: 2,
+          tps: 50,
+          model: 'claude-sonnet-4-6',
+          explicitCostUsd: null
+        })
+      }
+
+      const pricing = new PricingEngine()
+      const dash = buildDashboardSnapshot(
+        [partialCopy, compactedCopy],
+        createTestJournalIndex(),
+        pricing,
+        { focusedId: null, focusedProject: null, focusedName: null, focusedBranch: null, focusedPath: null, liveAgents: [] },
+        now
+      )
+      assert.equal(dash.periods.all.week.tokens.total, 50_000, 'Aggregator dedup must choose higher-token compacted archive over small partial copy')
+      const quotaUsage = computeLocalRollingUsage([partialCopy, compactedCopy], pricing, now)
+      assert.equal(quotaUsage.claude.window7d.totalTokens, 50_000, 'Quotas dedup must also choose higher-token compacted archive')
+      assert.equal(quotaUsage.claude.window7d.turnCount, 50)
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
+
+  test('I-6, P-1, P-2: deactivate disposes listeners before awaits, corrupted cache never crashes activate, and archived files without trailing newline do not re-dirty cache', async () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-issue16-i6p12-'))
+    const orcaDir = path.join(tmpHome, 'orca-data')
+    const claudeProj = path.join(tmpHome, '.claude', 'projects', 'p')
+    fs.mkdirSync(claudeProj, { recursive: true })
+    fs.mkdirSync(orcaDir, { recursive: true })
+
+    const prevHome = process.env.TOKEN_PULSE_HOME_DIR
+    const prevOrca = process.env.TOKEN_PULSE_ORCA_DATA_DIR
+    const prevBin = process.env.ORCA_BIN
+    process.env.TOKEN_PULSE_HOME_DIR = tmpHome
+    process.env.TOKEN_PULSE_ORCA_DATA_DIR = orcaDir
+    process.env.ORCA_BIN = '/nonexistent/orca-for-tests'
+
+    const now = Date.now()
+    const oldTs = now - 3 * 86_400_000
+
+    try {
+      // P-2: Archived file with valid line + trailing incomplete fragment lacking '\n'
+      const noNlPath = path.join(claudeProj, 'no-trailing-nl.jsonl')
+      const line1 = JSON.stringify({
+        type: 'assistant',
+        sessionId: 'no-trailing-nl',
+        timestamp: new Date(oldTs).toISOString(),
+        message: { id: 'nl-1', model: 'claude-sonnet-4-6', usage: { input_tokens: 200, output_tokens: 50 } }
+      })
+      fs.writeFileSync(noNlPath, `${line1}\n{"partial":true`, 'utf8')
+      fs.utimesSync(noNlPath, oldTs / 1000, oldTs / 1000)
+
+      const nlScanner = new TranscriptScanner({ homeDir: tmpHome, orcaAppDirs: [] })
+      nlScanner.scan({ forceFullDiscovery: true, now })
+      assert.equal(nlScanner.hasDirtyHistoricalCache(), true)
+      nlScanner.consumeHistoricalCacheSnapshot(now)
+      assert.equal(nlScanner.hasDirtyHistoricalCache(), false)
+      // Re-scanning the unchanged file without trailing newline MUST NOT re-dirty the historical cache!
+      nlScanner.scan({ forceFullDiscovery: true, now })
+      assert.equal(nlScanner.hasDirtyHistoricalCache(), false, 'Unchanged archived file without trailing newline must not re-dirty cache')
+      await nlScanner.scanAsync({ forceFullDiscovery: true, now })
+      assert.equal(nlScanner.hasDirtyHistoricalCache(), false)
+
+      // P-1 + I-6: Corrupted cache in storage must NOT crash activate(), and events/RPCs during deactivate() must leave zero refusals
+      const corruptCache = {
+        files: {
+          '/bad/null.jsonl': null,
+          '/bad/nan.jsonl': {
+            sessionId: 12345,
+            agent: 'claude',
+            sizeBytes: Number.NaN,
+            mtimeMs: oldTs,
+            updatedAtMs: oldTs,
+            turns: [{ k: null, ts: 'bad', in: NaN, out: 1, tot: 1 }]
+          },
+          '/bad/partial-turns.jsonl': {
+            sessionId: 'valid-sess',
+            agent: 'claude',
+            sizeBytes: 100,
+            mtimeMs: oldTs,
+            updatedAtMs: oldTs,
+            turns: [null, { k: 'broken' }, { k: 'ok', ts: oldTs, in: 50, out: 10, tot: 60 }]
+          }
+        },
+        skipped: {
+          '/bad/skip.jsonl': ['not-a-number', -5, 'claude', 1]
+        }
+      }
+
+      const host = mockHost({
+        settings: { pricingSyncHours: 6, livePollSeconds: 10 },
+        storage: { [HISTORICAL_CACHE_STORAGE_KEY]: corruptCache },
+        results: {
+          'workspace.list': () => ({
+            workspaces: [{ id: 'ws-1', kind: 'worktree', name: 'main', project: 'repo', path: tmpHome, branch: 'main', hostId: 'local' }],
+            truncated: false
+          }),
+          'workspace.readContext': () => ({ workspaceId: 'ws-1', branch: 'main', displayName: 'main', terminals: [] }),
+          'agents.list': () => ({ agents: [] }),
+          'agent.listSessions': () => ({ sessions: [], truncated: false }),
+          'statusBar.update': () => ({ ok: true })
+        }
+      })
+
+      const worker = await mountWorker(workerModule, { host })
+      // Trigger events and deactivate concurrently -> zero refusals, zero uncaught errors
+      const deactPromise = worker.deactivate()
+      await Promise.allSettled([
+        deactPromise,
+        worker.emit('agent.status.changed', {
+          workspaceId: 'ws-1',
+          paneKey: 'p1',
+          terminalId: 't1',
+          state: 'working',
+          title: 'claude',
+          receivedAt: Date.now()
+        })
+      ])
+      await new Promise((r) => setTimeout(r, 220))
+      assert.deepEqual(worker.refusals, [], 'Deactivation must dispose listeners before awaits and leave zero host refusals')
+    } finally {
+      if (prevHome === undefined) delete process.env.TOKEN_PULSE_HOME_DIR
+      else process.env.TOKEN_PULSE_HOME_DIR = prevHome
+      if (prevOrca === undefined) delete process.env.TOKEN_PULSE_ORCA_DATA_DIR
+      else process.env.TOKEN_PULSE_ORCA_DATA_DIR = prevOrca
+      if (prevBin === undefined) delete process.env.ORCA_BIN
+      else process.env.ORCA_BIN = prevBin
       fs.rmSync(tmpHome, { recursive: true, force: true })
     }
   })

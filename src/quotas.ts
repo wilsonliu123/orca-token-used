@@ -537,22 +537,32 @@ export function computeLocalRollingUsage(
   }
 
   // Match aggregator deduplication so archived/multi-home copies never double-count.
-  const deduped = new Map<string, SessionTranscriptState>()
+  const sessionTokenTotal = (st: SessionTranscriptState): number => {
+    let total = 0
+    for (const t of st.turnsByKey.values()) total += t.total
+    return total
+  }
+  const deduped = new Map<string, { state: SessionTranscriptState; totalTokens: number }>()
   for (const st of sessions) {
     if (st.isInternalHelper) continue
     if (st.agent !== 'codex' && st.agent !== 'antigravity' && st.agent !== 'claude') continue
     const key = `${st.agent}:${st.sessionId}`
+    const totalTokens = sessionTokenTotal(st)
     const prev = deduped.get(key)
     if (
       !prev ||
-      st.turnsByKey.size > prev.turnsByKey.size ||
-      (st.turnsByKey.size === prev.turnsByKey.size && st.updatedAtMs > prev.updatedAtMs)
+      totalTokens > prev.totalTokens ||
+      (totalTokens === prev.totalTokens &&
+        (st.lastSizeBytes > prev.state.lastSizeBytes ||
+          (st.lastSizeBytes === prev.state.lastSizeBytes &&
+            (st.turnsByKey.size > prev.state.turnsByKey.size ||
+              (st.turnsByKey.size === prev.state.turnsByKey.size && st.updatedAtMs > prev.state.updatedAtMs)))))
     ) {
-      deduped.set(key, st)
+      deduped.set(key, { state: st, totalTokens })
     }
   }
 
-  for (const st of deduped.values()) {
+  for (const { state: st } of deduped.values()) {
     const provider = st.agent as QuotaProviderKind
     const target = out[provider]
     const providerDailyMap = dailyBucketMaps.get(provider)!
@@ -562,6 +572,7 @@ export function computeLocalRollingUsage(
 
     for (const t of st.turnsByKey.values()) {
       if (t.timestampMs < earliestMs) continue
+      const turnWeight = t.turnCount && t.turnCount > 0 ? t.turnCount : 1
 
       const turnCost = pricing.computeCostUsd(
         st.agent,
@@ -584,14 +595,14 @@ export function computeLocalRollingUsage(
         win.cacheWriteTokens += t.cacheWrite
         win.totalTokens += t.total
         win.costUsd += turnCost
-        win.turnCount += 1
+        win.turnCount += turnWeight
       }
 
       const dailyBucket = providerDailyMap.get(formatLocalDayKey(new Date(t.timestampMs)))
       if (dailyBucket) {
         dailyBucket.totalTokens += t.total
         dailyBucket.costUsd += turnCost
-        dailyBucket.turnCount += 1
+        dailyBucket.turnCount += turnWeight
       }
 
       if (t.timestampMs >= cutoff7d) {
@@ -612,7 +623,7 @@ export function computeLocalRollingUsage(
           const bucket = target.activity5h[activityIndex]
           bucket.totalTokens += t.total
           bucket.costUsd += turnCost
-          bucket.turnCount += 1
+          bucket.turnCount += turnWeight
         }
       }
     }

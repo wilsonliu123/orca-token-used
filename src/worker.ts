@@ -337,7 +337,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
         return { workspaceId, agents }
       } catch (err) {
-        orca.log(`agents.list failed: ${err instanceof Error ? err.message : String(err)}`)
+        if (!stopped) orca.log(`agents.list failed: ${err instanceof Error ? err.message : String(err)}`)
         return null
       }
     }
@@ -476,19 +476,27 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { ...local, byNativeId }
   }
 
-  async function syncPricingAndPersist(): Promise<void> {
-    const status = await pricing.syncOnline(5000)
-    if (stopped) return
-    if (status.source === 'online') {
-      const cat = pricing.toStorableCatalog()
-      if (cat) {
-        try {
-          await orca.storage.set(PRICING_STORAGE_KEY, cat as unknown as import('orca/worker').JsonValue)
-        } catch {
-          // Ignore storage write error
+  let pricingSyncPromise: Promise<void> | null = null
+  function syncPricingAndPersist(): Promise<void> {
+    const run = (async () => {
+      const status = await pricing.syncOnline(5000)
+      if (stopped) return
+      if (status.source === 'online') {
+        const cat = pricing.toStorableCatalog()
+        if (cat && !stopped) {
+          try {
+            await orca.storage.set(PRICING_STORAGE_KEY, cat as unknown as import('orca/worker').JsonValue)
+          } catch {
+            // Ignore storage write error
+          }
         }
       }
-    }
+    })()
+    pricingSyncPromise = run
+    void run.finally(() => {
+      if (pricingSyncPromise === run) pricingSyncPromise = null
+    })
+    return run
   }
 
   let quotaPersistChain: Promise<void> = Promise.resolve()
@@ -511,10 +519,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return write
   }
 
-  async function refreshQuotasAndPersist(force = false): Promise<QuotasSnapshot> {
-    const snap = await quotas.refresh(force, Date.now(), lastScannedSessions, pricing)
-    if (!stopped && snap.source === 'live') await persistQuotaCache()
-    return snap
+  let quotaRefreshPromise: Promise<QuotasSnapshot> | null = null
+  function refreshQuotasAndPersist(force = false): Promise<QuotasSnapshot> {
+    const run = (async () => {
+      const snap = await quotas.refresh(force, Date.now(), lastScannedSessions, pricing)
+      if (!stopped && snap.source === 'live') await persistQuotaCache()
+      return snap
+    })()
+    quotaRefreshPromise = run
+    void run.finally(() => {
+      if (quotaRefreshPromise === run) quotaRefreshPromise = null
+    })
+    return run
   }
 
   let histPersistChain: Promise<void> = Promise.resolve()
@@ -533,7 +549,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           dirtyHist as unknown as import('orca/worker').JsonValue
         )
       } catch {
-        // Ignore storage cap or permission error
+        // Preserve dirty state so a transient storage write failure retries on the next flush
+        scanner.markHistoricalCacheDirty()
       }
     })
     histPersistChain = write
@@ -687,12 +704,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   async function runStartupPhase1(): Promise<DashboardSnapshot | null> {
+    const startupGen = backfillGeneration
     try {
-      if (stopped) return null
+      if (stopped || backfillGeneration !== startupGen) return null
       await refreshWorkspaceAndAgents(true)
       resolveInitialWorkspaces?.()
       resolveInitialWorkspaces = null
-      if (stopped) return null
+      if (stopped || backfillGeneration !== startupGen) return null
       refreshHistory(true)
       const now = Date.now()
       await scanner.scanAsync({
@@ -700,16 +718,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         now,
         minMtimeMs: now - HOT_PASS_WINDOW_MS,
         sortNewestFirst: true,
-        shouldStop: () => stopped,
+        shouldStop: () => stopped || backfillGeneration !== startupGen,
         yieldBudgetMs: SCAN_YIELD_BUDGET_MS,
         maxBytesPerSlice: SCAN_SLICE_BYTES
       })
-      if (stopped) return null
+      if (stopped || backfillGeneration !== startupGen) return latestSnapshot
       const snap = await publishSnapshot(false)
       phase1Done = true
-      if (!stopped) {
-        const gen = backfillGeneration
-        phase2Promise = runStartupPhase2(gen)
+      if (!stopped && backfillGeneration === startupGen) {
+        phase2Promise = runStartupPhase2(startupGen)
       }
       return snap
     } catch (err) {
@@ -736,24 +753,42 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       )
     }
     const run = (async () => {
-      const hotOnly = Boolean(options?.hotOnly)
-      if (forceFullScan && !hotOnly) {
-        backfillGeneration++
-        phase2Running = false
+      let effectiveHotOnly = Boolean(options?.hotOnly)
+      if (!effectiveHotOnly) {
+        if (forceFullScan) {
+          backfillGeneration++
+          phase2Running = false
+          await Promise.allSettled(
+            [phase1Promise, phase2Promise].filter((p): p is Promise<unknown> => p !== null)
+          )
+        } else {
+          if (!phase1Done && phase1Promise) {
+            await phase1Promise
+          }
+          if (phase2Running) {
+            effectiveHotOnly = true
+          }
+        }
       }
-      await refreshWorkspaceAndAgents(forceFullScan)
       if (stopped) return latestSnapshot ?? buildSnapshotFromCurrentState()
+      const runGen = backfillGeneration
+      await refreshWorkspaceAndAgents(forceFullScan)
+      if (stopped || (!effectiveHotOnly && backfillGeneration !== runGen)) {
+        return latestSnapshot ?? buildSnapshotFromCurrentState()
+      }
       const now = Date.now()
       await scanner.scanAsync({
         forceFullDiscovery: forceFullScan,
         now,
-        minMtimeMs: hotOnly ? now - HOT_PASS_WINDOW_MS : undefined,
+        minMtimeMs: effectiveHotOnly ? now - HOT_PASS_WINDOW_MS : undefined,
         sortNewestFirst: true,
-        shouldStop: () => stopped,
+        shouldStop: () => stopped || (!effectiveHotOnly && backfillGeneration !== runGen),
         yieldBudgetMs: SCAN_YIELD_BUDGET_MS,
         maxBytesPerSlice: SCAN_SLICE_BYTES
       })
-      if (stopped) return latestSnapshot ?? buildSnapshotFromCurrentState()
+      if (stopped || (!effectiveHotOnly && backfillGeneration !== runGen)) {
+        return latestSnapshot ?? buildSnapshotFromCurrentState()
+      }
       refreshHistory(forceFullScan)
       return await publishSnapshot(false)
     })()
@@ -826,26 +861,28 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // Register Panel RPC handlers
   disposables.push(
     orca.panels.handle('dashboard.get', async (input) => {
+      if (stopped) return latestSnapshot ?? buildSnapshotFromCurrentState()
       if (typeof input?.locale === 'string' && input.locale.trim() && input.locale !== currentLocale) {
         currentLocale = input.locale.trim()
-        try {
-          await orca.storage.set(LOCALE_STORAGE_KEY, currentLocale)
-        } catch {
-          // Ignore storage error
+        if (!stopped) {
+          try {
+            await orca.storage.set(LOCALE_STORAGE_KEY, currentLocale)
+          } catch {
+            // Ignore storage error
+          }
         }
       }
+      if (stopped) return latestSnapshot ?? buildSnapshotFromCurrentState()
       if (input?.forceScan) {
-        if (!phase1Done && phase1Promise) await phase1Promise
-        if (stopped) return latestSnapshot ?? buildSnapshotFromCurrentState()
         return await computeAndPublish(true)
       }
       if (!phase1Done && phase1Promise) {
         await phase1Promise
       }
+      if (stopped) return latestSnapshot ?? buildSnapshotFromCurrentState()
       if (phase2Running && latestSnapshot) {
         return latestSnapshot
       }
-      if (stopped) return latestSnapshot ?? buildSnapshotFromCurrentState()
       return await computeAndPublish(false)
     })
   )
@@ -909,6 +946,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   disposables.push(
     orca.panels.handle('view.set', async (input) => {
+      if (stopped) {
+        return {
+          tab: activePanelTab,
+          scope: activePanelScope,
+          locale: null,
+          liveAgentKey: activeLiveAgentKey
+        }
+      }
       if (input?.tab && VALID_TABS.includes(input.tab)) {
         activePanelTab = input.tab
         if (input.tab !== 'live' && input.liveAgentKey === undefined) {
@@ -933,22 +978,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (localeToSend) {
         currentLocale = localeToSend
       }
-      try {
-        orca.panels.post('view.changed', {
-          tab: activePanelTab,
-          scope: activePanelScope,
-          locale: localeToSend ?? null,
-          liveAgentKey: activeLiveAgentKey
-        })
-      } catch {
-        // Ignore if panel not open
+      if (!stopped) {
+        try {
+          orca.panels.post('view.changed', {
+            tab: activePanelTab,
+            scope: activePanelScope,
+            locale: localeToSend ?? null,
+            liveAgentKey: activeLiveAgentKey
+          })
+        } catch {
+          // Ignore if panel not open
+        }
       }
-      if (latestSnapshot) {
+      if (!stopped && latestSnapshot) {
         await updateStatusBar(latestSnapshot)
       }
-      if (activePanelTab === 'quotas' && quotas.needsRefresh()) {
+      if (!stopped && activePanelTab === 'quotas' && quotas.needsRefresh()) {
         void refreshQuotasAndPersist(false).then(() => {
-          if (!stopped) void computeAndPublish(false)
+          if (!stopped) void computeAndPublish(false, { hotOnly: phase2Running })
         })
       }
       return {
@@ -973,36 +1020,39 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   disposables.push(
     orca.events.on('workspace.changed', async ({ context }) => {
+      if (stopped) return
       if (context?.workspaceId) tabTitlesByWorkspace.delete(context.workspaceId)
       lastReadContext = context
       contextFromEvent = true
       contextRevision++
       resolveFocusedWorkspace()
-      await computeAndPublish(true, phase2Running ? { hotOnly: true } : undefined)
+      await computeAndPublish(true, !phase1Done || phase2Running ? { hotOnly: true } : undefined)
     })
   )
 
   disposables.push(
     orca.events.on('workspace.created', async () => {
-      await computeAndPublish(true, phase2Running ? { hotOnly: true } : undefined)
+      if (stopped) return
+      await computeAndPublish(true, !phase1Done || phase2Running ? { hotOnly: true } : undefined)
     })
   )
 
   disposables.push(
     orca.events.on('workspace.removed', async (ev) => {
+      if (stopped) return
       const workspaceId = ev.workspaceListId ?? ev.workspaceId
       tabTitlesByWorkspace.delete(workspaceId)
       workspaceListCache = workspaceListCache.filter((workspace) => workspace.id !== workspaceId)
       runtime.liveAgents = runtime.liveAgents.filter((agent) => agent.workspaceId !== workspaceId)
       if (lastReadContext?.workspaceId === workspaceId) lastReadContext = null
       contextRevision++
-      await computeAndPublish(true, phase2Running ? { hotOnly: true } : undefined)
+      await computeAndPublish(true, !phase1Done || phase2Running ? { hotOnly: true } : undefined)
     })
   )
 
   disposables.push(
     orca.events.on('agent.status.changed', async (ev) => {
-      if (!ev.terminalId && !ev.sessionId) return
+      if (stopped || (!ev.terminalId && !ev.sessionId)) return
       const workspaceId = ev.workspaceListId ?? ev.workspaceId ?? undefined
       let workspace = workspaceListCache.find((w) => w.id === workspaceId)
       let matching = runtime.liveAgents.filter((a) =>
@@ -1018,6 +1068,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             : a.sessionId === ev.sessionId && a.workspaceId === workspaceId
         )
       }
+      if (stopped) return
       if (workspace && !isLocalWorkspace(workspace)) return
       if (matching.length > 1 || (!workspace && matching.length === 0)) return
       const previous = matching[0]
@@ -1043,6 +1094,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         stateStartedAt: startedAt
       }
       runtime.liveAgents = [agent, ...runtime.liveAgents.filter((a) => a !== previous)]
+      if (stopped) return
       if (statusDebounceTimer) clearTimeout(statusDebounceTimer)
       statusDebounceTimer = setTimeout(() => {
         statusDebounceTimer = null
@@ -1053,6 +1105,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   disposables.push(
     orca.settings.onDidChange(async () => {
+      if (stopped) return
       const wasDisabled = disabledAgents
       await loadSettings()
       if (stopped) return
@@ -1074,7 +1127,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         historyRequest?.abort()
         historyRequest = null
         void computeAndPublish(true).then(() => historyDone).then(() => {
-          if (!stopped) void computeAndPublish(false)
+          if (!stopped) void computeAndPublish(false, { hotOnly: phase2Running })
         })
       } else {
         void computeAndPublish(true)
@@ -1089,27 +1142,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   // Build an immediate in-memory snapshot from hydrated caches (<5ms) so activate() never blocks
-  buildSnapshotFromCurrentState()
+  try {
+    buildSnapshotFromCurrentState()
+  } catch (err) {
+    orca.log(`initial cached snapshot build failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
 
   activeCleanup = async () => {
     stopped = true
     backfillGeneration++
     phase2Running = false
-    pricing.abortInFlight()
-    quotas.abortInFlight()
-    if (pollTimer) clearInterval(pollTimer)
-    if (pricingTimer) clearInterval(pricingTimer)
-    if (quotaTimer) clearInterval(quotaTimer)
-    if (statusDebounceTimer) clearTimeout(statusDebounceTimer)
-    historyRequest?.abort()
-    tabTitlesAbort.abort()
-    await Promise.allSettled(
-      [phase1Promise, phase2Promise, refreshInFlight].filter(
-        (p): p is Promise<unknown> => p !== null
-      )
-    )
-    await flushHistoricalCache(true, true)
-    await Promise.allSettled([quotaPersistChain, histPersistChain])
+    // Dispose all RPC/event/command listeners and clear timers BEFORE awaiting in-flight work
+    // so no new events or timers can re-arm work or touch closed host APIs during shutdown.
     for (const d of disposables) {
       try {
         d.dispose()
@@ -1117,6 +1161,38 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         // Ignore
       }
     }
+    disposables.length = 0
+    if (pollTimer) {
+      clearInterval(pollTimer)
+      pollTimer = null
+    }
+    if (pricingTimer) {
+      clearInterval(pricingTimer)
+      pricingTimer = null
+    }
+    if (quotaTimer) {
+      clearInterval(quotaTimer)
+      quotaTimer = null
+    }
+    if (statusDebounceTimer) {
+      clearTimeout(statusDebounceTimer)
+      statusDebounceTimer = null
+    }
+    pricing.abortInFlight()
+    quotas.abortInFlight()
+    historyRequest?.abort()
+    tabTitlesAbort.abort()
+    await Promise.allSettled(
+      [phase1Promise, phase2Promise, refreshInFlight, pricingSyncPromise, quotaRefreshPromise].filter(
+        (p): p is Promise<unknown> => p !== null
+      )
+    )
+    if (statusDebounceTimer) {
+      clearTimeout(statusDebounceTimer)
+      statusDebounceTimer = null
+    }
+    await flushHistoricalCache(true, true)
+    await Promise.allSettled([quotaPersistChain, histPersistChain])
   }
 
   scheduleTimers()
