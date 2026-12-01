@@ -2,6 +2,15 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.2.8] - 2026-12-01
+
+### Added
+
+- **Non-blocking Orcabot attribution resolver**: Added a compliant, non-blocking `orca worktree ps` resolver with a 60s cache TTL to map local worktree paths to Orcabot identities without stalling activation or live telemetry (#19).
+- **Live Race Orcabot pills & vector SVG chrome**: Upgraded Live Race chrome with crisp vector SVG icons and deterministic 6-tone Orcabot attribution pills across the leader bar, active Live cards, and Live I/O detail view, plus `6px` bot-colored track pins beneath racers (#19).
+- **Interactive Orcabot spotlight & filter strip**: Added a progressive interactive Orcabot spotlight/filter strip with bidirectional hover highlighting between racers, filter pills, and cards, plus keyboard focus restoration and `Escape` reset (#19).
+- **Full 6-locale Orcabot i18n**: Localized all new Live Race Orcabot attribution and spotlight filter labels across `zh-TW`, `zh-CN`, `en`, `ja`, `ko`, and `cs` (#19).
+
 ## [0.2.7] - 2026-12-01
 
 ### Fixed
