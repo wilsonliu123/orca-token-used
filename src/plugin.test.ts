@@ -26,7 +26,12 @@ import {
   renderLiveAgentDetailHtml,
   updateBgElapsedNodes
 } from './panel/app'
-import { assignSessionMascots, buildActiveRaceSquads } from './panel/race'
+import {
+  assignSessionMascots,
+  buildActiveRaceSquads,
+  getBotToneIndex
+} from './panel/race'
+import { parseOrcaWorktreeBots, resolveBotNameForPath } from './orca-cli'
 import {
   formatElapsedDuration,
   formatTokens,
@@ -4291,7 +4296,11 @@ test('renderDashboardShellHtml renders shared session race track only for active
   // When working agents are all at 0 tok/s (thinking), do not crown a 0 tok/s leader
   snap.live.agents = [makeAgent('antigravity:s1', 'working', 'Thinking session', 0)]
   const thinkingHtml = renderDashboardShellHtml({ snap, tab: 'live', scope: 'all', locale: 'en', nowMs: now })
-  assert.ok(thinkingHtml.includes('💭 1 thinking'))
+  assert.ok(thinkingHtml.includes('tp-race-think-ico'))
+  assert.ok(thinkingHtml.includes('1 thinking'))
+  assert.ok(!thinkingHtml.includes('💭'))
+  assert.ok(!thinkingHtml.includes('🏁'))
+  assert.ok(!thinkingHtml.includes('👑'))
   assert.ok(!thinkingHtml.includes('tp-race-crown'))
   assert.ok(!thinkingHtml.includes('tp-view-sub'))
   assert.ok(!thinkingHtml.includes('tp-section-hint'))
@@ -4527,7 +4536,9 @@ test('Live Race groups parent + active subagents into family duckling squad trai
   snap.live.agents = [parent]
   snap.live.subagents = [sub1, sub2, sub3, sub4, orphan]
   const html = renderDashboardShellHtml({ snap, tab: 'live', scope: 'all', locale: 'en', nowMs: now })
-  assert.ok(html.includes('🏁 LIVE RACE · 2 (6)'))
+  assert.ok(html.includes('tp-race-flag-ico'))
+  assert.ok(html.includes('LIVE RACE · 2 (6)'))
+  assert.ok(!html.includes('🏁'))
   assert.equal((html.match(/data-race-agent-key="/g) ?? []).length, 2)
   assert.equal((html.match(/class="tp-race-duckling"/g) ?? []).length, 3)
   assert.ok(html.includes('class="tp-race-more"'))
@@ -4549,6 +4560,10 @@ test('all 6 locales (including cs) have complete i18n keys, localized Live Race 
     assert.ok(msg.raceThinking(2).includes('2'), `locale ${loc} raceThinking`)
     assert.ok(msg.raceWaiting(3).includes('3'), `locale ${loc} raceWaiting`)
     assert.ok(msg.raceSubagentsShort(2).includes('2'), `locale ${loc} raceSubagentsShort`)
+    assert.ok(msg.raceFilterAll.length > 0, `locale ${loc} missing raceFilterAll`)
+    assert.ok(msg.raceFilterManual.length > 0, `locale ${loc} missing raceFilterManual`)
+    assert.ok(msg.raceManualWorkspace.length > 0, `locale ${loc} missing raceManualWorkspace`)
+    assert.ok(msg.raceFilterAriaLabel.length > 0, `locale ${loc} missing raceFilterAriaLabel`)
   }
 
   const now = Date.now()
@@ -6935,5 +6950,374 @@ try {
       else process.env.ORCA_BIN = prevBin
       fs.rmSync(tmpHome, { recursive: true, force: true })
     }
+  })
+})
+
+describe('Live Race Orcabot Attribution & Style A1 v2 Regressions', () => {
+  test('worktree bot-map parser normalizes paths, prevents prefix collisions, and handles malformed payloads', () => {
+    const parsed = parseOrcaWorktreeBots({
+      ok: true,
+      result: {
+        worktrees: [
+          { path: '/repo/a/', bot: '插件开发者', hostId: 'local', workspaceKind: 'git' },
+          { path: '/repo/a/sub/', bot: 'NestedBot', hostId: 'local', workspaceKind: 'git' },
+          { path: 'C:\\Work\\BotOne\\', bot: 'WinBot', hostId: 'local', workspaceKind: 'git' },
+          { path: '/repo/remote', bot: 'RemoteBot', hostId: 'ssh-host', workspaceKind: 'ssh' }
+        ]
+      }
+    })
+    assert.equal(resolveBotNameForPath('/repo/a', parsed), '插件开发者')
+    assert.equal(resolveBotNameForPath('/repo/a/file.ts', parsed), '插件开发者')
+    assert.equal(resolveBotNameForPath('/repo/a/sub/index.ts', parsed), 'NestedBot')
+    assert.equal(resolveBotNameForPath('/repo/a2', parsed), null)
+    assert.equal(resolveBotNameForPath('/repo/a2/file.ts', parsed), null)
+    assert.equal(resolveBotNameForPath(String.raw`c:\work\botone\src`, parsed, 'win32'), 'WinBot')
+    assert.equal(resolveBotNameForPath('/repo/remote', parsed), null)
+
+    const flat = parseOrcaWorktreeBots([{ path: '/flat/ws///', bot: 'FlatBot' }])
+    assert.equal(resolveBotNameForPath('/flat/ws', flat), 'FlatBot')
+    assert.equal(parseOrcaWorktreeBots(null).size, 0)
+    assert.equal(parseOrcaWorktreeBots({ ok: false }).size, 0)
+  })
+
+  test('worker bot-ownership resolver is strictly non-blocking, honors 60s TTL, aborts cleanly on deactivate, and never touches private Orca bot files', async () => {
+    // 1) Static compliance check: ZERO references to ~/.orca/bots, bot.json, or avatar.png anywhere in src/ (excluding tests)
+    const srcDir = path.resolve(path.dirname(new URL(import.meta.url).pathname))
+    const collectSourceFiles = (dir: string): string[] => {
+      const out: string[] = []
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) {
+          out.push(...collectSourceFiles(full))
+        } else if (/\.(ts|css|html)$/.test(entry.name) && !entry.name.endsWith('.test.ts')) {
+          out.push(full)
+        }
+      }
+      return out
+    }
+    for (const filePath of collectSourceFiles(srcDir)) {
+      const content = fs.readFileSync(filePath, 'utf8')
+      assert.equal(
+        /(\.orca[\\/]bots|bot\.json|avatar\.png)/i.test(content),
+        false,
+        `Forbidden private Orca bot reference found in ${filePath}`
+      )
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-bot-worker-'))
+    const orcaDir = path.join(tmpDir, 'orca-data')
+    const wt1 = path.join(tmpDir, 'repo', 'wt1')
+    const wt2 = path.join(tmpDir, 'repo', 'wt2')
+    const claudeProj = path.join(tmpDir, '.claude', 'projects', 'p')
+    fs.mkdirSync(orcaDir, { recursive: true })
+    fs.mkdirSync(wt1, { recursive: true })
+    fs.mkdirSync(wt2, { recursive: true })
+    fs.mkdirSync(claudeProj, { recursive: true })
+
+    const now = Date.now()
+    fs.writeFileSync(
+      path.join(claudeProj, 'bot-live-sess.jsonl'),
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'bot-live-sess',
+        cwd: wt1,
+        timestamp: new Date(now - 500).toISOString(),
+        message: { id: 'm1', model: 'claude-sonnet-4-6', usage: { input_tokens: 100, output_tokens: 40 } }
+      }) + '\n',
+      'utf8'
+    )
+
+    const createCliStub = (name: string, jsBody: string): string => {
+      const jsPath = path.join(tmpDir, `${name}.cjs`)
+      fs.writeFileSync(jsPath, jsBody, 'utf8')
+      if (process.platform === 'win32') {
+        const cmdPath = path.join(tmpDir, `${name}.cmd`)
+        fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${jsPath}" %*\r\n`, 'utf8')
+        return cmdPath
+      }
+      const shPath = path.join(tmpDir, `${name}.sh`)
+      fs.writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${jsPath}" "$@"\n`, 'utf8')
+      fs.chmodSync(shPath, 0o755)
+      return shPath
+    }
+
+    const prevHome = process.env.TOKEN_PULSE_HOME_DIR
+    const prevOrca = process.env.TOKEN_PULSE_ORCA_DATA_DIR
+    const prevBin = process.env.ORCA_BIN
+    process.env.TOKEN_PULSE_HOME_DIR = tmpDir
+    process.env.TOKEN_PULSE_ORCA_DATA_DIR = orcaDir
+
+    try {
+      // 2) Slow CLI stub (sleeps 4000ms): activate(), dashboard.get, agent.livePoll, workspace.changed must NOT block,
+      //    and deactivate() must abort the in-flight CLI quickly with zero refusals.
+      const slowMarker = path.join(tmpDir, 'slow-started.txt')
+      const slowCli = createCliStub(
+        'slow-orca',
+        `const fs = require('node:fs');
+         if (process.argv[2] === 'worktree' && process.argv[3] === 'ps') {
+           fs.appendFileSync(${JSON.stringify(slowMarker)}, 'started\\n');
+           setTimeout(() => {
+             process.stdout.write(JSON.stringify({ ok: true, result: { worktrees: [] } }));
+           }, 4000);
+         } else {
+           process.stdout.write(JSON.stringify({ ok: true, result: { visualLayouts: [] } }));
+         }`
+      )
+      process.env.ORCA_BIN = slowCli
+
+      const slowHost = mockHost({
+        settings: { pricingSyncHours: 6, livePollSeconds: 10 },
+        results: {
+          'workspace.list': () => ({
+            workspaces: [{ id: 'ws-1', kind: 'worktree', name: 'wt1', project: 'repo', path: wt1, branch: 'main', hostId: 'local' }],
+            truncated: false
+          }),
+          'workspace.readContext': () => ({ workspaceId: 'ws-1', branch: 'main', displayName: 'wt1', terminals: [] }),
+          'agents.list': () => ({
+            agents: [{ terminalId: 't1', sessionId: 'bot-live-sess', title: 'Bot work', agent: 'claude', state: 'working', stateStartedAt: now - 400 }]
+          }),
+          'agent.listSessions': () => ({ sessions: [], truncated: false }),
+          'statusBar.update': () => ({ ok: true })
+        }
+      })
+
+      const tStart = Date.now()
+      const slowWorker = await mountWorker(workerModule, { host: slowHost })
+      try {
+        const snap = await slowWorker.request('dashboard.get', { forceScan: false })
+        const polled = await slowWorker.request('agent.livePoll', { sessionKey: 'claude:bot-live-sess' })
+        await slowWorker.emit('workspace.changed', {
+          context: { workspaceId: 'ws-1', branch: 'main', displayName: 'wt1', terminals: [] }
+        })
+        const hotPathMs = Date.now() - tStart
+        assert.ok(hotPathMs < 1500, `Hot paths must not block on slow worktree ps (took ${hotPathMs}ms)`)
+        assert.ok(snap.live.agents.some((a) => a.sessionKey === 'claude:bot-live-sess'))
+        assert.equal(polled.agent?.sessionKey, 'claude:bot-live-sess')
+
+        // Wait briefly to ensure slow worktree ps is in-flight, then deactivate and assert fast abort + zero refusals
+        const waitDeadline = Date.now() + 800
+        while (!fs.existsSync(slowMarker) && Date.now() < waitDeadline) {
+          await new Promise((r) => setTimeout(r, 15))
+        }
+        const tDeact = Date.now()
+        await slowWorker.deactivate()
+        const deactMs = Date.now() - tDeact
+        assert.ok(deactMs < 1500, `deactivate() must abort in-flight worktree ps quickly (took ${deactMs}ms)`)
+        assert.deepEqual(slowWorker.refusals, [])
+      } catch (err) {
+        await slowWorker.deactivate()
+        throw err
+      }
+
+      // 3) Fast CLI stub: populates botName asynchronously, honors 60s TTL cache (no redundant calls),
+      //    and refreshes when an unknown local workspace appears via workspace.created.
+      const callLog = path.join(tmpDir, 'calls.log')
+      const fastCli = createCliStub(
+        'fast-orca',
+        `const fs = require('node:fs');
+         if (process.argv[2] === 'worktree' && process.argv[3] === 'ps') {
+           fs.appendFileSync(${JSON.stringify(callLog)}, 'ps\\n');
+           process.stdout.write(JSON.stringify({
+             ok: true,
+             result: {
+               worktrees: [
+                 { path: ${JSON.stringify(wt1)}, bot: '插件开发者', hostId: 'local', workspaceKind: 'git' },
+                 { path: ${JSON.stringify(wt2)}, bot: 'Evaluator', hostId: 'local', workspaceKind: 'git' }
+               ]
+             }
+           }));
+         } else {
+           process.stdout.write(JSON.stringify({ ok: true, result: { visualLayouts: [] } }));
+         }`
+      )
+      process.env.ORCA_BIN = fastCli
+
+      let includeWt2 = false
+      const fastHost = mockHost({
+        settings: { pricingSyncHours: 6, livePollSeconds: 10 },
+        results: {
+          'workspace.list': () => ({
+            workspaces: [
+              { id: 'ws-1', kind: 'worktree', name: 'wt1', project: 'repo', path: wt1, branch: 'main', hostId: 'local' },
+              ...(includeWt2
+                ? [{ id: 'ws-2', kind: 'worktree', name: 'wt2', project: 'repo', path: wt2, branch: 'feat', hostId: 'local' }]
+                : [])
+            ],
+            truncated: false
+          }),
+          'workspace.readContext': () => ({ workspaceId: 'ws-1', branch: 'main', displayName: 'wt1', terminals: [] }),
+          'agents.list': () => ({
+            agents: [{ terminalId: 't1', sessionId: 'bot-live-sess', title: 'Bot work', agent: 'claude', state: 'working', stateStartedAt: now - 400 }]
+          }),
+          'agent.listSessions': () => ({ sessions: [], truncated: false }),
+          'statusBar.update': () => ({ ok: true })
+        }
+      })
+
+      const fastWorker = await mountWorker(workerModule, { host: fastHost })
+      try {
+        const deadline = Date.now() + 3000
+        let snap = await fastWorker.request('dashboard.get', { forceScan: false })
+        while (
+          Date.now() < deadline &&
+          snap.live.agents.find((a) => a.sessionKey === 'claude:bot-live-sess')?.botName !== '插件开发者'
+        ) {
+          await new Promise((r) => setTimeout(r, 25))
+          snap = await fastWorker.request('dashboard.get', { forceScan: false })
+        }
+        assert.equal(
+          snap.live.agents.find((a) => a.sessionKey === 'claude:bot-live-sess')?.botName,
+          '插件开发者'
+        )
+        const livePolled = await fastWorker.request('agent.livePoll', { sessionKey: 'claude:bot-live-sess' })
+        assert.equal(livePolled.agent?.botName, '插件开发者')
+
+        // Repeated calls and workspace.changed on known workspace must hit 60s TTL cache (no extra CLI call)
+        await fastWorker.request('dashboard.get', { forceScan: false })
+        await fastWorker.emit('workspace.changed', {
+          context: { workspaceId: 'ws-1', branch: 'main', displayName: 'wt1', terminals: [] }
+        })
+        await new Promise((r) => setTimeout(r, 60))
+        const callsBeforeNewWs = fs.readFileSync(callLog, 'utf8').trim().split('\n').filter(Boolean).length
+        assert.equal(callsBeforeNewWs, 1, '60s TTL cache must avoid redundant worktree ps CLI calls')
+
+        // Adding a new unknown local workspace triggers a background refresh
+        includeWt2 = true
+        await fastWorker.emit('workspace.created', {
+          workspaceId: 'ws-2',
+          kind: 'worktree',
+          path: wt2,
+          branch: 'feat'
+        })
+        const refreshDeadline = Date.now() + 2000
+        let callsAfterNewWs = callsBeforeNewWs
+        while (Date.now() < refreshDeadline && callsAfterNewWs < 2) {
+          await new Promise((r) => setTimeout(r, 25))
+          callsAfterNewWs = fs.readFileSync(callLog, 'utf8').trim().split('\n').filter(Boolean).length
+        }
+        assert.equal(callsAfterNewWs, 2, 'Unknown local workspace must trigger background bot-ownership refresh')
+        assert.deepEqual(fastWorker.refusals, [])
+      } finally {
+        await fastWorker.deactivate()
+      }
+    } finally {
+      if (prevHome === undefined) delete process.env.TOKEN_PULSE_HOME_DIR
+      else process.env.TOKEN_PULSE_HOME_DIR = prevHome
+      if (prevOrca === undefined) delete process.env.TOKEN_PULSE_ORCA_DATA_DIR
+      else process.env.TOKEN_PULSE_ORCA_DATA_DIR = prevOrca
+      if (prevBin === undefined) delete process.env.ORCA_BIN
+      else process.env.ORCA_BIN = prevBin
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test('renderDashboardShellHtml renders Style A1 v2 bot pills, track pins, progressive filter strip, parallel worktree mascots, auto-reset, and XSS escaping', () => {
+    const now = Date.now()
+    const snap = createQuotaTestSnapshot(undefined, now)
+    const makeLive = (
+      key: string,
+      title: string,
+      liveOutRate: number,
+      botName: string | null,
+      workspaceName: string,
+      state: DashboardSnapshot['live']['agents'][number]['state'] = 'working'
+    ): DashboardSnapshot['live']['agents'][number] => ({
+      id: key,
+      sessionKey: key,
+      title,
+      agent: 'claude',
+      state,
+      terminalId: null,
+      providerLabel: 'Anthropic',
+      modelLabel: 'claude-sonnet-4-6',
+      projectName: 'orca-token-used',
+      workspaceName,
+      workspacePath: `/tmp/orca-token-used/${workspaceName}`,
+      botName,
+      updatedAt: now,
+      liveOutRate,
+      liveInRate: 10,
+      tokens: { input: 500, output: 200, reasoning: 0, cacheRead: 100, cacheWrite: 0, total: 800, costUsd: 0.02 },
+      tps: { avgTps: 25, peakTps: 60, liveTps: liveOutRate },
+      sparkline: [0, liveOutRate],
+      outSeries: [0, liveOutRate],
+      inSeries: [0, 10]
+    })
+
+    // 1) No botName on any session -> omit filter strip, bot pills, and track pins cleanly
+    snap.live.agents = [makeLive('claude:manual-only', 'Manual refactor', 45, null, 'main')]
+    snap.live.subagents = []
+    const noBotHtml = renderDashboardShellHtml({ snap, tab: 'live', scope: 'all', locale: 'en', nowMs: now })
+    assert.ok(noBotHtml.includes('class="tp-race-card"'))
+    assert.ok(!noBotHtml.includes('tp-bot-filter-strip'))
+    assert.ok(!noBotHtml.includes('tp-bot-pill'))
+    assert.ok(!noBotHtml.includes('tp-race-bot-pin'))
+    assert.ok(noBotHtml.includes('Manual workspace'))
+    assert.ok(noBotHtml.includes('tp-race-ticks'))
+    assert.ok(noBotHtml.includes('tp-race-wake'))
+    assert.ok(!/[🏁👑💭✋⚠️]/.test(noBotHtml), 'Live Race chrome must contain zero Unicode emojis')
+
+    // 2) Same botName across 2 parallel worktrees + 1 manual session
+    const botA1 = makeLive('claude:bota-wt1', 'Implement feature A', 82.4, '插件开发者', 'feat-a')
+    const botA2 = makeLive('claude:bota-wt2', 'Write tests B', 34.0, '插件开发者', 'feat-b')
+    const manual1 = makeLive('claude:manual-wt', 'Manual tweak', 12.0, null, 'main')
+    snap.live.agents = [botA1, botA2, manual1]
+
+    const { mascotByKey } = buildActiveRaceSquads(snap.live.agents, [])
+    assert.notEqual(
+      mascotByKey.get('claude:bota-wt1')?.species,
+      mascotByKey.get('claude:bota-wt2')?.species,
+      'Parallel worktrees owned by the same Orcabot must keep distinct animal mascots'
+    )
+
+    const toneA = getBotToneIndex('插件开发者')
+    const withBotsHtml = renderDashboardShellHtml({ snap, tab: 'live', scope: 'all', locale: 'en', nowMs: now })
+    assert.ok(withBotsHtml.includes('tp-bot-filter-strip'))
+    assert.ok(withBotsHtml.includes(`tp-bot-pill tp-bot-tone-${toneA} tp-bot-pill-xs`), 'Leader readout must include Orcabot pill')
+    assert.equal(
+      (withBotsHtml.match(new RegExp(`tp-race-bot-pin tp-bot-tone-${toneA}`, 'g')) ?? []).length,
+      2,
+      'Both parallel worktrees of the same Orcabot must share the deterministic track pin tone'
+    )
+    assert.ok(withBotsHtml.includes('data-bot-filter-kind="all"'))
+    assert.ok(withBotsHtml.includes('data-bot-filter-kind="bot" data-bot-filter="插件开发者"'))
+    assert.ok(withBotsHtml.includes('<span class="tp-bot-chip-name">插件开发者</span><span class="tp-bot-chip-count">2</span>'))
+    assert.ok(withBotsHtml.includes('data-bot-filter-kind="manual"'), 'Manual chip must appear when both bot and manual sessions are active')
+    assert.ok(withBotsHtml.includes('tp-race-crown-ico'))
+    assert.ok(withBotsHtml.includes('tp-race-crown-svg'))
+
+    // 3) Click filter narrows active session cards below and dims non-matching runners; missing bot auto-resets to All
+    const filteredHtml = renderDashboardShellHtml({
+      snap,
+      tab: 'live',
+      scope: 'all',
+      locale: 'en',
+      liveBotFilter: { kind: 'bot', botName: '插件开发者' },
+      nowMs: now
+    })
+    assert.ok(filteredHtml.includes('Implement feature A'))
+    assert.ok(filteredHtml.includes('Write tests B'))
+    assert.ok(!filteredHtml.includes('data-live-agent-key="claude:manual-wt"'))
+    assert.ok(filteredHtml.includes('tp-filter-dim'))
+
+    const autoResetHtml = renderDashboardShellHtml({
+      snap,
+      tab: 'live',
+      scope: 'all',
+      locale: 'en',
+      liveBotFilter: { kind: 'bot', botName: 'DisappearedBot' },
+      nowMs: now
+    })
+    assert.ok(autoResetHtml.includes('data-live-agent-key="claude:manual-wt"'), 'Gone bot filter must auto-reset to All')
+    assert.ok(!autoResetHtml.includes('tp-filter-dim'))
+
+    // 4) XSS payload in botName must be safely escaped everywhere (leader, tooltip, filter chip, card)
+    const xssBot = '"><img src=x onerror=alert(1)>'
+    snap.live.agents = [makeLive('claude:xss-bot', 'Check security', 99.5, xssBot, 'sec-wt')]
+    const xssHtml = renderDashboardShellHtml({ snap, tab: 'live', scope: 'all', locale: 'en', nowMs: now })
+    assert.ok(!xssHtml.includes('<img src=x onerror=alert(1)>'))
+    assert.ok(!xssHtml.includes('onerror=alert(1)>'))
+    assert.ok(xssHtml.includes('&quot;&gt;&lt;img src=x onerror=alert(1)&gt;'))
+    assert.ok(!xssHtml.includes('data-bot-filter-kind="manual"'), 'Manual chip must be omitted when all active sessions belong to bots')
   })
 })

@@ -1,7 +1,14 @@
 import os from 'node:os'
 import path, { win32 } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { parseOrcaTabTitles, resolveOrcaExecutable, runOrcaJson } from './orca-cli'
+import {
+  normalizeWorktreePathForBotMap,
+  parseOrcaTabTitles,
+  parseOrcaWorktreeBots,
+  resolveBotNameForPath,
+  resolveOrcaExecutable,
+  runOrcaJson
+} from './orca-cli'
 
 test('joins custom tab labels to their exact connected terminal handles', () => {
   const pane = (handle: string, tabId: string, connected = true) => ({
@@ -27,6 +34,62 @@ test('joins custom tab labels to their exact connected terminal handles', () => 
     ['term-a', '#64'], ['term-b1', '#66'], ['term-b2', '#66']
   ])
   assert.equal(parseOrcaTabTitles({ ok: false }).size, 0)
+})
+
+test('parses flat and nested worktree ps payloads, normalizes paths, prevents prefix collisions, and skips remote hosts', () => {
+  const envelopePayload = {
+    ok: true,
+    result: {
+      worktrees: [
+        { path: '/repo/a/', bot: 'BotAlpha', hostId: 'local', workspaceKind: 'git' },
+        { path: '/repo/a/nested///', bot: 'BotNested', hostId: 'local', workspaceKind: 'git' },
+        { path: '/repo/manual', bot: '   ', hostId: 'local', workspaceKind: 'git' },
+        { path: '/repo/ssh', bot: 'RemoteBot', hostId: 'ssh:prod', workspaceKind: 'ssh' },
+        { path: '/repo/wsl', bot: 'WslBot', hostId: 'local', workspaceKind: 'wsl' },
+        {
+          path: '/repo/exec-remote',
+          bot: 'ExecRemoteBot',
+          identity: { executionHostId: 'remote-box' }
+        },
+        { path: String.raw`C:\Users\Dev\Work\BotWin\\`, bot: 'WinBot', hostId: 'local' }
+      ]
+    }
+  }
+  const map = parseOrcaWorktreeBots(envelopePayload)
+  assert.equal(map.get('/repo/a'), 'BotAlpha')
+  assert.equal(map.get('/repo/a/nested'), 'BotNested')
+  assert.equal(map.get('c:/users/dev/work/botwin'), 'WinBot')
+  assert.equal(map.has('/repo/manual'), false)
+  assert.equal(map.has('/repo/ssh'), false)
+  assert.equal(map.has('/repo/wsl'), false)
+  assert.equal(map.has('/repo/exec-remote'), false)
+
+  // Safe path matching: exact match, child prefix, longest nested root, no /repo/a -> /repo/a2 collision
+  assert.equal(resolveBotNameForPath('/repo/a', map), 'BotAlpha')
+  assert.equal(resolveBotNameForPath('/repo/a/sub/dir', map), 'BotAlpha')
+  assert.equal(resolveBotNameForPath('/repo/a/nested/file', map), 'BotNested')
+  assert.equal(resolveBotNameForPath('/repo/a2', map), null)
+  assert.equal(resolveBotNameForPath('/repo/a2/sub', map), null)
+  assert.equal(resolveBotNameForPath(String.raw`c:\users\dev\work\botwin\src`, map, 'win32'), 'WinBot')
+  assert.equal(resolveBotNameForPath(String.raw`C:\Users\Dev\Work\BotWin2`, map, 'win32'), null)
+
+  // Flat array and nested repo objects
+  const flatMap = parseOrcaWorktreeBots([{ path: '/flat/wt/', bot: 'FlatBot' }])
+  assert.equal(flatMap.get('/flat/wt'), 'FlatBot')
+
+  const nestedReposMap = parseOrcaWorktreeBots({
+    repos: [{ name: 'r1', worktrees: [{ path: '/nested/repo/wt', bot: 'NestedRepoBot' }] }]
+  })
+  assert.equal(nestedReposMap.get('/nested/repo/wt'), 'NestedRepoBot')
+
+  // Malformed / error / cyclic inputs degrade gracefully
+  assert.equal(parseOrcaWorktreeBots(null).size, 0)
+  assert.equal(parseOrcaWorktreeBots('bad').size, 0)
+  assert.equal(parseOrcaWorktreeBots({ ok: false, result: { worktrees: [{ path: '/x', bot: 'B' }] } }).size, 0)
+  const cyclic: Record<string, unknown> = {}
+  cyclic.result = cyclic
+  assert.equal(parseOrcaWorktreeBots(cyclic).size, 0)
+  assert.equal(normalizeWorktreePathForBotMap('   '), null)
 })
 
 test('selects the bundled Windows CLI even when the desktop exe has the same name', () => {

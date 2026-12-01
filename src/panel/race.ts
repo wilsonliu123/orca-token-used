@@ -59,6 +59,8 @@ export const MASCOT_ACCESSORIES: readonly MascotAccessory[] = [
   'headphones'
 ]
 
+export const BOT_TONE_COUNT = 6
+
 function hashString(input: string): number {
   let h = 2166136261
   for (let i = 0; i < input.length; i++) {
@@ -66,6 +68,16 @@ function hashString(input: string): number {
     h = Math.imul(h, 16777619)
   }
   return h >>> 0
+}
+
+export function normalizeBotName(botName: string | null | undefined): string | null {
+  if (typeof botName !== 'string') return null
+  const trimmed = botName.trim()
+  return trimmed ? trimmed : null
+}
+
+export function getBotToneIndex(botName: string): number {
+  return hashString(botName.trim()) % BOT_TONE_COUNT
 }
 
 function escapeRaceHtml(str: string): string {
@@ -76,6 +88,34 @@ function escapeRaceHtml(str: string): string {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;')
 }
+
+export function renderBotPillHtml(botName: string | null | undefined, extraClass = ''): string {
+  const clean = normalizeBotName(botName)
+  if (!clean) return ''
+  const tone = getBotToneIndex(clean)
+  const cls = extraClass
+    ? `tp-bot-pill tp-bot-tone-${tone} ${extraClass}`
+    : `tp-bot-pill tp-bot-tone-${tone}`
+  return `<span class="${cls}" title="${escapeRaceHtml(clean)}"><i class="tp-bot-dot" aria-hidden="true"></i><span class="tp-bot-name">${escapeRaceHtml(clean)}</span></span>`
+}
+
+const RACE_FLAG_ICON_SVG =
+  '<svg class="tp-race-chrome-ico tp-race-flag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 2.5v11"/><path d="M3 3h9.5l-1.8 3.25L12.5 9.5H3"/></svg>'
+
+const RACE_CROWN_ICON_SVG =
+  '<svg class="tp-race-chrome-ico tp-race-crown-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 11.5L3.8 5l3 2.6L8 4l1.2 3.6 3-2.6 1.3 6.5H2.5z"/><path d="M3 13.5h10"/></svg>'
+
+const RACE_RUNNER_CROWN_SVG =
+  '<svg class="tp-race-crown-svg" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2.2 11.6L3.4 5l3.1 2.7L8 3.8l1.5 3.9L12.6 5l1.2 6.6H2.2zM2.8 13h10.4a.7.7 0 0 1 0 1.4H2.8a.7.7 0 0 1 0-1.4z"/></svg>'
+
+const RACE_THINKING_ICON_SVG =
+  '<svg class="tp-race-chrome-ico tp-race-think-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5a5 5 0 0 1 0 10H5.2l-2.2 1.5.5-2.4A5 5 0 0 1 8 2.5z"/><circle cx="6" cy="7.5" r="0.65" fill="currentColor" stroke="none"/><circle cx="8" cy="7.5" r="0.65" fill="currentColor" stroke="none"/><circle cx="10" cy="7.5" r="0.65" fill="currentColor" stroke="none"/></svg>'
+
+const RACE_WAITING_ICON_SVG =
+  '<svg class="tp-race-chrome-ico tp-race-wait-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M6.4 6v4"/><path d="M9.6 6v4"/></svg>'
+
+const RACE_BLOCKED_ICON_SVG =
+  '<svg class="tp-race-chrome-ico tp-race-block-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.4L14 13H2L8 2.4z"/><path d="M8 6.4v3"/><circle cx="8" cy="11.2" r="0.65" fill="currentColor" stroke="none"/></svg>'
 
 /**
  * Deterministically assigns a visually distinct cute mascot to each active
@@ -402,13 +442,85 @@ export function buildActiveRaceSquads(
   return { squads, mascotByKey, totalActiveCount: activeCards.length }
 }
 
+export type LiveBotFilter =
+  | { kind: 'all' }
+  | { kind: 'bot'; botName: string }
+  | { kind: 'manual' }
+
+export interface BotGroupSummary {
+  botName: string
+  count: number
+  tone: number
+}
+
+export function summarizeSquadBots(squads: RaceSquad[]): {
+  botGroups: BotGroupSummary[]
+  manualCount: number
+  totalCount: number
+} {
+  const counts = new Map<string, number>()
+  let manualCount = 0
+  for (const sq of squads) {
+    const bot = normalizeBotName(sq.lead.botName)
+    if (bot) {
+      counts.set(bot, (counts.get(bot) ?? 0) + 1)
+    } else {
+      manualCount++
+    }
+  }
+  const botGroups: BotGroupSummary[] = Array.from(counts.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([botName, count]) => ({
+      botName,
+      count,
+      tone: getBotToneIndex(botName)
+    }))
+  return { botGroups, manualCount, totalCount: squads.length }
+}
+
+export function resolveEffectiveLiveBotFilter(
+  squads: RaceSquad[],
+  filter?: LiveBotFilter
+): LiveBotFilter {
+  if (!filter || filter.kind === 'all') return { kind: 'all' }
+  const { botGroups, manualCount } = summarizeSquadBots(squads)
+  if (botGroups.length === 0) return { kind: 'all' }
+  if (filter.kind === 'bot') {
+    return botGroups.some((g) => g.botName === filter.botName) ? filter : { kind: 'all' }
+  }
+  return manualCount > 0 ? filter : { kind: 'all' }
+}
+
+export function matchesLiveBotFilter(
+  botName: string | null | undefined,
+  filter: LiveBotFilter
+): boolean {
+  if (filter.kind === 'all') return true
+  const clean = normalizeBotName(botName)
+  if (filter.kind === 'manual') return clean === null
+  return clean === filter.botName
+}
+
+function formatRaceWorkspaceLabel(card: LiveAgentCard): string {
+  const project = card.projectName?.trim() || ''
+  const workspace = card.workspaceName?.trim() || ''
+  if (project && workspace && project !== workspace) {
+    return `${project} / ${workspace}`
+  }
+  return workspace || project || ''
+}
+
 export function renderSessionRaceTrackHtml(
   squads: RaceSquad[],
   mascotByKey: Map<string, SessionMascot>,
   formatRate: (rate: number) => string,
-  msg: UiMessages
+  msg: UiMessages,
+  activeFilter: LiveBotFilter = { kind: 'all' }
 ): string {
   if (squads.length === 0) return ''
+
+  const effectiveFilter = resolveEffectiveLiveBotFilter(squads, activeFilter)
+  const { botGroups, manualCount, totalCount } = summarizeSquadBots(squads)
 
   const totalActiveCount = squads.reduce((sum, sq) => sum + 1 + sq.subagents.length, 0)
   const hasAnySubagents = squads.some((sq) => sq.subagents.length > 0)
@@ -429,20 +541,32 @@ export function renderSessionRaceTrackHtml(
   const anyMoving = sprintingSquads.length > 0
 
   const leaderSuffix = leader && leader.subagents.length > 0 ? ` (+${leader.subagents.length})` : ''
+  const leaderBotName = leader ? normalizeBotName(leader.lead.botName) : null
+  const leaderBotPill = leaderBotName ? renderBotPillHtml(leaderBotName, 'tp-bot-pill-xs') : ''
+  const leaderTitleAttr = leader
+    ? leaderBotName
+      ? `${leaderBotName} · ${leader.lead.title}`
+      : leader.lead.title
+    : ''
   const leaderHtml = leader
-    ? `<span class="tp-race-leader" title="${escapeRaceHtml(leader.lead.title)}">👑 ${escapeRaceHtml(truncateRaceLabel(leader.lead.title, 15))}${leaderSuffix} · ${escapeRaceHtml(formatRate(leader.totalRate))}</span>`
+    ? `<span class="tp-race-leader" title="${escapeRaceHtml(leaderTitleAttr)}">${RACE_CROWN_ICON_SVG}${leaderBotPill}<span class="tp-race-leader-text">${escapeRaceHtml(truncateRaceLabel(leader.lead.title, 15))}${leaderSuffix} · ${escapeRaceHtml(formatRate(leader.totalRate))}</span></span>`
     : workingSquads.length > 0
-      ? `<span class="tp-race-leader tp-race-leader-idle">💭 ${escapeRaceHtml(msg.raceThinking(workingSquads.length))}</span>`
-      : `<span class="tp-race-leader tp-race-leader-idle">✋ ${escapeRaceHtml(msg.raceWaiting(squads.length))}</span>`
+      ? `<span class="tp-race-leader tp-race-leader-idle">${RACE_THINKING_ICON_SVG}<span class="tp-race-leader-text">${escapeRaceHtml(msg.raceThinking(workingSquads.length))}</span></span>`
+      : `<span class="tp-race-leader tp-race-leader-idle">${RACE_WAITING_ICON_SVG}<span class="tp-race-leader-text">${escapeRaceHtml(msg.raceWaiting(squads.length))}</span></span>`
 
   const trackTitle = hasAnySubagents
-    ? `🏁 ${escapeRaceHtml(msg.liveRaceLabel)} · ${squads.length} (${totalActiveCount})`
-    : `🏁 ${escapeRaceHtml(msg.liveRaceLabel)} · ${squads.length}`
+    ? `${RACE_FLAG_ICON_SVG}<span>${escapeRaceHtml(msg.liveRaceLabel)} · ${squads.length} (${totalActiveCount})</span>`
+    : `${RACE_FLAG_ICON_SVG}<span>${escapeRaceHtml(msg.liveRaceLabel)} · ${squads.length}</span>`
 
   const runnersHtml = squads
     .map((sq, idx) => {
       const leadMascot = mascotByKey.get(sq.lead.sessionKey)
       if (!leadMascot) return ''
+
+      const botName = normalizeBotName(sq.lead.botName)
+      const botTone = botName ? getBotToneIndex(botName) : null
+      const isFilterDim =
+        effectiveFilter.kind !== 'all' && !matchesLiveBotFilter(botName, effectiveFilter)
 
       const isWorking =
         sq.lead.state === 'working' || sq.subagents.some((c) => c.state === 'working')
@@ -463,13 +587,13 @@ export function renderSessionRaceTrackHtml(
         : isWorking
           ? 'tp-race-thinking'
           : 'tp-race-waiting'
-      const emote = isSprinting
+      const emoteHtml = isSprinting
         ? ''
         : isWorking
-          ? '💭'
+          ? `<span class="tp-race-emote tp-race-emote-thinking" aria-hidden="true">${RACE_THINKING_ICON_SVG}</span>`
           : sq.lead.state === 'blocked'
-            ? '⚠️'
-            : '✋'
+            ? `<span class="tp-race-emote tp-race-emote-blocked" aria-hidden="true">${RACE_BLOCKED_ICON_SVG}</span>`
+            : `<span class="tp-race-emote tp-race-emote-waiting" aria-hidden="true">${RACE_WAITING_ICON_SVG}</span>`
 
       const subSummary =
         sq.subagents.length > 0
@@ -479,8 +603,31 @@ export function renderSessionRaceTrackHtml(
               .join(', ')}${sq.subagents.length > 2 ? ', …' : ''})`
           : ''
       const ratePart = isWorking ? formatRate(sq.totalRate) : msg.states[sq.lead.state]
-      const tipText = `${truncateRaceLabel(sq.lead.title, 18)} · ${ratePart}${subSummary}`
-      const tipAlignCls = pct <= 22 ? ' tp-race-tip-left' : pct >= 78 ? ' tp-race-tip-right' : ''
+      const workspaceLabel = formatRaceWorkspaceLabel(sq.lead)
+      const ariaParts = [
+        botName ?? msg.raceManualWorkspace,
+        truncateRaceLabel(sq.lead.title, 24),
+        ratePart,
+        workspaceLabel,
+        subSummary.trim()
+      ].filter(Boolean)
+      const ariaLabel = ariaParts.join(' · ')
+      const tipAlignCls = pct <= 24 ? ' tp-race-tip-left' : pct >= 76 ? ' tp-race-tip-right' : ''
+
+      const tipHeaderOwner = botName
+        ? renderBotPillHtml(botName, 'tp-bot-pill-tip')
+        : `<span class="tp-race-tip-manual">${escapeRaceHtml(msg.raceManualWorkspace)}</span>`
+      const tipMetaParts = [
+        workspaceLabel,
+        sq.subagents.length > 0 ? msg.raceSubagentsShort(sq.subagents.length) : ''
+      ].filter(Boolean)
+      const tipHtml = `
+        <span class="tp-race-tip${tipAlignCls}" role="tooltip">
+          <span class="tp-race-tip-hdr">${tipHeaderOwner}<span class="tp-race-tip-rate">${escapeRaceHtml(ratePart)}</span></span>
+          <span class="tp-race-tip-title">${escapeRaceHtml(truncateRaceLabel(sq.lead.title, 28))}</span>
+          ${tipMetaParts.length > 0 ? `<span class="tp-race-tip-meta">${escapeRaceHtml(tipMetaParts.join(' · '))}</span>` : ''}
+        </span>
+      `
 
       const visibleSubs = sq.subagents.slice(0, 3)
       const overflowCount = sq.subagents.length - visibleSubs.length
@@ -498,26 +645,68 @@ export function renderSessionRaceTrackHtml(
               .join('')}</span>`
           : ''
 
+      const wakeHtml = isWorking
+        ? `<span class="tp-race-wake${isSprinting ? ' tp-race-wake-fast' : ''}${botTone !== null ? ` tp-bot-tone-${botTone}` : ''}" aria-hidden="true"></span>`
+        : ''
+      const botPinHtml =
+        botTone !== null
+          ? `<span class="tp-race-bot-pin tp-bot-tone-${botTone}" aria-hidden="true"></span>`
+          : ''
+
       return `
         <div
-          class="tp-race-runner tp-race-train ${stateCls}"
+          class="tp-race-runner tp-race-train ${stateCls}${isFilterDim ? ' tp-filter-dim' : ''}"
           role="button"
           tabindex="0"
           data-race-agent-key="${escapeRaceHtml(sq.lead.sessionKey)}"
-          aria-label="${escapeRaceHtml(tipText)}"
+          data-bot-kind="${botName ? 'bot' : 'manual'}"
+          data-bot="${escapeRaceHtml(botName ?? '')}"
+          aria-label="${escapeRaceHtml(ariaLabel)}"
           style="left:${pct}%;bottom:${bottomPx}px"
         >
-          <span class="tp-race-tip${tipAlignCls}">${escapeRaceHtml(tipText)}</span>
+          ${tipHtml}
+          ${wakeHtml}
           ${ducklingsHtml}
           <span class="tp-race-train-lead">
-            ${isLeader ? '<span class="tp-race-crown" aria-hidden="true">👑</span>' : ''}
-            ${emote ? `<span class="tp-race-emote" aria-hidden="true">${emote}</span>` : ''}
+            ${isLeader ? `<span class="tp-race-crown" aria-hidden="true">${RACE_RUNNER_CROWN_SVG}</span>` : ''}
+            ${emoteHtml}
             ${renderMascotSvg(leadMascot, sq.isOrphan ? 'tp-race-mascot tp-race-mascot-orphan' : 'tp-race-mascot')}
+            ${botPinHtml}
           </span>
         </div>
       `
     })
     .join('')
+
+  const filterStripHtml =
+    botGroups.length > 0
+      ? `
+        <div class="tp-bot-filter-strip" role="group" aria-label="${escapeRaceHtml(msg.raceFilterAriaLabel)}">
+          <button
+            type="button"
+            class="tp-bot-chip${effectiveFilter.kind === 'all' ? ' active' : ''}"
+            data-bot-filter-kind="all"
+            data-bot-filter=""
+            aria-pressed="${effectiveFilter.kind === 'all' ? 'true' : 'false'}"
+          >
+            <span>${escapeRaceHtml(msg.raceFilterAll)}</span>
+            <span class="tp-bot-chip-count">${totalCount}</span>
+          </button>
+          ${botGroups
+            .map((group) => {
+              const isSelected =
+                effectiveFilter.kind === 'bot' && effectiveFilter.botName === group.botName
+              return `<button type="button" class="tp-bot-chip tp-bot-tone-${group.tone}${isSelected ? ' active' : ''}" data-bot-filter-kind="bot" data-bot-filter="${escapeRaceHtml(group.botName)}" aria-pressed="${isSelected ? 'true' : 'false'}" title="${escapeRaceHtml(group.botName)}"><i class="tp-bot-dot" aria-hidden="true"></i><span class="tp-bot-chip-name">${escapeRaceHtml(group.botName)}</span><span class="tp-bot-chip-count">${group.count}</span></button>`
+            })
+            .join('')}
+          ${
+            manualCount > 0
+              ? `<button type="button" class="tp-bot-chip tp-bot-chip-manual${effectiveFilter.kind === 'manual' ? ' active' : ''}" data-bot-filter-kind="manual" data-bot-filter="" aria-pressed="${effectiveFilter.kind === 'manual' ? 'true' : 'false'}"><i class="tp-bot-dot tp-bot-dot-manual" aria-hidden="true"></i><span>${escapeRaceHtml(msg.raceFilterManual)}</span><span class="tp-bot-chip-count">${manualCount}</span></button>`
+              : ''
+          }
+        </div>
+      `
+      : ''
 
   return `
     <div class="tp-race-card">
@@ -526,10 +715,16 @@ export function renderSessionRaceTrackHtml(
         ${leaderHtml}
       </div>
       <div class="tp-race-stage">
+        <div class="tp-race-ticks" aria-hidden="true">
+          <span class="tp-race-tick" style="left:25%"></span>
+          <span class="tp-race-tick" style="left:50%"></span>
+          <span class="tp-race-tick" style="left:75%"></span>
+        </div>
         <div class="tp-race-road${anyMoving ? '' : ' tp-race-road-paused'}"></div>
         <div class="tp-race-finish" aria-hidden="true"></div>
         ${runnersHtml}
       </div>
+      ${filterStripHtml}
     </div>
   `
 }

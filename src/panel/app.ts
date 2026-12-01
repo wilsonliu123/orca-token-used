@@ -1,5 +1,15 @@
 import type {} from 'orca/frame'
-import { buildActiveRaceSquads, renderMascotSvg, renderSessionRaceTrackHtml } from './race'
+import {
+  buildActiveRaceSquads,
+  getBotToneIndex,
+  type LiveBotFilter,
+  matchesLiveBotFilter,
+  normalizeBotName,
+  renderBotPillHtml,
+  renderMascotSvg,
+  renderSessionRaceTrackHtml,
+  resolveEffectiveLiveBotFilter
+} from './race'
 import type {
   AgentKind,
   AgentRunState,
@@ -514,6 +524,7 @@ export function renderLiveAgentDetailHtml(
           <span class="tp-state tp-state-${agent.state}" data-io-state-wrap>
             <span class="tp-state-dot"></span><span data-io-text="state-label">${escapeHtml(msg.states[agent.state])}</span>
           </span>
+          ${renderBotPillHtml(agent.botName)}
           <span class="tp-row-left" style="gap:5px">
             <span class="tp-model-chip" title="${escapeHtml(providerModel)}">${providerLogoHtml(agent.providerLabel, agent.agent)}<span data-io-text="model">${escapeHtml(agent.modelLabel)}</span></span>
             ${reasoningBadgeHtml(agent.reasoningLevels, msg)}
@@ -645,13 +656,29 @@ function renderLiveView(
   snap: DashboardSnapshot,
   msg: UiMessages,
   collapsedGroups: CollapsedGroups = {},
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  liveBotFilter: LiveBotFilter = { kind: 'all' }
 ): string {
   const { tokens, tps, agents, subagents = [] } = snap.live
   const todayCost = snap.periods.all.day.tokens.costUsd
 
   const { squads, mascotByKey } = buildActiveRaceSquads(agents, subagents)
-  const raceTrackHtml = renderSessionRaceTrackHtml(squads, mascotByKey, formatRateTokPerSec, msg)
+  const effectiveBotFilter = resolveEffectiveLiveBotFilter(squads, liveBotFilter)
+  const raceTrackHtml = renderSessionRaceTrackHtml(
+    squads,
+    mascotByKey,
+    formatRateTokPerSec,
+    msg,
+    effectiveBotFilter
+  )
+
+  const squadLeadByKey = new Map<string, string>()
+  for (const sq of squads) {
+    squadLeadByKey.set(sq.lead.sessionKey, sq.lead.sessionKey)
+    for (const child of sq.subagents) {
+      squadLeadByKey.set(child.sessionKey, sq.lead.sessionKey)
+    }
+  }
 
   const kpiHtml = `
     <div class="tp-live-kpi-sticky">
@@ -680,22 +707,30 @@ function renderLiveView(
     const providerModel = `${a.providerLabel} · ${a.modelLabel}`
     const projWt = formatProjectWorktreeLabel(a.projectName, a.workspaceName)
     const mascot = mascotByKey.get(a.sessionKey)
+    const botName = normalizeBotName(a.botName)
+    const botTone = botName ? getBotToneIndex(botName) : null
+    const botPillHtml = botName ? renderBotPillHtml(botName) : ''
+    const squadLeadKey = squadLeadByKey.get(a.sessionKey) ?? a.sessionKey
     const avatarHtml = mascot
       ? `<span class="tp-racer-avatar${nested ? ' tp-racer-avatar-sub' : ''}" style="background:${mascot.palette.tint}" aria-hidden="true">${renderMascotSvg(mascot, 'tp-racer-avatar-svg')}</span>`
       : ''
     return `
       <div
-        class="tp-item-card tp-live-card-clickable${nested ? ' tp-subagent-card' : ''}"
+        class="tp-item-card tp-live-card-clickable${nested ? ' tp-subagent-card' : ''}${botTone !== null ? ` tp-bot-tone-${botTone}` : ''}"
         role="button"
         tabindex="0"
         data-live-agent-key="${escapeHtml(a.sessionKey)}"
-        aria-label="${escapeHtml(`${nested ? `${msg.subagentsHeader} · ` : ''}${msg.agentNames[a.agent]} · ${a.title}`)}"
+        data-squad-key="${escapeHtml(squadLeadKey)}"
+        data-bot-kind="${botName ? 'bot' : 'manual'}"
+        data-bot="${escapeHtml(botName ?? '')}"
+        aria-label="${escapeHtml(`${nested ? `${msg.subagentsHeader} · ` : ''}${botName ? `${botName} · ` : ''}${msg.agentNames[a.agent]} · ${a.title}`)}"
       >
         <div class="tp-row-between">
           <div class="tp-row-left">
             ${nested ? '<span class="tp-subagent-marker" aria-hidden="true">↳</span>' : ''}
             ${avatarHtml}
             <span class="tp-agent-badge tp-agent-${a.agent}">${escapeHtml(msg.agentNames[a.agent])}</span>
+            ${botPillHtml}
             <span class="tp-state tp-state-${a.state}">
               <span class="tp-state-dot"></span>${escapeHtml(msg.states[a.state])}
             </span>
@@ -806,14 +841,22 @@ function renderLiveView(
   }
 
   const groupOrder: AgentRunState[] = ['working', 'waiting', 'blocked', 'done']
-  const rootCount = agents.length + orphanSubagents.length
+  const filteredAgents =
+    effectiveBotFilter.kind === 'all'
+      ? agents
+      : agents.filter((agent) => matchesLiveBotFilter(agent.botName, effectiveBotFilter))
+  const filteredOrphanSubagents =
+    effectiveBotFilter.kind === 'all'
+      ? orphanSubagents
+      : orphanSubagents.filter((agent) => matchesLiveBotFilter(agent.botName, effectiveBotFilter))
+  const rootCount = filteredAgents.length + filteredOrphanSubagents.length
   const cardsHtml =
     rootCount === 0
       ? `<div class="tp-empty">${escapeHtml(msg.noLiveAgents)}</div>`
       : groupOrder
           .map((state) => {
-            const rootItems = agents.filter((agent) => agent.state === state)
-            const orphanItems = orphanSubagents.filter((agent) => agent.state === state)
+            const rootItems = filteredAgents.filter((agent) => agent.state === state)
+            const orphanItems = filteredOrphanSubagents.filter((agent) => agent.state === state)
             const totalItems = rootItems.length + orphanItems.length
             if (totalItems === 0) return ''
             const key = `live:${state}`
@@ -1709,6 +1752,7 @@ export function renderDashboardShellHtml(params: {
   statsBreakdown?: StatsBreakdownMode
   selectedLiveAgentKey?: string | null
   liveDetailAgent?: LiveAgentCard | null
+  liveBotFilter?: LiveBotFilter
   isRefreshing?: boolean
   isRefreshingQuotas?: boolean
   isSyncingPricing?: boolean
@@ -1725,6 +1769,7 @@ export function renderDashboardShellHtml(params: {
     statsBreakdown = 'agent',
     selectedLiveAgentKey = null,
     liveDetailAgent = null,
+    liveBotFilter = { kind: 'all' },
     isRefreshing = false,
     isRefreshingQuotas = false,
     isSyncingPricing = false,
@@ -1801,7 +1846,7 @@ export function renderDashboardShellHtml(params: {
       if (resolvedExpandedAgent) {
         mainBodyHtml = `<div id="tp-live-detail-root">${renderLiveAgentDetailHtml(resolvedExpandedAgent, msg, nowMs)}</div>`
       } else {
-        mainBodyHtml = renderLiveView(snap, msg, collapsedGroups, nowMs)
+        mainBodyHtml = renderLiveView(snap, msg, collapsedGroups, nowMs, liveBotFilter)
       }
     } else if (tab === 'sessions') {
       mainBodyHtml = renderSessionsView(snap, msg, nowMs, collapsedGroups)
@@ -1892,6 +1937,12 @@ function initBrowserPanel(): void {
   let overrideLocale: string | null = null
   let selectedLiveAgentKey: string | null = null
   let liveDetailAgent: LiveAgentCard | null = null
+  let activeBotFilter: LiveBotFilter = { kind: 'all' }
+  type HoverSpotlight =
+    | { kind: 'bot'; botName: string }
+    | { kind: 'manual' }
+    | { kind: 'session'; sessionKey: string }
+  let hoveredSpotlight: HoverSpotlight | null = null
   let liveDetailGeneratedAt = 0
   let livePollTimer: ReturnType<typeof setInterval> | null = null
   let bgElapsedTimer: ReturnType<typeof setInterval> | null = null
@@ -2294,9 +2345,120 @@ function initBrowserPanel(): void {
     return true
   }
 
+  function syncActiveBotFilter(): void {
+    if (!snapshot) return
+    const { squads } = buildActiveRaceSquads(snapshot.live.agents, snapshot.live.subagents ?? [])
+    activeBotFilter = resolveEffectiveLiveBotFilter(squads, activeBotFilter)
+  }
+
+  function sameSpotlight(a: HoverSpotlight | null, b: HoverSpotlight | null): boolean {
+    if (a === b) return true
+    if (!a || !b || a.kind !== b.kind) return false
+    if (a.kind === 'bot' && b.kind === 'bot') return a.botName === b.botName
+    if (a.kind === 'session' && b.kind === 'session') return a.sessionKey === b.sessionKey
+    return true
+  }
+
+  function matchesSpotlightRunner(el: HTMLElement, spot: HoverSpotlight): boolean {
+    if (spot.kind === 'bot') {
+      return el.dataset.botKind === 'bot' && el.dataset.bot === spot.botName
+    }
+    if (spot.kind === 'manual') {
+      return el.dataset.botKind === 'manual'
+    }
+    return el.dataset.raceAgentKey === spot.sessionKey
+  }
+
+  function matchesSpotlightCard(el: HTMLElement, spot: HoverSpotlight): boolean {
+    if (spot.kind === 'bot') {
+      return el.dataset.botKind === 'bot' && el.dataset.bot === spot.botName
+    }
+    if (spot.kind === 'manual') {
+      return el.dataset.botKind === 'manual'
+    }
+    return el.dataset.liveAgentKey === spot.sessionKey || el.dataset.squadKey === spot.sessionKey
+  }
+
+  function applySpotlightDom(): void {
+    if (!appRoot) return
+    const runners = Array.from(appRoot.querySelectorAll<HTMLElement>('[data-race-agent-key]'))
+    const cards = Array.from(appRoot.querySelectorAll<HTMLElement>('[data-live-agent-key]'))
+    if (!hoveredSpotlight || currentTab !== 'live' || selectedLiveAgentKey) {
+      for (const el of runners) {
+        el.classList.remove('tp-spotlight-dim', 'tp-spotlight-match')
+      }
+      for (const el of cards) {
+        el.classList.remove('tp-spotlight-dim', 'tp-spotlight-match')
+      }
+      return
+    }
+
+    const spot = hoveredSpotlight
+    let anyMatch = false
+    for (const el of runners) {
+      if (matchesSpotlightRunner(el, spot)) {
+        anyMatch = true
+        break
+      }
+    }
+    if (!anyMatch) {
+      for (const el of cards) {
+        if (matchesSpotlightCard(el, spot)) {
+          anyMatch = true
+          break
+        }
+      }
+    }
+
+    if (!anyMatch) {
+      hoveredSpotlight = null
+      for (const el of runners) {
+        el.classList.remove('tp-spotlight-dim', 'tp-spotlight-match')
+      }
+      for (const el of cards) {
+        el.classList.remove('tp-spotlight-dim', 'tp-spotlight-match')
+      }
+      return
+    }
+
+    for (const el of runners) {
+      const hit = matchesSpotlightRunner(el, spot)
+      el.classList.toggle('tp-spotlight-match', hit)
+      el.classList.toggle('tp-spotlight-dim', !hit)
+    }
+    for (const el of cards) {
+      const hit = matchesSpotlightCard(el, spot)
+      el.classList.toggle('tp-spotlight-match', hit)
+      el.classList.toggle('tp-spotlight-dim', !hit)
+    }
+  }
+
+  function resolveSpotlightFromElement(el: HTMLElement | null): HoverSpotlight | null {
+    if (!el || currentTab !== 'live' || selectedLiveAgentKey) return null
+    const chip = el.closest<HTMLElement>('[data-bot-filter-kind]')
+    if (chip) {
+      const kind = chip.dataset.botFilterKind
+      if (kind === 'bot') return { kind: 'bot', botName: chip.dataset.botFilter ?? '' }
+      if (kind === 'manual') return { kind: 'manual' }
+      return null
+    }
+    const runner = el.closest<HTMLElement>('[data-race-agent-key]')
+    if (runner) {
+      const key = (runner.dataset.raceAgentKey ?? '').trim()
+      return key ? { kind: 'session', sessionKey: key } : null
+    }
+    const card = el.closest<HTMLElement>('[data-live-agent-key]')
+    if (card) {
+      const key = (card.dataset.squadKey || card.dataset.liveAgentKey || '').trim()
+      return key ? { kind: 'session', sessionKey: key } : null
+    }
+    return null
+  }
+
   function renderApp(): void {
     const locale = resolveEffectiveLocale()
     document.documentElement.lang = locale
+    syncActiveBotFilter()
 
     const activeExpandedAgent =
       currentTab === 'live' && selectedLiveAgentKey
@@ -2322,6 +2484,7 @@ function initBrowserPanel(): void {
       statsBreakdown,
       selectedLiveAgentKey,
       liveDetailAgent,
+      liveBotFilter: activeBotFilter,
       isRefreshing,
       isRefreshingQuotas,
       isSyncingPricing,
@@ -2333,6 +2496,7 @@ function initBrowserPanel(): void {
       renderStreamWaveFrame(0)
       syncLiveStreamEngines()
     }
+    applySpotlightDom()
     syncBgElapsedTimer()
   }
 
@@ -2397,6 +2561,7 @@ function initBrowserPanel(): void {
     if (selectedLiveAgentKey !== sessionKey) {
       resetStreamState()
     }
+    hoveredSpotlight = null
     selectedLiveAgentKey = sessionKey
     if (!sessionKey) {
       liveDetailAgent = null
@@ -2448,6 +2613,25 @@ function initBrowserPanel(): void {
       return
     }
 
+    const botChip = target.closest<HTMLButtonElement>('[data-bot-filter-kind]')
+    if (botChip && currentTab === 'live') {
+      const kind = botChip.dataset.botFilterKind
+      if (kind === 'all') {
+        activeBotFilter = { kind: 'all' }
+      } else if (kind === 'manual') {
+        activeBotFilter = activeBotFilter.kind === 'manual' ? { kind: 'all' } : { kind: 'manual' }
+      } else if (kind === 'bot') {
+        const botName = botChip.dataset.botFilter ?? ''
+        activeBotFilter =
+          activeBotFilter.kind === 'bot' && activeBotFilter.botName === botName
+            ? { kind: 'all' }
+            : { kind: 'bot', botName }
+      }
+      hoveredSpotlight = null
+      renderApp()
+      return
+    }
+
     const liveCard = target.closest<HTMLElement>('[data-live-agent-key], [data-race-agent-key]')
     if (liveCard && currentTab === 'live') {
       const key = (liveCard.dataset.liveAgentKey ?? liveCard.dataset.raceAgentKey ?? '').trim()
@@ -2473,6 +2657,7 @@ function initBrowserPanel(): void {
         if (currentTab !== 'live') {
           selectedLiveAgentKey = null
           liveDetailAgent = null
+          hoveredSpotlight = null
         }
         try {
           localStorage.setItem('tp.activeTab', currentTab)
@@ -2615,10 +2800,56 @@ function initBrowserPanel(): void {
     }
   })
 
+  appRoot.addEventListener('mouseover', (ev) => {
+    const next = resolveSpotlightFromElement(ev.target as HTMLElement | null)
+    if (!sameSpotlight(hoveredSpotlight, next)) {
+      hoveredSpotlight = next
+      applySpotlightDom()
+    }
+  })
+
+  appRoot.addEventListener('mouseout', (ev) => {
+    const next = resolveSpotlightFromElement(ev.relatedTarget as HTMLElement | null)
+    if (!sameSpotlight(hoveredSpotlight, next)) {
+      hoveredSpotlight = next
+      applySpotlightDom()
+    }
+  })
+
+  appRoot.addEventListener('mouseleave', () => {
+    if (hoveredSpotlight !== null) {
+      hoveredSpotlight = null
+      applySpotlightDom()
+    }
+  })
+
+  appRoot.addEventListener('focusin', (ev) => {
+    const next = resolveSpotlightFromElement(ev.target as HTMLElement | null)
+    if (!sameSpotlight(hoveredSpotlight, next)) {
+      hoveredSpotlight = next
+      applySpotlightDom()
+    }
+  })
+
+  appRoot.addEventListener('focusout', (ev) => {
+    const next = resolveSpotlightFromElement(ev.relatedTarget as HTMLElement | null)
+    if (!sameSpotlight(hoveredSpotlight, next)) {
+      hoveredSpotlight = next
+      applySpotlightDom()
+    }
+  })
+
   appRoot.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape' && currentTab === 'live' && selectedLiveAgentKey) {
       ev.preventDefault()
       selectLiveAgent(null)
+      return
+    }
+    if (ev.key === 'Escape' && currentTab === 'live' && !selectedLiveAgentKey && activeBotFilter.kind !== 'all') {
+      ev.preventDefault()
+      activeBotFilter = { kind: 'all' }
+      hoveredSpotlight = null
+      renderApp()
       return
     }
     if (ev.key === 'Enter' || ev.key === ' ') {

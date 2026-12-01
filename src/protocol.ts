@@ -64,6 +64,8 @@ export interface LiveAgentCard {
   projectName: string | null
   workspaceName: string
   workspacePath: string | null
+  /** Orcabot owner name for the local workspace, when attributed via `orca worktree ps`. */
+  botName?: string | null
   updatedAt: number
   tps: TpsStats
   sparkline: number[]
@@ -92,6 +94,8 @@ export interface WorktreeSessionItem {
   projectName: string | null
   workspaceName: string
   workspacePath: string | null
+  /** Orcabot owner name for the local workspace, when attributed via `orca worktree ps`. */
+  botName?: string | null
   updatedAt: number
   createdAt: number
   active: boolean

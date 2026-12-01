@@ -6,6 +6,7 @@ import {
   isGenericTerminalTabLabel,
   type JournalIndex
 } from './journal'
+import { resolveBotNameForPath } from './orca-cli'
 import type { ParsedTurnUsage, SessionTranscriptState, SpawnedSubagentMeta } from './parsers'
 import { type PricingEngine, providerLabelForAgent } from './pricing'
 import type {
@@ -52,6 +53,8 @@ export interface WorkspaceRuntimeContext {
   focusedPath: string | null
   knownWorkspaces?: KnownOrcaWorkspace[]
   liveAgents: OrcaLiveAgentInfo[]
+  /** Cached local workspace path -> Orcabot name mapping populated asynchronously. */
+  botByWorkspacePath?: ReadonlyMap<string, string>
   /** Agents switched off in the plugin settings. */
   disabledAgents?: ReadonlySet<AgentKind>
 }
@@ -115,6 +118,20 @@ export function isSameOrChildWorktreePath(
   if (!sNorm || !wNorm) return false
   if (sNorm === wNorm) return true
   return sNorm.startsWith(wNorm + path.sep)
+}
+
+function resolveWorkspaceBotName(
+  workspacePath: string | null | undefined,
+  botByWorkspacePath: ReadonlyMap<string, string> | undefined
+): string | null {
+  if (!workspacePath || !botByWorkspacePath || botByWorkspacePath.size === 0) return null
+  const direct = resolveBotNameForPath(workspacePath, botByWorkspacePath)
+  if (direct) return direct
+  const real = normalizeFsPath(workspacePath)
+  if (real && real !== workspacePath) {
+    return resolveBotNameForPath(real, botByWorkspacePath)
+  }
+  return null
 }
 
 interface EnrichedSession {
@@ -827,6 +844,7 @@ export function buildDashboardSnapshot(
         projectName: s.projectName,
         workspaceName: s.workspaceName,
         workspacePath: s.workspacePath,
+        botName: resolveWorkspaceBotName(s.workspacePath, runtime.botByWorkspacePath),
         updatedAt: s.state.updatedAtMs,
         createdAt: s.state.createdAtMs,
         active,
@@ -1423,6 +1441,10 @@ function buildLiveAgentCards(params: {
         projectName: matchedSession.projectName,
         workspaceName: matchedSession.workspaceName,
         workspacePath: matchedSession.workspacePath,
+        botName: resolveWorkspaceBotName(
+          matchedSession.workspacePath ?? termWsPath,
+          runtime.botByWorkspacePath
+        ),
         updatedAt: Math.max(matchedSession.state.updatedAtMs, la.stateStartedAt || 0),
         tps: liveCardTps(matchedSession.tps, io.liveOutRate),
         sparkline: matchedSession.sparkline,
@@ -1461,6 +1483,7 @@ function buildLiveAgentCards(params: {
         projectName: resolvedWs.projectName,
         workspaceName: resolvedWs.workspaceName,
         workspacePath: termWsPath,
+        botName: resolveWorkspaceBotName(termWsPath, runtime.botByWorkspacePath),
         updatedAt: la.stateStartedAt || now,
         tps: emptyTpsStats(),
         sparkline: [],
@@ -1511,6 +1534,7 @@ function buildLiveAgentCards(params: {
       projectName: s.projectName,
       workspaceName: s.workspaceName,
       workspacePath: s.workspacePath,
+      botName: resolveWorkspaceBotName(s.workspacePath, runtime.botByWorkspacePath),
       updatedAt: s.state.updatedAtMs,
       tps: liveCardTps(s.tps, io.liveOutRate),
       sparkline: s.sparkline,
@@ -1624,6 +1648,7 @@ export function pollSingleLiveAgent(
     projectName: fallback.projectName,
     workspaceName: fallback.workspaceName,
     workspacePath: fallback.workspacePath,
+    botName: resolveWorkspaceBotName(fallback.workspacePath, runtime.botByWorkspacePath),
     updatedAt: fallback.state.updatedAtMs,
     tps: liveCardTps(fallback.tps, io.liveOutRate),
     sparkline: fallback.sparkline,

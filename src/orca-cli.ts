@@ -116,3 +116,119 @@ export function parseOrcaTabTitles(payload: unknown): Map<string, string> {
   for (const handle of ambiguous) titles.delete(handle)
   return titles
 }
+
+export function normalizeWorktreePathForBotMap(
+  rawPath: string | null | undefined,
+  platform: NodeJS.Platform = process.platform
+): string | null {
+  if (typeof rawPath !== 'string') return null
+  const trimmed = rawPath.trim()
+  if (!trimmed) return null
+
+  const isWindowsStyle =
+    platform === 'win32' || /^[a-zA-Z]:[\\/]/.test(trimmed) || trimmed.startsWith('\\\\')
+  let normalized = isWindowsStyle ? trimmed.replace(/\\/g, '/') : trimmed
+
+  if (isWindowsStyle && normalized.startsWith('//')) {
+    normalized = `//${normalized.slice(2).replace(/\/+/g, '/')}`
+  } else {
+    normalized = normalized.replace(/\/+/g, '/')
+  }
+
+  if (isWindowsStyle && /^[a-zA-Z]:\/+$/.test(normalized)) {
+    normalized = `${normalized.slice(0, 2)}/`
+  } else if (normalized.length > 1) {
+    normalized = normalized.replace(/\/+$/, '') || '/'
+  }
+
+  return isWindowsStyle ? normalized.toLowerCase() : normalized
+}
+
+function isRemoteWorktreeEntry(node: Record<string, unknown>): boolean {
+  const hostId = typeof node.hostId === 'string' ? node.hostId.trim().toLowerCase() : ''
+  if (hostId && hostId !== 'local') return true
+
+  const workspaceKind =
+    typeof node.workspaceKind === 'string' ? node.workspaceKind.trim().toLowerCase() : ''
+  if (workspaceKind === 'ssh' || workspaceKind === 'remote' || workspaceKind === 'wsl') {
+    return true
+  }
+
+  if (node.identity && typeof node.identity === 'object' && !Array.isArray(node.identity)) {
+    const execHost = (node.identity as Record<string, unknown>).executionHostId
+    if (typeof execHost === 'string' && execHost.trim() && execHost.trim().toLowerCase() !== 'local') {
+      return true
+    }
+  }
+
+  return false
+}
+
+export function parseOrcaWorktreeBots(
+  payload: unknown,
+  platform: NodeJS.Platform = process.platform
+): Map<string, string> {
+  const botsByPath = new Map<string, string>()
+  if (!payload || typeof payload !== 'object') return botsByPath
+
+  if (!Array.isArray(payload) && (payload as Record<string, unknown>).ok === false) {
+    return botsByPath
+  }
+
+  const visited = new WeakSet<object>()
+  const containerKeys = ['result', 'worktrees', 'repos', 'repositories', 'workspaces', 'items']
+
+  function visit(value: unknown, depth: number): void {
+    if (!value || typeof value !== 'object' || depth > 8) return
+    if (visited.has(value)) return
+    visited.add(value)
+
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item, depth + 1)
+      return
+    }
+
+    const node = value as Record<string, unknown>
+    if (typeof node.path === 'string' && typeof node.bot === 'string' && !isRemoteWorktreeEntry(node)) {
+      const botName = node.bot.trim()
+      const normPath = normalizeWorktreePathForBotMap(node.path, platform)
+      if (botName && normPath) {
+        botsByPath.set(normPath, botName)
+      }
+    }
+
+    for (const key of containerKeys) {
+      if (key in node && node[key] && typeof node[key] === 'object') {
+        visit(node[key], depth + 1)
+      }
+    }
+  }
+
+  visit(payload, 0)
+  return botsByPath
+}
+
+export function resolveBotNameForPath(
+  candidatePath: string | null | undefined,
+  botByWorkspacePath: ReadonlyMap<string, string> | undefined,
+  platform: NodeJS.Platform = process.platform
+): string | null {
+  if (!candidatePath || !botByWorkspacePath || botByWorkspacePath.size === 0) return null
+  const norm = normalizeWorktreePathForBotMap(candidatePath, platform)
+  if (!norm) return null
+
+  const exact = botByWorkspacePath.get(norm)
+  if (exact) return exact
+
+  let bestLen = -1
+  let bestBot: string | null = null
+  for (const [root, bot] of botByWorkspacePath.entries()) {
+    if (!root || !bot) continue
+    const matches = root.endsWith('/') ? norm.startsWith(root) : norm.startsWith(`${root}/`)
+    if (matches && root.length > bestLen) {
+      bestLen = root.length
+      bestBot = bot
+    }
+  }
+  return bestBot
+}
