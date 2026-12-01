@@ -125,8 +125,9 @@ const MAX_SINGLE_LINE_BYTES = 16 * 1024 * 1024 // Skip pathological >16 MiB base
  */
 export function readCompleteJsonlChunk(
   filePath: string,
-  fromOffset: number
-): { lines: string[]; nextOffset: number; fileSize: number; mtimeMs: number } {
+  fromOffset: number,
+  maxBytesPerCall?: number
+): { lines: string[]; nextOffset: number; fileSize: number; mtimeMs: number; hasMore: boolean } {
   const stat = fs.statSync(filePath)
   const fileSize = stat.size
   const mtimeMs = stat.mtimeMs
@@ -134,18 +135,26 @@ export function readCompleteJsonlChunk(
   // Handle file truncation or replacement
   const startOffset = fromOffset > fileSize || fromOffset < 0 ? 0 : fromOffset
   if (fileSize === startOffset) {
-    return { lines: [], nextOffset: startOffset, fileSize, mtimeMs }
+    return { lines: [], nextOffset: startOffset, fileSize, mtimeMs, hasMore: false }
   }
+
+  const byteBudget =
+    typeof maxBytesPerCall === 'number' && Number.isFinite(maxBytesPerCall) && maxBytesPerCall > 0
+      ? Math.floor(maxBytesPerCall)
+      : null
 
   const fd = fs.openSync(filePath, 'r')
   try {
-    const windowBuf = Buffer.allocUnsafe(Math.min(STREAM_WINDOW_BYTES, fileSize - startOffset))
+    const windowCap =
+      byteBudget !== null ? Math.min(STREAM_WINDOW_BYTES, Math.max(4096, byteBudget)) : STREAM_WINDOW_BYTES
+    const windowBuf = Buffer.allocUnsafe(Math.min(windowCap, fileSize - startOffset))
     const lines: string[] = []
     let cursor = startOffset
     let lineStartOffset = startOffset
     let carryChunks: Buffer[] = []
     let carryBytes = 0
     let droppingOversizedLine = false
+    let stopEarly = false
 
     while (cursor < fileSize) {
       const toRead = Math.min(windowBuf.length, fileSize - cursor)
@@ -169,8 +178,14 @@ export function readCompleteJsonlChunk(
           droppingOversizedLine = false
           sliceStart = i + 1
           lineStartOffset = cursor + sliceStart
+          if (byteBudget !== null && lineStartOffset - startOffset >= byteBudget) {
+            stopEarly = true
+            break
+          }
         }
       }
+
+      if (stopEarly) break
 
       if (sliceStart < bytesRead) {
         const rem = windowBuf.subarray(sliceStart, bytesRead)
@@ -193,7 +208,8 @@ export function readCompleteJsonlChunk(
       lines,
       nextOffset: lineStartOffset,
       fileSize,
-      mtimeMs
+      mtimeMs,
+      hasMore: stopEarly && lineStartOffset < fileSize
     }
   } finally {
     fs.closeSync(fd)

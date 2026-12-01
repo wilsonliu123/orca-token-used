@@ -33,16 +33,40 @@ export interface DiscoveredFile {
 
 export const HISTORICAL_CACHE_STORAGE_KEY = 'historicalSessions.v6'
 
+const MAX_HISTORICAL_CACHE_FILES = 2500
+const MAX_HISTORICAL_SKIP_FILES = 3000
+const MAX_HISTORICAL_CACHE_BYTES = 920 * 1024
+const FULL_TURN_RETENTION_DAYS = 7
+const FULL_TITLE_ARCHIVE_COUNT = 120
+const DEFAULT_YIELD_BUDGET_MS = 20
+const DEFAULT_MAX_BYTES_PER_SLICE = 4 * 1024 * 1024
+const DEFAULT_PROGRESS_INTERVAL_MS = 1500
+
+export interface CachedTurnSummary {
+  k: string
+  ts: number
+  in: number
+  out: number
+  rs?: number
+  cr?: number
+  cw?: number
+  tot: number
+  dur?: number | null
+  tps?: number | null
+  m?: string | null
+  cost?: number | null
+}
+
 export interface CachedFileSummary {
   sessionId: string
   agent: AgentKind
-  filePath: string
+  filePath?: string
   sizeBytes: number
   mtimeMs: number
-  cwd: string | null
+  cwd?: string | null
   cliCustomTitle?: string | null
-  titleHint: string | null
-  isInternalHelper: boolean
+  titleHint?: string | null
+  isInternalHelper?: boolean
   isSubagent?: boolean
   parentSessionId?: string | null
   parentMessageUuid?: string | null
@@ -54,11 +78,68 @@ export interface CachedFileSummary {
   spawnedSubagentsByAgentId?: Record<string, SpawnedSubagentMeta>
   messageUuids?: string[]
   reasoningLevels?: string[]
-  latestModel: string | null
-  createdAtMs: number
+  latestModel?: string | null
+  createdAtMs?: number
   updatedAtMs: number
   lastEventState?: 'working' | 'waiting' | 'done' | null
-  turns: Array<{
+  turns: CachedTurnSummary[]
+}
+
+/** Compact skip marker for archived empty or internal-helper files: [mtimeMs, sizeBytes, agent, isInternalHelper] */
+export type CachedSkippedEntry = [number, number, AgentKind, 0 | 1]
+
+export interface HistoricalCachePayload {
+  files: Record<string, CachedFileSummary>
+  skipped?: Record<string, CachedSkippedEntry>
+}
+
+export interface ScanAsyncOptions {
+  forceFullDiscovery?: boolean
+  reuseDiscovery?: boolean
+  now?: number
+  minMtimeMs?: number
+  sortNewestFirst?: boolean
+  shouldStop?: () => boolean
+  yieldBudgetMs?: number
+  maxBytesPerSlice?: number
+  onProgress?: (info: { processedFiles: number; totalFiles: number }) => void | Promise<void>
+  progressIntervalMs?: number
+}
+
+interface SkippedFileMarker {
+  mtimeMs: number
+  sizeBytes: number
+  agent: AgentKind
+  isInternalHelper: boolean
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve))
+}
+
+function resolveCanonicalPathCached(
+  filePath: string,
+  dirRealpathCache: Map<string, string | null>
+): string {
+  const dir = path.dirname(filePath)
+  let realDir = dirRealpathCache.get(dir)
+  if (realDir === undefined) {
+    try {
+      realDir = fs.realpathSync.native(dir)
+    } catch {
+      realDir = null
+    }
+    dirRealpathCache.set(dir, realDir)
+  }
+  return realDir ? path.join(realDir, path.basename(filePath)) : filePath
+}
+
+function isAgentKind(value: unknown): value is AgentKind {
+  return value === 'claude' || value === 'codex' || value === 'antigravity' || value === 'gemini'
+}
+
+function compactTurnForCache(
+  t: {
     k: string
     ts: number
     in: number
@@ -71,7 +152,24 @@ export interface CachedFileSummary {
     tps: number | null
     m: string | null
     cost: number | null
-  }>
+  },
+  defaultModel: string | null
+): CachedTurnSummary {
+  const out: CachedTurnSummary = {
+    k: t.k,
+    ts: t.ts,
+    in: t.in,
+    out: t.out,
+    tot: t.tot
+  }
+  if (t.rs) out.rs = t.rs
+  if (t.cr) out.cr = t.cr
+  if (t.cw) out.cw = t.cw
+  if (t.dur !== null) out.dur = t.dur
+  if (t.tps !== null) out.tps = t.tps
+  if (t.m !== defaultModel) out.m = t.m
+  if (t.cost !== null) out.cost = t.cost
+  return out
 }
 
 function safeReaddir(dirPath: string): Dirent[] {
@@ -148,6 +246,49 @@ function walkMatchingFiles(
       }
     }
   }
+}
+
+async function walkMatchingFilesAsync(
+  rootDir: string,
+  maxDepth: number,
+  matcher: (fullPath: string, entry: Dirent) => boolean,
+  skipDirNames: Set<string>,
+  cutoffMs: number,
+  out: Array<{ filePath: string; mtimeMs: number; sizeBytes: number; stat: Stats }>,
+  yieldState: { lastYieldMs: number; budgetMs: number; shouldStop?: () => boolean }
+): Promise<boolean> {
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }]
+  while (stack.length > 0) {
+    if (yieldState.shouldStop?.()) return false
+    const current = stack.pop()!
+    const entries = safeReaddir(current.dir)
+    for (let i = 0; i < entries.length; i++) {
+      if ((i & 31) === 31 && performance.now() - yieldState.lastYieldMs >= yieldState.budgetMs) {
+        await yieldToEventLoop()
+        yieldState.lastYieldMs = performance.now()
+        if (yieldState.shouldStop?.()) return false
+      }
+      const entry = entries[i]
+      const fullPath = path.join(current.dir, entry.name)
+      if (entry.isDirectory()) {
+        if (current.depth < maxDepth && !skipDirNames.has(entry.name)) {
+          stack.push({ dir: fullPath, depth: current.depth + 1 })
+        }
+      } else if (entry.isFile() && matcher(fullPath, entry)) {
+        const st = safeStat(fullPath)
+        if (!st || st.size <= 0) continue
+        if (st.mtimeMs >= cutoffMs) {
+          out.push({ filePath: fullPath, mtimeMs: st.mtimeMs, sizeBytes: st.size, stat: st })
+        }
+      }
+    }
+    if (performance.now() - yieldState.lastYieldMs >= yieldState.budgetMs) {
+      await yieldToEventLoop()
+      yieldState.lastYieldMs = performance.now()
+      if (yieldState.shouldStop?.()) return false
+    }
+  }
+  return true
 }
 
 const MAX_SUBAGENT_META_BYTES = 64 * 1024
@@ -280,8 +421,9 @@ function ingestJsonlTranscript(
   statesByFile: Map<string, SessionTranscriptState>,
   disc: DiscoveredFile,
   existing: SessionTranscriptState | undefined,
-  subagentMetaByFile?: Map<string, SubagentMetaStamp | null>
-): { state: SessionTranscriptState; chunkMtimeMs: number } | null {
+  subagentMetaByFile?: Map<string, SubagentMetaStamp | null>,
+  maxBytesPerCall?: number
+): { state: SessionTranscriptState; chunkMtimeMs: number; hasMore: boolean } | null {
   let state = existing
   if (!state || disc.sizeBytes < state.offsetBytes) {
     state = createEmptySessionState(disc.sessionIdHint, disc.agent, disc.filePath)
@@ -293,7 +435,7 @@ function ingestJsonlTranscript(
   }
 
   try {
-    const chunk = readCompleteJsonlChunk(disc.filePath, state.offsetBytes)
+    const chunk = readCompleteJsonlChunk(disc.filePath, state.offsetBytes, maxBytesPerCall)
     state.lastMtimeMs = chunk.mtimeMs
     if (chunk.lines.length > 0) {
       switch (disc.agent) {
@@ -313,7 +455,7 @@ function ingestJsonlTranscript(
     state.lastSizeBytes = chunk.fileSize
     if (state.updatedAtMs === 0) state.updatedAtMs = chunk.mtimeMs
     if (state.createdAtMs === 0) state.createdAtMs = chunk.mtimeMs
-    return { state, chunkMtimeMs: chunk.mtimeMs }
+    return { state, chunkMtimeMs: chunk.mtimeMs, hasMore: chunk.hasMore }
   } catch {
     // Ignore deleted or transient unreadable file mid-scan
     return null
@@ -399,6 +541,8 @@ export class TranscriptScanner {
 
   private statesByFile = new Map<string, SessionTranscriptState>()
   private subagentMetaByFile = new Map<string, SubagentMetaStamp | null>()
+  private skippedFiles = new Map<string, SkippedFileMarker>()
+  private incompleteFiles = new Set<string>()
   private journalIndex: JournalIndex = {
     byNativeId: new Map(),
     accountHomes: new Map()
@@ -426,96 +570,128 @@ export class TranscriptScanner {
 
   hydrateHistoricalCache(raw: unknown): void {
     if (!raw || typeof raw !== 'object') return
-    const items = (raw as { files?: Record<string, CachedFileSummary> }).files
-    if (!items || typeof items !== 'object') return
+    const payload = raw as {
+      files?: Record<string, CachedFileSummary>
+      skipped?: Record<string, CachedSkippedEntry>
+    }
+    const items = payload.files
+    const skippedItems = payload.skipped
+    if ((!items || typeof items !== 'object') && (!skippedItems || typeof skippedItems !== 'object')) return
 
     const cutoffMs = Date.now() - this.lookbackDays * 86_400_000
-    const seenHydratedInodes = new Set<string>()
-    for (const [rawFilePath, item] of Object.entries(items)) {
-      if (!item || typeof item !== 'object' || item.updatedAtMs < cutoffMs) continue
-      if (this.disabledAgents.has(item.agent)) {
-        this.dirtyHistoricalCache = true
-        continue
-      }
-      let filePath = rawFilePath
-      const inodeKey = canonicalInodeOrRealpath(rawFilePath)
-      if (inodeKey) {
-        if (seenHydratedInodes.has(inodeKey)) continue
-        seenHydratedInodes.add(inodeKey)
-        try {
-          filePath = fs.realpathSync.native(rawFilePath)
-        } catch {
-          // Keep rawFilePath
-        }
-      }
+    const dirRealpathCache = new Map<string, string | null>()
+    const seenHydratedPaths = new Set<string>()
 
-      // Older caches can carry the parent's ID in a Codex child's summary.
-      const sessionId = item.agent === 'codex' && item.isSubagent && item.sessionId === item.parentSessionId
-        ? extractCodexUuidFromFilename(filePath)
-        : item.sessionId
-      const st = createEmptySessionState(sessionId, item.agent, filePath)
-      st.offsetBytes = item.sizeBytes
-      st.lastSizeBytes = item.sizeBytes
-      st.lastMtimeMs = item.mtimeMs
-      st.cwd = item.cwd
-      st.cliCustomTitle = item.cliCustomTitle ?? null
-      st.titleHint = item.titleHint
-      st.isInternalHelper = Boolean(item.isInternalHelper)
-      st.isSubagent = Boolean(item.isSubagent)
-      st.parentSessionId = item.parentSessionId ?? null
-      st.parentMessageUuid = item.parentMessageUuid ?? null
-      st.subagentId = typeof item.subagentId === 'string' && item.subagentId.trim() ? item.subagentId.trim() : null
-      st.subagentName = cleanSubagentLabel(item.subagentName)
-      st.subagentRole = cleanSubagentLabel(item.subagentRole)
-      if (st.agent === 'claude' && st.isSubagent) {
-        if (item.subagentMetaMtimeMs === null) {
-          this.subagentMetaByFile.set(filePath, null)
-        } else if (typeof item.subagentMetaMtimeMs === 'number') {
-          this.subagentMetaByFile.set(filePath, {
-            mtimeMs: item.subagentMetaMtimeMs,
-            size: typeof item.subagentMetaSize === 'number' ? item.subagentMetaSize : -1
-          })
-        } else {
-          this.subagentMetaByFile.delete(filePath)
+    if (items && typeof items === 'object') {
+      for (const [rawFilePath, item] of Object.entries(items)) {
+        if (!item || typeof item !== 'object' || item.updatedAtMs < cutoffMs) continue
+        if (!isAgentKind(item.agent)) continue
+        if (this.disabledAgents.has(item.agent)) {
+          this.dirtyHistoricalCache = true
+          continue
         }
-      }
-      if (item.spawnedSubagentsByAgentId && typeof item.spawnedSubagentsByAgentId === 'object') {
-        st.spawnedSubagentsByAgentId = item.spawnedSubagentsByAgentId
-      }
-      st.messageUuids = Array.isArray(item.messageUuids)
-        ? item.messageUuids.filter((uuid): uuid is string => typeof uuid === 'string')
-        : []
-      st.reasoningLevels = Array.isArray(item.reasoningLevels)
-        ? item.reasoningLevels.filter((level): level is string => typeof level === 'string')
-        : []
-      st.latestModel = item.latestModel
-      st.createdAtMs = item.createdAtMs
-      st.updatedAtMs = item.updatedAtMs
-      st.lastEventState =
-        item.lastEventState === 'working' ||
-        item.lastEventState === 'waiting' ||
-        item.lastEventState === 'done'
-          ? item.lastEventState
-          : null
-      if (Array.isArray(item.turns)) {
-        for (const t of item.turns) {
-          st.turnsByKey.set(t.k, {
-            turnKey: t.k,
-            timestampMs: t.ts,
-            input: t.in,
-            output: t.out,
-            reasoning: t.rs,
-            cacheRead: t.cr,
-            cacheWrite: t.cw,
-            total: t.tot,
-            durationSec: t.dur,
-            tps: t.tps,
-            model: t.m,
-            explicitCostUsd: t.cost
-          })
+        const filePath = resolveCanonicalPathCached(rawFilePath, dirRealpathCache)
+        if (seenHydratedPaths.has(filePath)) continue
+        seenHydratedPaths.add(filePath)
+
+        // Older caches can carry the parent's ID in a Codex child's summary.
+        const sessionId =
+          item.agent === 'codex' && item.isSubagent && item.sessionId === item.parentSessionId
+            ? extractCodexUuidFromFilename(filePath)
+            : item.sessionId
+        const st = createEmptySessionState(sessionId, item.agent, filePath)
+        st.offsetBytes = item.sizeBytes
+        st.lastSizeBytes = item.sizeBytes
+        st.lastMtimeMs = item.mtimeMs
+        st.cwd = item.cwd ?? null
+        st.cliCustomTitle = item.cliCustomTitle ?? null
+        st.titleHint = item.titleHint ?? null
+        st.isInternalHelper = Boolean(item.isInternalHelper)
+        st.isSubagent = Boolean(item.isSubagent)
+        st.parentSessionId = item.parentSessionId ?? null
+        st.parentMessageUuid = item.parentMessageUuid ?? null
+        st.subagentId =
+          typeof item.subagentId === 'string' && item.subagentId.trim() ? item.subagentId.trim() : null
+        st.subagentName = cleanSubagentLabel(item.subagentName)
+        st.subagentRole = cleanSubagentLabel(item.subagentRole)
+        if (st.agent === 'claude' && st.isSubagent) {
+          if (item.subagentMetaMtimeMs === null) {
+            this.subagentMetaByFile.set(filePath, null)
+          } else if (typeof item.subagentMetaMtimeMs === 'number') {
+            this.subagentMetaByFile.set(filePath, {
+              mtimeMs: item.subagentMetaMtimeMs,
+              size: typeof item.subagentMetaSize === 'number' ? item.subagentMetaSize : -1
+            })
+          } else {
+            this.subagentMetaByFile.delete(filePath)
+          }
         }
+        if (item.spawnedSubagentsByAgentId && typeof item.spawnedSubagentsByAgentId === 'object') {
+          st.spawnedSubagentsByAgentId = item.spawnedSubagentsByAgentId
+        }
+        st.messageUuids = Array.isArray(item.messageUuids)
+          ? item.messageUuids.filter((uuid): uuid is string => typeof uuid === 'string')
+          : []
+        st.reasoningLevels = Array.isArray(item.reasoningLevels)
+          ? item.reasoningLevels.filter((level): level is string => typeof level === 'string')
+          : []
+        st.latestModel = item.latestModel ?? null
+        st.createdAtMs = typeof item.createdAtMs === 'number' ? item.createdAtMs : item.updatedAtMs
+        st.updatedAtMs = item.updatedAtMs
+        st.lastEventState =
+          item.lastEventState === 'working' ||
+          item.lastEventState === 'waiting' ||
+          item.lastEventState === 'done'
+            ? item.lastEventState
+            : null
+        if (Array.isArray(item.turns)) {
+          for (const t of item.turns) {
+            st.turnsByKey.set(t.k, {
+              turnKey: t.k,
+              timestampMs: t.ts,
+              input: t.in,
+              output: t.out,
+              reasoning: t.rs ?? 0,
+              cacheRead: t.cr ?? 0,
+              cacheWrite: t.cw ?? 0,
+              total: t.tot,
+              durationSec: t.dur ?? null,
+              tps: t.tps ?? null,
+              model: t.m !== undefined ? t.m : st.latestModel,
+              explicitCostUsd: t.cost ?? null
+            })
+          }
+        }
+        this.statesByFile.set(filePath, st)
       }
-      this.statesByFile.set(filePath, st)
+    }
+
+    if (skippedItems && typeof skippedItems === 'object') {
+      for (const [rawFilePath, entry] of Object.entries(skippedItems)) {
+        if (!Array.isArray(entry) || entry.length < 3) continue
+        const [mtimeMs, sizeBytes, agent, isHelperFlag] = entry
+        if (
+          typeof mtimeMs !== 'number' ||
+          typeof sizeBytes !== 'number' ||
+          !isAgentKind(agent) ||
+          mtimeMs < cutoffMs
+        ) {
+          continue
+        }
+        if (this.disabledAgents.has(agent)) {
+          this.dirtyHistoricalCache = true
+          continue
+        }
+        const filePath = resolveCanonicalPathCached(rawFilePath, dirRealpathCache)
+        if (seenHydratedPaths.has(filePath)) continue
+        seenHydratedPaths.add(filePath)
+        this.skippedFiles.set(filePath, {
+          mtimeMs,
+          sizeBytes,
+          agent,
+          isInternalHelper: isHelperFlag === 1
+        })
+      }
     }
   }
 
@@ -523,50 +699,40 @@ export class TranscriptScanner {
     return this.dirtyHistoricalCache
   }
 
-  consumeHistoricalCacheSnapshot(
-    now = Date.now()
-  ): { files: Record<string, CachedFileSummary> } | null {
+  consumeHistoricalCacheSnapshot(now = Date.now()): HistoricalCachePayload | null {
     if (!this.dirtyHistoricalCache) return null
     this.dirtyHistoricalCache = false
 
     const todayStart = new Date(now)
     todayStart.setHours(0, 0, 0, 0)
     const archiveBeforeMs = todayStart.getTime()
+    const fullTurnCutoffMs = archiveBeforeMs - FULL_TURN_RETENTION_DAYS * 86_400_000
 
     const files: Record<string, CachedFileSummary> = {}
     const candidates = Array.from(this.statesByFile.entries())
       .filter(
-        ([, st]) => st.lastMtimeMs < archiveBeforeMs && st.turnsByKey.size > 0 && !st.isInternalHelper
+        ([filePath, st]) =>
+          !this.incompleteFiles.has(filePath) &&
+          !this.disabledAgents.has(st.agent) &&
+          st.lastMtimeMs < archiveBeforeMs &&
+          st.turnsByKey.size > 0 &&
+          !st.isInternalHelper
       )
       .sort((a, b) => b[1].updatedAtMs - a[1].updatedAtMs)
-      .slice(0, 220)
+      .slice(0, MAX_HISTORICAL_CACHE_FILES)
 
-    for (const [filePath, st] of candidates) {
-      let serializedTurns: CachedFileSummary['turns']
-      if (st.turnsByKey.size <= 24) {
-        serializedTurns = Array.from(st.turnsByKey.values()).map((t) => ({
-          k: t.turnKey,
-          ts: t.timestampMs,
-          in: t.input,
-          out: t.output,
-          rs: t.reasoning,
-          cr: t.cacheRead,
-          cw: t.cacheWrite,
-          tot: t.total,
-          dur: t.durationSec,
-          tps: t.tps,
-          m: t.model,
-          cost: t.explicitCostUsd
-        }))
-      } else {
-        const hourMap = new Map<string, CachedFileSummary['turns'][number]>()
-        for (const t of st.turnsByKey.values()) {
-          const hourEpoch = Math.floor(t.timestampMs / 3_600_000)
-          const bucketKey = `${hourEpoch}:${t.model || ''}`
-          const prev = hourMap.get(bucketKey)
-          if (!prev) {
-            hourMap.set(bucketKey, {
-              k: `hr-${bucketKey}`,
+    let usedBytes = 32
+    for (let rank = 0; rank < candidates.length; rank++) {
+      const [filePath, st] = candidates[rank]
+      const keepFullDetail = st.lastMtimeMs >= fullTurnCutoffMs
+      const keepSessionMeta = keepFullDetail || rank < FULL_TITLE_ARCHIVE_COUNT
+      let serializedTurns: CachedTurnSummary[]
+
+      if (keepFullDetail) {
+        serializedTurns = Array.from(st.turnsByKey.values()).map((t) =>
+          compactTurnForCache(
+            {
+              k: t.turnKey,
               ts: t.timestampMs,
               in: t.input,
               out: t.output,
@@ -578,6 +744,52 @@ export class TranscriptScanner {
               tps: t.tps,
               m: t.model,
               cost: t.explicitCostUsd
+            },
+            st.latestModel
+          )
+        )
+      } else {
+        // Older than 7 days: compact into lossless per-(localDay, model, hasCost, hasDur) summary turns
+        // so 30d Month + 30d prior-Month MoM token breakdowns, USD costs, daily buckets, and weighted avgTps stay exact.
+        const dayMap = new Map<
+          string,
+          {
+            k: string
+            ts: number
+            in: number
+            out: number
+            rs: number
+            cr: number
+            cw: number
+            tot: number
+            dur: number | null
+            tps: number | null
+            m: string | null
+            cost: number | null
+          }
+        >()
+        let bucketIdx = 0
+        for (const t of st.turnsByKey.values()) {
+          const d = new Date(t.timestampMs)
+          const dayKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
+          const hasCost = t.explicitCostUsd !== null && t.explicitCostUsd > 0 ? 1 : 0
+          const hasDur = t.durationSec !== null && t.tps !== null && t.tps > 0 ? 1 : 0
+          const bucketKey = `${dayKey}:${t.model || ''}:${hasCost}:${hasDur}`
+          const prev = dayMap.get(bucketKey)
+          if (!prev) {
+            dayMap.set(bucketKey, {
+              k: `d${bucketIdx++}`,
+              ts: t.timestampMs,
+              in: t.input,
+              out: t.output,
+              rs: t.reasoning,
+              cr: t.cacheRead,
+              cw: t.cacheWrite,
+              tot: t.total,
+              dur: hasDur ? t.durationSec : null,
+              tps: hasDur ? t.tps : null,
+              m: t.model,
+              cost: hasCost ? t.explicitCostUsd : null
             })
           } else {
             prev.in += t.input
@@ -587,55 +799,96 @@ export class TranscriptScanner {
             prev.cw += t.cacheWrite
             prev.tot += t.total
             if (t.timestampMs > prev.ts) prev.ts = t.timestampMs
-            if (t.durationSec !== null && t.tps !== null) {
+            if (hasDur && t.durationSec !== null) {
               const nextDur = (prev.dur ?? 0) + t.durationSec
               prev.dur = nextDur
               prev.tps = nextDur > 0 ? +((prev.out + prev.rs) / nextDur).toFixed(1) : prev.tps
             }
-            if (t.explicitCostUsd !== null) {
+            if (hasCost && t.explicitCostUsd !== null) {
               prev.cost = (prev.cost ?? 0) + t.explicitCostUsd
             }
           }
         }
-        serializedTurns = Array.from(hourMap.values())
+        serializedTurns = Array.from(dayMap.values()).map((t) => compactTurnForCache(t, st.latestModel))
       }
 
       const metaStamp =
         st.agent === 'claude' && st.isSubagent ? this.subagentMetaByFile.get(filePath) : undefined
-      files[filePath] = {
+      const resolvedCwd = st.cwdIsHeuristic ? null : st.cwd
+      const summary: CachedFileSummary = {
         sessionId: st.sessionId,
         agent: st.agent,
-        filePath,
         sizeBytes: st.lastSizeBytes,
         mtimeMs: st.lastMtimeMs,
-        cwd: st.cwdIsHeuristic ? null : st.cwd,
-        cliCustomTitle: st.cliCustomTitle,
-        titleHint: st.titleHint,
-        isInternalHelper: st.isInternalHelper,
-        isSubagent: st.isSubagent,
-        parentSessionId: st.parentSessionId,
-        parentMessageUuid: st.parentMessageUuid,
-        subagentId: st.subagentId,
-        subagentName: st.subagentName,
-        subagentRole: st.subagentRole,
-        ...(metaStamp !== undefined
-          ? {
-              subagentMetaMtimeMs: metaStamp ? metaStamp.mtimeMs : null,
-              subagentMetaSize: metaStamp ? metaStamp.size : null
-            }
-          : {}),
-        ...(st.spawnedSubagentsByAgentId && Object.keys(st.spawnedSubagentsByAgentId).length > 0
-          ? { spawnedSubagentsByAgentId: st.spawnedSubagentsByAgentId }
-          : {}),
-        messageUuids: st.messageUuids,
-        reasoningLevels: st.reasoningLevels,
-        latestModel: st.latestModel,
-        createdAtMs: st.createdAtMs,
         updatedAtMs: st.updatedAtMs,
-        lastEventState: st.lastEventState,
         turns: serializedTurns
       }
+      if (resolvedCwd) summary.cwd = resolvedCwd
+      if (st.latestModel) summary.latestModel = st.latestModel
+      if (keepSessionMeta) {
+        if (st.titleHint) summary.titleHint = st.titleHint
+        if (st.cliCustomTitle) summary.cliCustomTitle = st.cliCustomTitle
+        if (st.createdAtMs !== st.updatedAtMs) summary.createdAtMs = st.createdAtMs
+      }
+      if (st.isSubagent) summary.isSubagent = true
+      if (st.parentSessionId) summary.parentSessionId = st.parentSessionId
+      if (st.parentMessageUuid) summary.parentMessageUuid = st.parentMessageUuid
+      if (st.subagentId) summary.subagentId = st.subagentId
+      if (st.subagentName) summary.subagentName = st.subagentName
+      if (st.subagentRole) summary.subagentRole = st.subagentRole
+      if (metaStamp !== undefined) {
+        summary.subagentMetaMtimeMs = metaStamp ? metaStamp.mtimeMs : null
+        summary.subagentMetaSize = metaStamp ? metaStamp.size : null
+      }
+      if (keepFullDetail) {
+        if (st.spawnedSubagentsByAgentId && Object.keys(st.spawnedSubagentsByAgentId).length > 0) {
+          summary.spawnedSubagentsByAgentId = st.spawnedSubagentsByAgentId
+        }
+        if (st.messageUuids.length > 0) summary.messageUuids = st.messageUuids
+        if (st.reasoningLevels.length > 0) summary.reasoningLevels = st.reasoningLevels
+        if (st.lastEventState) summary.lastEventState = st.lastEventState
+      }
+
+      const entryBytes = Buffer.byteLength(filePath, 'utf8') + Buffer.byteLength(JSON.stringify(summary), 'utf8') + 6
+      if (rank > 0 && usedBytes + entryBytes > MAX_HISTORICAL_CACHE_BYTES) {
+        break
+      }
+      usedBytes += entryBytes
+      files[filePath] = summary
     }
+
+    const skipEntries = Array.from(this.skippedFiles.entries())
+      .filter(
+        ([filePath, marker]) =>
+          !files[filePath] &&
+          !this.incompleteFiles.has(filePath) &&
+          !this.disabledAgents.has(marker.agent) &&
+          marker.mtimeMs < archiveBeforeMs
+      )
+      .sort((a, b) => b[1].mtimeMs - a[1].mtimeMs)
+      .slice(0, MAX_HISTORICAL_SKIP_FILES)
+
+    if (skipEntries.length > 0) {
+      const skipped: Record<string, CachedSkippedEntry> = {}
+      let addedSkips = 0
+      for (const [filePath, marker] of skipEntries) {
+        const tuple: CachedSkippedEntry = [
+          marker.mtimeMs,
+          marker.sizeBytes,
+          marker.agent,
+          marker.isInternalHelper ? 1 : 0
+        ]
+        const entryBytes = Buffer.byteLength(filePath, 'utf8') + 48
+        if (usedBytes + entryBytes > MAX_HISTORICAL_CACHE_BYTES) break
+        usedBytes += entryBytes
+        skipped[filePath] = tuple
+        addedSkips++
+      }
+      if (addedSkips > 0) {
+        return { files, skipped }
+      }
+    }
+
     return { files }
   }
 
@@ -765,12 +1018,100 @@ export class TranscriptScanner {
       if (!next.has(st.agent)) continue
       this.statesByFile.delete(filePath)
       this.subagentMetaByFile.delete(filePath)
+      this.incompleteFiles.delete(filePath)
+      this.dirtyHistoricalCache = true
+    }
+    for (const [filePath, marker] of this.skippedFiles) {
+      if (!next.has(marker.agent)) continue
+      this.skippedFiles.delete(filePath)
       this.dirtyHistoricalCache = true
     }
     this.lastJournalRefreshMs = 0
     // Force a fresh discovery so re-enabled agents are picked up immediately.
     this.cachedDiscovered = []
     this.lastFullDiscoveryMs = 0
+  }
+
+  private recordArchivedOutcome(
+    filePath: string,
+    state: SessionTranscriptState,
+    mtimeMs: number,
+    todayStartMs: number,
+    hasMore: boolean
+  ): void {
+    if (hasMore) {
+      this.incompleteFiles.add(filePath)
+      return
+    }
+    this.incompleteFiles.delete(filePath)
+    if (mtimeMs < todayStartMs) {
+      if (state.isInternalHelper || state.turnsByKey.size === 0) {
+        this.skippedFiles.set(filePath, {
+          mtimeMs: state.lastMtimeMs,
+          sizeBytes: state.lastSizeBytes,
+          agent: state.agent,
+          isInternalHelper: state.isInternalHelper
+        })
+      } else {
+        this.skippedFiles.delete(filePath)
+      }
+      this.dirtyHistoricalCache = true
+    } else {
+      this.skippedFiles.delete(filePath)
+    }
+  }
+
+  private isUnchangedSkipped(disc: DiscoveredFile): boolean {
+    const skip = this.skippedFiles.get(disc.filePath)
+    if (!skip) return false
+    if (Math.abs(skip.mtimeMs - disc.mtimeMs) < 1 && skip.sizeBytes === disc.sizeBytes) {
+      return true
+    }
+    this.skippedFiles.delete(disc.filePath)
+    return false
+  }
+
+  private isUnchangedState(
+    disc: DiscoveredFile,
+    existing: SessionTranscriptState | undefined
+  ): existing is SessionTranscriptState {
+    return Boolean(
+      existing &&
+        !this.incompleteFiles.has(disc.filePath) &&
+        existing.offsetBytes === disc.sizeBytes &&
+        Math.abs(existing.lastMtimeMs - disc.mtimeMs) < 1
+    )
+  }
+
+  private ingestGeminiJsonFile(disc: DiscoveredFile, todayStartMs: number): void {
+    try {
+      const raw = fs.readFileSync(disc.filePath, 'utf8')
+      const parsed = parseGeminiSessionJson(disc.filePath, raw, this.geminiProjectMap)
+      if (parsed) {
+        parsed.offsetBytes = disc.sizeBytes
+        parsed.lastSizeBytes = disc.sizeBytes
+        parsed.lastMtimeMs = disc.mtimeMs
+        this.statesByFile.set(disc.filePath, parsed)
+        this.recordArchivedOutcome(disc.filePath, parsed, disc.mtimeMs, todayStartMs, false)
+      }
+    } catch {
+      // Ignore transient read error while Gemini CLI rewrites session JSON
+    }
+  }
+
+  private pruneInactiveFiles(activePaths: Set<string>): void {
+    for (const filePath of this.statesByFile.keys()) {
+      if (!activePaths.has(filePath)) {
+        this.statesByFile.delete(filePath)
+        this.subagentMetaByFile.delete(filePath)
+        this.incompleteFiles.delete(filePath)
+      }
+    }
+    for (const filePath of this.skippedFiles.keys()) {
+      if (!activePaths.has(filePath)) {
+        this.skippedFiles.delete(filePath)
+      }
+    }
   }
 
   private refreshUnchangedSubagentMeta(
@@ -818,28 +1159,14 @@ export class TranscriptScanner {
       disc.mtimeMs = st.mtimeMs
       disc.sizeBytes = st.size
 
-      if (
-        existing &&
-        existing.offsetBytes === disc.sizeBytes &&
-        Math.abs(existing.lastMtimeMs - disc.mtimeMs) < 1
-      ) {
+      if (this.isUnchangedSkipped(disc)) continue
+      if (this.isUnchangedState(disc, existing)) {
         this.refreshUnchangedSubagentMeta(existing, disc.mtimeMs, todayStartMs)
         continue
       }
 
       if (disc.agent === 'gemini' && disc.filePath.endsWith('.json')) {
-        try {
-          const raw = fs.readFileSync(disc.filePath, 'utf8')
-          const parsed = parseGeminiSessionJson(disc.filePath, raw, this.geminiProjectMap)
-          if (parsed) {
-            parsed.offsetBytes = disc.sizeBytes
-            parsed.lastSizeBytes = disc.sizeBytes
-            parsed.lastMtimeMs = disc.mtimeMs
-            this.statesByFile.set(disc.filePath, parsed)
-          }
-        } catch {
-          // Ignore transient write
-        }
+        this.ingestGeminiJsonFile(disc, todayStartMs)
         continue
       }
 
@@ -849,13 +1176,14 @@ export class TranscriptScanner {
         existing,
         this.subagentMetaByFile
       )
-      if (
-        ingested &&
-        ingested.chunkMtimeMs < todayStartMs &&
-        ingested.state.turnsByKey.size > 0 &&
-        !ingested.state.isInternalHelper
-      ) {
-        this.dirtyHistoricalCache = true
+      if (ingested) {
+        this.recordArchivedOutcome(
+          disc.filePath,
+          ingested.state,
+          ingested.chunkMtimeMs,
+          todayStartMs,
+          ingested.hasMore
+        )
       }
     }
     this.applyJournalSessionHints(now)
@@ -905,31 +1233,16 @@ export class TranscriptScanner {
 
     for (const disc of this.cachedDiscovered) {
       activePaths.add(disc.filePath)
+      if (this.isUnchangedSkipped(disc)) continue
       const existing = this.statesByFile.get(disc.filePath)
 
-      if (
-        existing &&
-        existing.offsetBytes === disc.sizeBytes &&
-        Math.abs(existing.lastMtimeMs - disc.mtimeMs) < 1
-      ) {
+      if (this.isUnchangedState(disc, existing)) {
         this.refreshUnchangedSubagentMeta(existing, disc.mtimeMs, todayStartMs)
         continue
       }
 
       if (disc.agent === 'gemini' && disc.filePath.endsWith('.json')) {
-        try {
-          const raw = fs.readFileSync(disc.filePath, 'utf8')
-          const parsed = parseGeminiSessionJson(disc.filePath, raw, this.geminiProjectMap)
-          if (parsed) {
-            parsed.offsetBytes = disc.sizeBytes
-            parsed.lastSizeBytes = disc.sizeBytes
-            parsed.lastMtimeMs = disc.mtimeMs
-            this.statesByFile.set(disc.filePath, parsed)
-            if (disc.mtimeMs < todayStartMs) this.dirtyHistoricalCache = true
-          }
-        } catch {
-          // Ignore transient read error while Gemini CLI rewrites session JSON
-        }
+        this.ingestGeminiJsonFile(disc, todayStartMs)
         continue
       }
 
@@ -939,31 +1252,237 @@ export class TranscriptScanner {
         existing,
         this.subagentMetaByFile
       )
-      if (
-        ingested &&
-        ingested.chunkMtimeMs < todayStartMs &&
-        ingested.state.turnsByKey.size > 0
-      ) {
-        this.dirtyHistoricalCache = true
+      if (ingested) {
+        this.recordArchivedOutcome(
+          disc.filePath,
+          ingested.state,
+          ingested.chunkMtimeMs,
+          todayStartMs,
+          ingested.hasMore
+        )
       }
     }
 
     if (doFullWalk) {
-      for (const [filePath, st] of this.statesByFile) {
-        if (!activePaths.has(filePath)) {
-          this.statesByFile.delete(filePath)
-          this.subagentMetaByFile.delete(filePath)
-        }
-      }
+      this.pruneInactiveFiles(activePaths)
     }
 
     this.applyJournalSessionHints(now)
     return this.getSessions()
   }
 
+  /**
+   * Time-sliced async scan that yields to the event loop every `yieldBudgetMs` (default 20ms)
+   * and slices large `.jsonl` files by `maxBytesPerSlice` (default 4 MiB) so RPCs and `deactivate()`
+   * never stall on multi-GB histories.
+   */
+  async scanAsync(options: ScanAsyncOptions = {}): Promise<SessionTranscriptState[]> {
+    const now = options.now ?? Date.now()
+    const cutoffMs = now - this.lookbackDays * 86_400_000
+    const yieldBudgetMs = options.yieldBudgetMs ?? DEFAULT_YIELD_BUDGET_MS
+    const maxBytesPerSlice = options.maxBytesPerSlice ?? DEFAULT_MAX_BYTES_PER_SLICE
+    const progressIntervalMs = options.progressIntervalMs ?? DEFAULT_PROGRESS_INTERVAL_MS
+    const shouldStop = options.shouldStop
+    const yieldState = { lastYieldMs: performance.now(), budgetMs: yieldBudgetMs, shouldStop }
+
+    const maybeYield = async (force = false): Promise<boolean> => {
+      if (shouldStop?.()) return true
+      if (force || performance.now() - yieldState.lastYieldMs >= yieldBudgetMs) {
+        await yieldToEventLoop()
+        yieldState.lastYieldMs = performance.now()
+        if (shouldStop?.()) return true
+      }
+      return false
+    }
+
+    if (shouldStop?.()) return this.getSessions()
+
+    if (options.forceFullDiscovery || now - this.lastJournalRefreshMs >= 2000) {
+      this.journalIndex = readOrcaJournalIndex(
+        this.orcaAppDirs,
+        this.homeDir,
+        this.knownWorkspacePaths,
+        this.disabledAgents
+      )
+      this.lastJournalRefreshMs = now
+      if (await maybeYield()) return this.getSessions()
+    }
+
+    const doFullWalk =
+      !options.reuseDiscovery &&
+      (Boolean(options.forceFullDiscovery) ||
+        this.cachedDiscovered.length === 0 ||
+        now - this.lastFullDiscoveryMs >= 12_000)
+
+    if (doFullWalk) {
+      const discovered = await this.discoverAllFilesAsync(cutoffMs, yieldState)
+      if (!discovered || shouldStop?.()) return this.getSessions()
+      if (options.sortNewestFirst) {
+        discovered.sort((a, b) => b.mtimeMs - a.mtimeMs)
+      }
+      this.cachedDiscovered = discovered
+      this.lastFullDiscoveryMs = now
+      const activePaths = new Set<string>(discovered.map((d) => d.filePath))
+      this.pruneInactiveFiles(activePaths)
+    } else if (!options.reuseDiscovery) {
+      const hotCutoff = now - 2 * 3600_000
+      for (let i = 0; i < this.cachedDiscovered.length; i++) {
+        const item = this.cachedDiscovered[i]
+        if (item.mtimeMs >= hotCutoff) {
+          const st = safeStat(item.filePath)
+          if (st) {
+            item.mtimeMs = st.mtimeMs
+            item.sizeBytes = st.size
+          }
+        }
+        if ((i & 31) === 31 && (await maybeYield())) return this.getSessions()
+      }
+    }
+
+    // Iterate over a local snapshot so concurrent hot passes cannot mutate the loop array
+    const targets = options.sortNewestFirst
+      ? [...this.cachedDiscovered].sort((a, b) => b.mtimeMs - a.mtimeMs)
+      : [...this.cachedDiscovered]
+
+    const todayStart = new Date(now)
+    todayStart.setHours(0, 0, 0, 0)
+    const todayStartMs = todayStart.getTime()
+
+    let lastProgressMs = performance.now()
+    let processedCount = 0
+    let newlyIngestedSinceProgress = 0
+    const totalTargets =
+      options.minMtimeMs !== undefined
+        ? targets.filter((d) => d.mtimeMs >= options.minMtimeMs!).length
+        : targets.length
+
+    for (const disc of targets) {
+      if (shouldStop?.()) return this.getSessions()
+      if (options.minMtimeMs !== undefined && disc.mtimeMs < options.minMtimeMs) continue
+      processedCount++
+
+      if (this.isUnchangedSkipped(disc)) {
+        if (await maybeYield()) return this.getSessions()
+        continue
+      }
+
+      let existing = this.statesByFile.get(disc.filePath)
+      if (this.isUnchangedState(disc, existing)) {
+        this.refreshUnchangedSubagentMeta(existing, disc.mtimeMs, todayStartMs)
+        if (await maybeYield()) return this.getSessions()
+        continue
+      }
+
+      if (disc.agent === 'gemini' && disc.filePath.endsWith('.json')) {
+        this.ingestGeminiJsonFile(disc, todayStartMs)
+        newlyIngestedSinceProgress++
+      } else {
+        while (true) {
+          if (shouldStop?.()) return this.getSessions()
+          existing = this.statesByFile.get(disc.filePath)
+          const ingested = ingestJsonlTranscript(
+            this.statesByFile,
+            disc,
+            existing,
+            this.subagentMetaByFile,
+            maxBytesPerSlice
+          )
+          if (!ingested) break
+          this.recordArchivedOutcome(
+            disc.filePath,
+            ingested.state,
+            ingested.chunkMtimeMs,
+            todayStartMs,
+            ingested.hasMore
+          )
+          newlyIngestedSinceProgress++
+          if (!ingested.hasMore) break
+          // Always yield between multi-MB slices of a large file
+          if (await maybeYield(true)) return this.getSessions()
+        }
+      }
+
+      if (
+        options.onProgress &&
+        newlyIngestedSinceProgress > 0 &&
+        performance.now() - lastProgressMs >= progressIntervalMs
+      ) {
+        this.applyJournalSessionHints(now)
+        lastProgressMs = performance.now()
+        newlyIngestedSinceProgress = 0
+        await options.onProgress({ processedFiles: processedCount, totalFiles: totalTargets })
+        yieldState.lastYieldMs = performance.now()
+        if (shouldStop?.()) return this.getSessions()
+      } else if (await maybeYield()) {
+        return this.getSessions()
+      }
+    }
+
+    if (shouldStop?.()) return this.getSessions()
+    this.applyJournalSessionHints(now)
+    return this.getSessions()
+  }
+
+  private collectDiscoveryRoots(): {
+    claudeHomes: string[]
+    codexSessionDirs: string[]
+    agBrainDirs: string[]
+    geminiRoot: string
+    geminiTmp: string
+  } {
+    const rawClaudeHomes = this.disabledAgents.has('claude')
+      ? []
+      : [path.join(this.homeDir, '.claude'), ...(this.journalIndex.accountHomes.get('claude') ?? [])]
+
+    const codexOn = !this.disabledAgents.has('codex')
+    const rawCodexSessionDirs: string[] = codexOn ? [path.join(this.homeDir, '.codex', 'sessions')] : []
+    for (const h of codexOn ? (this.journalIndex.accountHomes.get('codex') ?? []) : []) {
+      rawCodexSessionDirs.push(path.join(h, 'sessions'))
+    }
+    for (const orcaDir of codexOn ? this.orcaAppDirs : []) {
+      rawCodexSessionDirs.push(path.join(orcaDir, 'codex-runtime-home', 'home', 'sessions'))
+      const accsDir = path.join(orcaDir, 'codex-accounts')
+      for (const ent of safeReaddir(accsDir)) {
+        if (ent.isDirectory()) {
+          rawCodexSessionDirs.push(path.join(accsDir, ent.name, 'sessions'))
+        }
+      }
+    }
+
+    const agOn = !this.disabledAgents.has('antigravity')
+    const rawAgBrainDirs: string[] = agOn
+      ? [
+          path.join(this.homeDir, '.gemini', 'antigravity', 'brain'),
+          path.join(this.homeDir, '.gemini', 'antigravity-cli', 'brain')
+        ]
+      : []
+    for (const orcaDir of agOn ? this.orcaAppDirs : []) {
+      rawAgBrainDirs.push(path.join(orcaDir, 'antigravity-chat', 'antigravity-acp', 'brain'))
+      rawAgBrainDirs.push(path.join(orcaDir, 'antigravity-chat', 'antigravity-cli', 'brain'))
+      const agAccs = path.join(orcaDir, 'antigravity-accounts')
+      for (const ent of safeReaddir(agAccs)) {
+        if (ent.isDirectory()) {
+          rawAgBrainDirs.push(path.join(agAccs, ent.name, 'brain'))
+          rawAgBrainDirs.push(path.join(agAccs, ent.name, 'antigravity-acp', 'brain'))
+          rawAgBrainDirs.push(path.join(agAccs, ent.name, 'antigravity-cli', 'brain'))
+        }
+      }
+    }
+
+    const geminiRoot = path.join(this.homeDir, '.gemini')
+    return {
+      claudeHomes: uniqueExistingDirs(rawClaudeHomes),
+      codexSessionDirs: uniqueExistingDirs(rawCodexSessionDirs),
+      agBrainDirs: uniqueExistingDirs(rawAgBrainDirs),
+      geminiRoot,
+      geminiTmp: path.join(geminiRoot, 'tmp')
+    }
+  }
+
   private discoverAllFiles(cutoffMs: number): DiscoveredFile[] {
     const discovered: DiscoveredFile[] = []
     const seenInodes = new Set<string>()
+    const dirRealpathCache = new Map<string, string | null>()
     // Do NOT skip `subagents` directories so subagent token spend counts accurately in Day/Week/Month totals
     const skipCommon = new Set(['node_modules', '.git', 'plugins', 'cache', 'backups'])
 
@@ -979,20 +1498,14 @@ export class TranscriptScanner {
       const dedupeKey = canonicalInodeOrRealpath(filePath, stat)
       if (!dedupeKey || seenInodes.has(dedupeKey)) return
       seenInodes.add(dedupeKey)
-      let canonicalPath = filePath
-      try {
-        canonicalPath = fs.realpathSync.native(filePath)
-      } catch {
-        // Keep filePath
-      }
+      const canonicalPath = resolveCanonicalPathCached(filePath, dirRealpathCache)
       discovered.push({ agent, filePath: canonicalPath, sessionIdHint, mtimeMs, sizeBytes })
     }
 
+    const roots = this.collectDiscoveryRoots()
+
     // 1. Claude Code (`~/.claude/projects` + custom CLAUDE_CONFIG_DIR)
-    const rawClaudeHomes = this.disabledAgents.has('claude')
-      ? []
-      : [path.join(this.homeDir, '.claude'), ...(this.journalIndex.accountHomes.get('claude') ?? [])]
-    for (const ch of uniqueExistingDirs(rawClaudeHomes)) {
+    for (const ch of roots.claudeHomes) {
       const projDir = path.join(ch, 'projects')
       if (!fs.existsSync(projDir)) continue
       const found: Array<{ filePath: string; mtimeMs: number; sizeBytes: number; stat: Stats }> = []
@@ -1011,21 +1524,7 @@ export class TranscriptScanner {
     }
 
     // 2. Codex (`~/.codex/sessions`, Orca `codex-runtime-home/home/sessions`, `codex-accounts/*/sessions`, custom CODEX_HOME)
-    const codexOn = !this.disabledAgents.has('codex')
-    const rawCodexSessionDirs: string[] = codexOn ? [path.join(this.homeDir, '.codex', 'sessions')] : []
-    for (const h of codexOn ? (this.journalIndex.accountHomes.get('codex') ?? []) : []) {
-      rawCodexSessionDirs.push(path.join(h, 'sessions'))
-    }
-    for (const orcaDir of codexOn ? this.orcaAppDirs : []) {
-      rawCodexSessionDirs.push(path.join(orcaDir, 'codex-runtime-home', 'home', 'sessions'))
-      const accsDir = path.join(orcaDir, 'codex-accounts')
-      for (const ent of safeReaddir(accsDir)) {
-        if (ent.isDirectory()) {
-          rawCodexSessionDirs.push(path.join(accsDir, ent.name, 'sessions'))
-        }
-      }
-    }
-    for (const sdir of uniqueExistingDirs(rawCodexSessionDirs)) {
+    for (const sdir of roots.codexSessionDirs) {
       const found: Array<{ filePath: string; mtimeMs: number; sizeBytes: number; stat: Stats }> = []
       walkMatchingFiles(
         sdir,
@@ -1048,26 +1547,7 @@ export class TranscriptScanner {
     }
 
     // 3. Antigravity (`<orca>/antigravity-chat/**/brain/<id>/.system_generated/logs/transcript.jsonl` + `~/.gemini/antigravity*/brain`)
-    const agOn = !this.disabledAgents.has('antigravity')
-    const rawAgBrainDirs: string[] = agOn
-      ? [
-          path.join(this.homeDir, '.gemini', 'antigravity', 'brain'),
-          path.join(this.homeDir, '.gemini', 'antigravity-cli', 'brain')
-        ]
-      : []
-    for (const orcaDir of agOn ? this.orcaAppDirs : []) {
-      rawAgBrainDirs.push(path.join(orcaDir, 'antigravity-chat', 'antigravity-acp', 'brain'))
-      rawAgBrainDirs.push(path.join(orcaDir, 'antigravity-chat', 'antigravity-cli', 'brain'))
-      const agAccs = path.join(orcaDir, 'antigravity-accounts')
-      for (const ent of safeReaddir(agAccs)) {
-        if (ent.isDirectory()) {
-          rawAgBrainDirs.push(path.join(agAccs, ent.name, 'brain'))
-          rawAgBrainDirs.push(path.join(agAccs, ent.name, 'antigravity-acp', 'brain'))
-          rawAgBrainDirs.push(path.join(agAccs, ent.name, 'antigravity-cli', 'brain'))
-        }
-      }
-    }
-    for (const bdir of uniqueExistingDirs(rawAgBrainDirs)) {
+    for (const bdir of roots.agBrainDirs) {
       for (const conv of safeReaddir(bdir)) {
         if (!conv.isDirectory()) continue
         const transcriptPath = path.join(
@@ -1085,13 +1565,11 @@ export class TranscriptScanner {
     }
 
     // 4. Gemini CLI (`~/.gemini/tmp/<projectHash>/chats/session-*.json`)
-    const geminiRoot = path.join(this.homeDir, '.gemini')
-    const geminiTmp = path.join(geminiRoot, 'tmp')
-    if (!this.disabledAgents.has('gemini') && fs.existsSync(geminiTmp)) {
-      this.geminiProjectMap = buildGeminiProjectHashLookup(geminiRoot, this.knownWorkspacePaths)
+    if (!this.disabledAgents.has('gemini') && fs.existsSync(roots.geminiTmp)) {
+      this.geminiProjectMap = buildGeminiProjectHashLookup(roots.geminiRoot, this.knownWorkspacePaths)
       const found: Array<{ filePath: string; mtimeMs: number; sizeBytes: number; stat: Stats }> = []
       walkMatchingFiles(
-        geminiTmp,
+        roots.geminiTmp,
         4,
         (fp, ent) =>
           (ent.name.startsWith('session-') && ent.name.endsWith('.json')) ||
@@ -1100,6 +1578,136 @@ export class TranscriptScanner {
         cutoffMs,
         found
       )
+      for (const f of found) {
+        pushUnique(
+          'gemini',
+          f.filePath,
+          path.basename(f.filePath, path.extname(f.filePath)),
+          f.mtimeMs,
+          f.sizeBytes,
+          f.stat
+        )
+      }
+    }
+
+    return discovered
+  }
+
+  private async discoverAllFilesAsync(
+    cutoffMs: number,
+    yieldState: { lastYieldMs: number; budgetMs: number; shouldStop?: () => boolean }
+  ): Promise<DiscoveredFile[] | null> {
+    const discovered: DiscoveredFile[] = []
+    const seenInodes = new Set<string>()
+    const dirRealpathCache = new Map<string, string | null>()
+    const skipCommon = new Set(['node_modules', '.git', 'plugins', 'cache', 'backups'])
+
+    const pushUnique = (
+      agent: AgentKind,
+      filePath: string,
+      sessionIdHint: string,
+      mtimeMs: number,
+      sizeBytes: number,
+      stat: Stats
+    ) => {
+      if (this.disabledAgents.has(agent)) return
+      const dedupeKey = canonicalInodeOrRealpath(filePath, stat)
+      if (!dedupeKey || seenInodes.has(dedupeKey)) return
+      seenInodes.add(dedupeKey)
+      const canonicalPath = resolveCanonicalPathCached(filePath, dirRealpathCache)
+      discovered.push({ agent, filePath: canonicalPath, sessionIdHint, mtimeMs, sizeBytes })
+    }
+
+    const roots = this.collectDiscoveryRoots()
+    if (yieldState.shouldStop?.()) return null
+
+    // 1. Claude Code
+    for (const ch of roots.claudeHomes) {
+      const projDir = path.join(ch, 'projects')
+      if (!fs.existsSync(projDir)) continue
+      const found: Array<{ filePath: string; mtimeMs: number; sizeBytes: number; stat: Stats }> = []
+      const ok = await walkMatchingFilesAsync(
+        projDir,
+        4,
+        (_fp, ent) => ent.name.endsWith('.jsonl'),
+        skipCommon,
+        cutoffMs,
+        found,
+        yieldState
+      )
+      if (!ok) return null
+      for (const f of found) {
+        const st = pushUniqueClaudeOrSubagentHint(f.filePath)
+        pushUnique('claude', f.filePath, st.sessionId, f.mtimeMs, f.sizeBytes, f.stat)
+      }
+    }
+
+    // 2. Codex
+    for (const sdir of roots.codexSessionDirs) {
+      const found: Array<{ filePath: string; mtimeMs: number; sizeBytes: number; stat: Stats }> = []
+      const ok = await walkMatchingFilesAsync(
+        sdir,
+        5,
+        (_fp, ent) => ent.name.endsWith('.jsonl'),
+        skipCommon,
+        cutoffMs,
+        found,
+        yieldState
+      )
+      if (!ok) return null
+      for (const f of found) {
+        pushUnique(
+          'codex',
+          f.filePath,
+          extractCodexUuidFromFilename(f.filePath),
+          f.mtimeMs,
+          f.sizeBytes,
+          f.stat
+        )
+      }
+    }
+
+    // 3. Antigravity
+    for (const bdir of roots.agBrainDirs) {
+      const convs = safeReaddir(bdir)
+      for (let i = 0; i < convs.length; i++) {
+        if ((i & 31) === 31 && performance.now() - yieldState.lastYieldMs >= yieldState.budgetMs) {
+          await yieldToEventLoop()
+          yieldState.lastYieldMs = performance.now()
+          if (yieldState.shouldStop?.()) return null
+        }
+        const conv = convs[i]
+        if (!conv.isDirectory()) continue
+        const transcriptPath = path.join(
+          bdir,
+          conv.name,
+          '.system_generated',
+          'logs',
+          'transcript.jsonl'
+        )
+        const st = safeStat(transcriptPath)
+        if (st && st.size > 0 && st.mtimeMs >= cutoffMs) {
+          pushUnique('antigravity', transcriptPath, conv.name, st.mtimeMs, st.size, st)
+        }
+      }
+    }
+
+    // 4. Gemini CLI
+    if (!this.disabledAgents.has('gemini') && fs.existsSync(roots.geminiTmp)) {
+      this.geminiProjectMap = buildGeminiProjectHashLookup(roots.geminiRoot, this.knownWorkspacePaths)
+      const found: Array<{ filePath: string; mtimeMs: number; sizeBytes: number; stat: Stats }> = []
+      const ok = await walkMatchingFilesAsync(
+        roots.geminiTmp,
+        4,
+        (fp, ent) =>
+          (ent.name.startsWith('session-') && ent.name.endsWith('.json')) ||
+          (fp.includes(`${path.sep}chats${path.sep}`) && ent.name.endsWith('.jsonl')),
+        skipCommon,
+        cutoffMs,
+        found,
+        yieldState
+      )
+      if (!ok) return null
       for (const f of found) {
         pushUnique(
           'gemini',
