@@ -2,6 +2,15 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.2.7] - 2026-12-01
+
+### Fixed
+
+- **Non-blocking startup & two-phase progressive scan**: Made `activate()` return immediately instead of blocking on cold full-history transcript scans (preventing 30s Orca activation timeouts on large histories), running a fast Phase 1 hot/recent scan followed by a Phase 2 background historical backfill (#16, #17).
+- **Chunked time-sliced `.jsonl` parsing**: Read and parsed large transcript files in bounded slices (`20ms` yield budget, `4 MiB` per slice) so the worker event loop stays responsive to panel RPCs and host events during background scans (#16, #17).
+- **Expanded `<1 MiB` budgeted historical cache**: Upgraded the persistent history cache (`historicalSessions.v6`) to retain up to 2,500 historical files within a `920 KiB` (`<1 MiB`) storage budget, plus skip markers for helper and 0-turn files so unchanged transcripts are skipped across restarts (#16, #17).
+- **Bounded tab-title concurrency & clean shutdown fast-abort**: Capped concurrent `readTabTitles` CLI subprocesses (max 3) and added fast-abort cancellation across in-flight scans, timers, and shutdown paths (#16, #17).
+
 ## [0.2.6] - 2026-11-28
 
 ### Changed
