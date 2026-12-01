@@ -184,8 +184,11 @@ function compactTurnForCache(
   return out
 }
 
-function buildCompactedTurnsForCache(st: SessionTranscriptState): CachedTurnSummary[] {
-  const dayMap = new Map<
+function buildCompactedTurnsForCache(
+  st: SessionTranscriptState,
+  granularity: 'day' | '30m' = 'day'
+): CachedTurnSummary[] {
+  const bucketMap = new Map<
     string,
     {
       k: string
@@ -204,17 +207,23 @@ function buildCompactedTurnsForCache(st: SessionTranscriptState): CachedTurnSumm
     }
   >()
   let bucketIdx = 0
+  const keyPrefix = granularity === '30m' ? 's' : 'd'
   for (const t of st.turnsByKey.values()) {
-    const d = new Date(t.timestampMs)
-    const dayKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
+    let timeSlotKey: string
+    if (granularity === '30m') {
+      timeSlotKey = String(Math.floor(t.timestampMs / 1_800_000))
+    } else {
+      const d = new Date(t.timestampMs)
+      timeSlotKey = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
+    }
     const hasCost = t.explicitCostUsd !== null && t.explicitCostUsd > 0 ? 1 : 0
     const hasDur = t.durationSec !== null && t.tps !== null && t.tps > 0 ? 1 : 0
-    const bucketKey = `${dayKey}:${t.model || ''}:${hasCost}:${hasDur}`
+    const bucketKey = `${timeSlotKey}:${t.model || ''}:${hasCost}:${hasDur}`
     const weight = t.turnCount && t.turnCount > 0 ? t.turnCount : 1
-    const prev = dayMap.get(bucketKey)
+    const prev = bucketMap.get(bucketKey)
     if (!prev) {
-      dayMap.set(bucketKey, {
-        k: `d${bucketIdx++}`,
+      bucketMap.set(bucketKey, {
+        k: `${keyPrefix}${bucketIdx++}`,
         ts: t.timestampMs,
         in: t.input,
         out: t.output,
@@ -247,7 +256,7 @@ function buildCompactedTurnsForCache(st: SessionTranscriptState): CachedTurnSumm
       }
     }
   }
-  return Array.from(dayMap.values()).map((t) => compactTurnForCache(t, st.latestModel))
+  return Array.from(bucketMap.values()).map((t) => compactTurnForCache(t, st.latestModel))
 }
 
 function buildCachedFileSummary(
@@ -255,7 +264,8 @@ function buildCachedFileSummary(
   st: SessionTranscriptState,
   keepFullDetail: boolean,
   keepSessionMeta: boolean,
-  subagentMetaByFile: Map<string, SubagentMetaStamp | null>
+  subagentMetaByFile: Map<string, SubagentMetaStamp | null>,
+  compactionGranularity: 'day' | '30m' = 'day'
 ): CachedFileSummary {
   const serializedTurns = keepFullDetail
     ? Array.from(st.turnsByKey.values()).map((t) =>
@@ -278,7 +288,7 @@ function buildCachedFileSummary(
           st.latestModel
         )
       )
-    : buildCompactedTurnsForCache(st)
+    : buildCompactedTurnsForCache(st, compactionGranularity)
 
   const metaStamp =
     st.agent === 'claude' && st.isSubagent ? subagentMetaByFile.get(filePath) : undefined
@@ -871,7 +881,7 @@ export class TranscriptScanner {
             ) {
               continue
             }
-            if (/^(?:d\d+|d-|hr-)/.test(t.k)) sawSyntheticKey = true
+            if (/^(?:[ds]\d+$|d-|hr-)/.test(t.k)) sawSyntheticKey = true
             const turnCount =
               typeof t.n === 'number' && Number.isFinite(t.n) && t.n > 1 ? Math.round(t.n) : undefined
             st.turnsByKey.set(t.k, {
@@ -996,14 +1006,16 @@ export class TranscriptScanner {
           entryBytes = fullBytes
           recentFullBytes += fullBytes
         } else {
-          // Downgrade oversized <=7d entry to compacted summary (preserving exact turnCount via `n`)
-          // so one huge session never blows the 1 MiB storage cap or starves >7d archives.
+          // Downgrade oversized <=7d entry using 30-minute slot compaction (preserving window5h,
+          // activity5h, window7d boundaries, and exact turnCount via `n`) so one huge session
+          // never blows the 1 MiB storage cap or starves >7d archives.
           summary = buildCachedFileSummary(
             filePath,
             st,
             false,
             keepSessionMeta,
-            this.subagentMetaByFile
+            this.subagentMetaByFile,
+            '30m'
           )
           entryBytes = keyBytes + jsonUtf8Bytes(summary)
         }
@@ -1207,9 +1219,9 @@ export class TranscriptScanner {
       this.dirtyHistoricalCache = true
     }
     this.lastJournalRefreshMs = 0
-    // Force a fresh discovery so re-enabled agents are picked up immediately.
+    // Force a fresh discovery so re-enabled agents are picked up immediately, while keeping
+    // `hasCompletedDiscovery` monotonic so pollHotFiles never falls back to a blocking sync scan.
     this.cachedDiscovered = []
-    this.hasCompletedDiscovery = false
     this.lastFullDiscoveryMs = 0
   }
 
@@ -1225,7 +1237,7 @@ export class TranscriptScanner {
       this.incompleteFiles.add(filePath)
       return
     }
-    this.incompleteFiles.delete(filePath)
+    const wasIncomplete = this.incompleteFiles.delete(filePath)
     if (mtimeMs < todayStartMs) {
       if (state.isInternalHelper || state.turnsByKey.size === 0) {
         const prev = this.skippedFiles.get(filePath)
@@ -1235,7 +1247,7 @@ export class TranscriptScanner {
           prev.sizeBytes === state.lastSizeBytes &&
           prev.agent === state.agent &&
           prev.isInternalHelper === state.isInternalHelper
-        if (!sameMarker) {
+        if (!sameMarker || wasIncomplete) {
           this.skippedFiles.set(filePath, {
             mtimeMs: state.lastMtimeMs,
             sizeBytes: state.lastSizeBytes,
@@ -1246,7 +1258,7 @@ export class TranscriptScanner {
         }
       } else {
         const hadSkip = this.skippedFiles.delete(filePath)
-        if (changed || hadSkip) {
+        if (changed || hadSkip || wasIncomplete) {
           this.dirtyHistoricalCache = true
         }
       }
@@ -1329,9 +1341,17 @@ export class TranscriptScanner {
    * Ultra-low-overhead (<1ms) incremental tail for 1-second single-agent live waveform polling:
    * checks files active within the last 6 hours plus the explicitly watched session without walking directories.
    */
-  pollHotFiles(now = Date.now(), targetSessionKey?: string): SessionTranscriptState[] {
+  pollHotFiles(
+    now = Date.now(),
+    targetSessionKey?: string,
+    options?: { allowSyncFallback?: boolean }
+  ): SessionTranscriptState[] {
     if (this.cachedDiscovered.length === 0) {
-      if (this.hasCompletedDiscovery || this.asyncScansInFlight > 0) {
+      if (
+        options?.allowSyncFallback === false ||
+        this.hasCompletedDiscovery ||
+        this.asyncScansInFlight > 0
+      ) {
         return this.getSessions()
       }
       return this.scan({ now })

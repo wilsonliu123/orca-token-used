@@ -23,7 +23,7 @@ import { HISTORICAL_CACHE_STORAGE_KEY, TranscriptScanner } from './scanner'
 
 const LOCALE_STORAGE_KEY = 'lastLocale.v1'
 const VALID_TABS: readonly ViewTab[] = ['live', 'sessions', 'day', 'week', 'month', 'quotas']
-const MAX_TAB_TITLE_CONCURRENCY = 3
+export const MAX_TAB_TITLE_CONCURRENCY = 3
 const HOT_PASS_WINDOW_MS = 24 * 3600_000
 const BACKFILL_PROGRESS_INTERVAL_MS = 1500
 const SCAN_YIELD_BUDGET_MS = 20
@@ -31,7 +31,7 @@ const SCAN_SLICE_BYTES = 4 * 1024 * 1024
 
 let activeCleanup: (() => Promise<void>) | null = null
 
-function createConcurrencyLimiter(maxConcurrency: number): <T>(
+export function createConcurrencyLimiter(maxConcurrency: number): <T>(
   fn: () => Promise<T>,
   priority?: number
 ) => Promise<T> {
@@ -897,7 +897,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (!phase1Done && phase1Promise) await phase1Promise
       if (stopped) return { generatedAt: now, agent: null }
       scanner.refreshJournal(now, 800)
-      const sessions = scanner.pollHotFiles(now, sessionKey)
+      const sessions = scanner.pollHotFiles(now, sessionKey, { allowSyncFallback: false })
       const journal = getSessionIndex()
       const agent = pollSingleLiveAgent(
         sessionKey,
