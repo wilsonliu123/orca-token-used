@@ -61,7 +61,7 @@ import {
   PricingEngine
 } from './pricing'
 import type { DashboardSnapshot, LocalQuotaUsageWindow, QuotaProviderSnapshot, QuotasSnapshot } from './protocol'
-import { computeLocalRollingUsage } from './quotas'
+import { computeLocalRollingUsage, parseOrcaAccountListPayload } from './quotas'
 import {
   HISTORICAL_CACHE_STORAGE_KEY,
   MAX_HISTORICAL_CACHE_BYTES,
@@ -2723,7 +2723,11 @@ describe('Quotas & Limits Tab UI Rendering (renderDashboardShellHtml)', () => {
     const pillMatches = html.match(/tp-quota-local-only-pill/g) ?? []
     assert.equal(pillMatches.length, 1)
     assert.ok(html.includes('Local only'))
-    assert.ok(html.includes('title="Orca disables Antigravity official quota reads to help keep your account safe."'))
+    assert.ok(
+      html.includes(
+        'title="No official Antigravity quota from Orca (older Orca, agy not signed in, or tracking disabled) — showing local usage."'
+      )
+    )
 
     // Two-column visual grid: 5H ACTIVITY (10 bars) and 7D DAILY (7 bars)
     assert.ok(html.includes('5H ACTIVITY'))
@@ -2851,7 +2855,15 @@ describe('Quotas & Limits Tab UI Rendering (renderDashboardShellHtml)', () => {
     assert.ok(!officialHtml.includes('tp-quota-local-visual-grid'))
     assert.ok(!officialHtml.includes('Local only'))
 
-    // 4. All 6 locales expose non-empty localized Option A strings
+    // 4. All 6 locales expose non-empty, updated neutral Option A strings (no outdated safety-disable copy)
+    const outdatedFragments = [
+      'keep your account safe',
+      '保護帳號安全',
+      '保护账号安全',
+      'アカウント保護',
+      '계정 보호',
+      'ochraně účtu'
+    ]
     for (const loc of ['zh-TW', 'zh-CN', 'en', 'ja', 'ko', 'cs'] as const) {
       const m = getMessages(loc)
       assert.ok(m.quotaActivity5hLabel.length > 0)
@@ -2862,6 +2874,202 @@ describe('Quotas & Limits Tab UI Rendering (renderDashboardShellHtml)', () => {
       assert.ok(m.quotaTodayLabel.length > 0)
       assert.ok(m.quotaDailyAvg('4.6K').includes('4.6K'))
       assert.ok(m.quotaModelOtherLabel.length > 0)
+      assert.ok(m.quotaLocalOnlyHint.length > 0)
+      for (const outdated of outdatedFragments) {
+        assert.ok(
+          !m.quotaLocalOnlyHint.includes(outdated),
+          `${loc} quotaLocalOnlyHint still contains outdated wording: ${outdated}`
+        )
+      }
+      const locHtml = renderDashboardShellHtml({ snap: zeroSnap, tab: 'quotas', scope: 'all', locale: loc, nowMs: now })
+      assert.ok(locHtml.includes(`title="${m.quotaLocalOnlyHint}"`))
+      assert.ok(!locHtml.includes('>unavailable</div>'))
+      assert.ok(!locHtml.includes('>ok</div>'))
+    }
+  })
+
+  test('renders Orca v1.4.287+ Antigravity dual-account official quota recovery with clean account summaries across locales', () => {
+    const now = new Date(2026, 10, 17, 14, 0, 0, 0).getTime()
+    const parsed = parseOrcaAccountListPayload({
+      ok: true,
+      result: {
+        antigravity: {
+          accounts: [
+            { id: 'ag-1', email: 'active@example.com', authMethod: 'consumer' },
+            { id: 'ag-2', email: 'backup@example.com', authMethod: 'consumer' }
+          ],
+          activeAccountId: 'ag-1',
+          currentAccount: { email: 'active@example.com', authMethod: 'consumer' }
+        },
+        rateLimits: {
+          antigravity: {
+            provider: 'antigravity',
+            status: 'ok',
+            error: null,
+            updatedAt: now,
+            session: { usedPercent: 15, windowMinutes: 300, resetsAt: now + 3_600_000, resetDescription: null },
+            weekly: { usedPercent: 5, windowMinutes: 10080, resetsAt: now + 86_400_000, resetDescription: null },
+            buckets: [
+              {
+                name: 'Gemini Models · Five Hour Limit Remaining',
+                group: 'Gemini Models',
+                windowName: 'Five Hour Limit Remaining',
+                usedPercent: 15,
+                windowMinutes: 300,
+                resetsAt: now + 3_600_000,
+                resetDescription: null
+              },
+              {
+                name: 'Gemini Models · Weekly Limit Remaining',
+                group: 'Gemini Models',
+                windowName: 'Weekly Limit Remaining',
+                usedPercent: 5,
+                windowMinutes: 10080,
+                resetsAt: now + 86_400_000,
+                resetDescription: null
+              },
+              {
+                name: 'Claude and GPT models · Five Hour Limit Remaining',
+                group: 'Claude and GPT models',
+                windowName: 'Five Hour Limit Remaining',
+                usedPercent: 30,
+                windowMinutes: 300,
+                resetsAt: now + 3_600_000,
+                resetDescription: null
+              },
+              {
+                name: 'Claude and GPT models · Weekly Limit Remaining',
+                group: 'Claude and GPT models',
+                windowName: 'Weekly Limit Remaining',
+                usedPercent: 12,
+                windowMinutes: 10080,
+                resetsAt: now + 86_400_000,
+                resetDescription: null
+              }
+            ],
+            usageMetadata: { account: { id: 'ag-1', email: 'active@example.com' } }
+          },
+          antigravityAccounts: []
+        }
+      }
+    })
+    const ag = parsed.find((p) => p.provider === 'antigravity')!
+    assert.equal(ag.officialQuotaAvailable, true)
+    const snap = createQuotaTestSnapshot(
+      {
+        source: 'live',
+        syncedAt: now,
+        refreshing: false,
+        lastError: null,
+        providers: [ag]
+      },
+      now
+    )
+
+    for (const loc of ['en', 'zh-TW', 'cs'] as const) {
+      const html = renderDashboardShellHtml({
+        snap,
+        tab: 'quotas',
+        scope: 'all',
+        locale: loc,
+        collapsedGroups: { 'quotas:accounts:antigravity': false },
+        nowMs: now
+      })
+      assert.equal((html.match(/<svg class="tp-quota-gauge-svg"/g) ?? []).length, 4)
+      assert.ok(html.includes('tp-quota-local-strip'))
+      assert.ok(!html.includes('tp-quota-local-only-pill'))
+      assert.ok(!html.includes('tp-quota-local-visual-grid'))
+      assert.ok(html.includes('active@example.com'))
+      assert.ok(html.includes('backup@example.com'))
+      assert.ok(html.includes('Gemini Models: 15%/5% · Claude and GPT models: 30%/12%'))
+      // Only the active account renders a summary row; inactive account omits .tp-quota-account-summary cleanly
+      assert.equal((html.match(/class="tp-quota-account-summary"/g) ?? []).length, 1)
+      assert.ok(!html.includes('>unavailable</div>'))
+      assert.ok(!html.includes('>ok</div>'))
+    }
+  })
+
+  test('preserves explicit account errors in account summaries while suppressing raw status enums', () => {
+    const now = new Date(2026, 10, 17, 14, 0, 0, 0).getTime()
+    const snap = createQuotaTestSnapshot(
+      {
+        source: 'live',
+        syncedAt: now,
+        refreshing: false,
+        lastError: null,
+        providers: [
+          createProviderSnapshot('codex', {
+            status: 'ok',
+            weekly: { usedPercent: 41, windowMinutes: 10080, resetsAt: now + 86_400_000, resetDescription: null },
+            accounts: [
+              {
+                id: 'cx-1',
+                email: 'primary@example.com',
+                label: null,
+                authKind: 'oauth',
+                active: true,
+                status: 'ok',
+                session: null,
+                weekly: { usedPercent: 41, windowMinutes: 10080, resetsAt: now + 86_400_000, resetDescription: null },
+                pools: [],
+                error: null
+              },
+              {
+                id: 'cx-2',
+                email: 'expired@example.com',
+                label: null,
+                authKind: 'oauth',
+                active: false,
+                status: 'error',
+                session: null,
+                weekly: null,
+                pools: [],
+                error: 'Token expired'
+              },
+              {
+                id: 'cx-3',
+                email: 'idle-unavail@example.com',
+                label: null,
+                authKind: 'oauth',
+                active: false,
+                status: 'unavailable',
+                session: null,
+                weekly: null,
+                pools: [],
+                error: null
+              },
+              {
+                id: 'cx-4',
+                email: 'idle-ok@example.com',
+                label: null,
+                authKind: 'oauth',
+                active: false,
+                status: 'ok',
+                session: null,
+                weekly: null,
+                pools: [],
+                error: null
+              }
+            ]
+          })
+        ]
+      },
+      now
+    )
+
+    for (const loc of ['en', 'zh-TW', 'cs'] as const) {
+      const html = renderDashboardShellHtml({
+        snap,
+        tab: 'quotas',
+        scope: 'all',
+        locale: loc,
+        collapsedGroups: { 'quotas:accounts:codex': false },
+        nowMs: now
+      })
+      assert.ok(html.includes('Token expired'))
+      assert.equal((html.match(/class="tp-quota-account-summary"/g) ?? []).length, 2)
+      assert.ok(!html.includes('>unavailable</div>'))
+      assert.ok(!html.includes('>ok</div>'))
     }
   })
 
@@ -4640,6 +4848,8 @@ test('all 6 locales (including cs) have complete i18n keys, localized Live Race 
   assert.ok(csHtml.includes('class="tp-quota-account-summary"'))
   assert.ok(csHtml.includes('alice@example.com'))
   assert.ok(csHtml.includes('Neuplatňuje se'))
+  assert.ok(!csHtml.includes('>ok</div>'))
+  assert.ok(!csHtml.includes('>unavailable</div>'))
   assert.ok(!csHtml.includes('flex-shrink:0" title="Gemini Models'))
 
   snap.live.agents = [

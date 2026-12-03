@@ -206,7 +206,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     quotaRateLimitsShort: (count) => `${count} × 429`,
     quotaUnavailableLabel: '官方方案額度不可用',
     quotaLocalOnlyLabel: '僅本機',
-    quotaLocalOnlyHint: 'Orca 已停用 Antigravity 官方額度讀取，以保護帳號安全。',
+    quotaLocalOnlyHint:
+      'Orca 未提供 Antigravity 官方額度（Orca 版本較舊、尚未登入 agy 或已停用追蹤），改為顯示本機用量。',
     quotaActivity5hLabel: '5 小時活動',
     quotaDaily7dLabel: '7 日每日',
     quotaModelMix7dLabel: '7 日模型比例',
@@ -342,7 +343,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     quotaRateLimitsShort: (count) => `${count} × 429`,
     quotaUnavailableLabel: '官方方案额度不可用',
     quotaLocalOnlyLabel: '仅本机',
-    quotaLocalOnlyHint: 'Orca 已停用 Antigravity 官方额度读取，以保护账号安全。',
+    quotaLocalOnlyHint:
+      'Orca 未提供 Antigravity 官方额度（Orca 版本较旧、尚未登录 agy 或已停用追踪），改为显示本地用量。',
     quotaActivity5hLabel: '5 小时活动',
     quotaDaily7dLabel: '7 日每日',
     quotaModelMix7dLabel: '7 日模型占比',
@@ -478,7 +480,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     quotaRateLimitsShort: (count) => `${count} × 429`,
     quotaUnavailableLabel: 'Official quota unavailable',
     quotaLocalOnlyLabel: 'Local only',
-    quotaLocalOnlyHint: 'Orca disables Antigravity official quota reads to help keep your account safe.',
+    quotaLocalOnlyHint:
+      'No official Antigravity quota from Orca (older Orca, agy not signed in, or tracking disabled) — showing local usage.',
     quotaActivity5hLabel: '5H ACTIVITY',
     quotaDaily7dLabel: '7D DAILY',
     quotaModelMix7dLabel: '7D MODEL MIX',
@@ -614,7 +617,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     quotaRateLimitsShort: (count) => `${count} × 429`,
     quotaUnavailableLabel: '公式クォータ利用不可',
     quotaLocalOnlyLabel: 'ローカルのみ',
-    quotaLocalOnlyHint: 'アカウント保護のため、Orca は Antigravity の公式クォータ取得を無効にしています。',
+    quotaLocalOnlyHint:
+      'Orca から Antigravity 公式クォータを取得できません（古い Orca、agy 未サインイン、または追跡オフ）。ローカル使用量を表示中。',
     quotaActivity5hLabel: '5時間アクティビティ',
     quotaDaily7dLabel: '7日デイリー',
     quotaModelMix7dLabel: '7日モデル比率',
@@ -750,7 +754,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     quotaRateLimitsShort: (count) => `${count} × 429`,
     quotaUnavailableLabel: '공식 할당량 사용 불가',
     quotaLocalOnlyLabel: '로컬만',
-    quotaLocalOnlyHint: '계정 보호를 위해 Orca가 Antigravity 공식 할당량 조회를 비활성화했습니다.',
+    quotaLocalOnlyHint:
+      'Orca에서 Antigravity 공식 할당량을 가져올 수 없습니다(구버전 Orca, agy 미로그인 또는 추적 꺼짐). 로컬 사용량을 표시합니다.',
     quotaActivity5hLabel: '5시간 활동',
     quotaDaily7dLabel: '7일 일별',
     quotaModelMix7dLabel: '7일 모델 비율',
@@ -886,7 +891,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     quotaRateLimitsShort: (count) => `${count} × 429`,
     quotaUnavailableLabel: 'Oficiální kvóta není dostupná',
     quotaLocalOnlyLabel: 'Pouze lokálně',
-    quotaLocalOnlyHint: 'Orca vypíná načítání oficiální kvóty Antigravity kvůli ochraně účtu.',
+    quotaLocalOnlyHint:
+      'Orca neposkytla oficiální kvótu Antigravity (starší Orca, nepřihlášený agy nebo vypnuté sledování) — zobrazuje se lokální využití.',
     quotaActivity5hLabel: 'AKTIVITA 5H',
     quotaDaily7dLabel: 'DENNĚ 7D',
     quotaModelMix7dLabel: 'MODELY 7D',

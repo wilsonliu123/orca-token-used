@@ -251,16 +251,25 @@ function normalizeStatus(
   return 'unavailable'
 }
 
-function extractEmailFromMetadata(usageObj: Record<string, unknown> | null): string | null {
-  if (!usageObj) return null
+interface AccountIdentityHint {
+  id?: string | null
+  email?: string | null
+}
+
+function extractIdentityHintFromMetadata(usageObj: Record<string, unknown> | null): AccountIdentityHint {
+  if (!usageObj) return { id: null, email: null }
   const meta = asRecord(usageObj.usageMetadata)
-  if (!meta) return null
+  if (!meta) return { id: null, email: null }
   const acct = asRecord(meta.account)
+  const id = asString(acct?.id) ?? asString(acct?.accountId)
   const acctEmail = asString(acct?.email)
-  if (acctEmail) return acctEmail
+  if (acctEmail) return { id, email: acctEmail }
   const prov = asString(meta.authProvenance)
-  if (prov && prov.includes('@')) return prov
-  return null
+  return { id, email: prov && prov.includes('@') ? prov : null }
+}
+
+function extractEmailFromMetadata(usageObj: Record<string, unknown> | null): string | null {
+  return extractIdentityHintFromMetadata(usageObj).email ?? null
 }
 
 function parseAccountListEntries(
@@ -336,6 +345,94 @@ function mergeAccounts(
   return Array.from(byKey.values())
 }
 
+function cloneQuotaWindow(win: QuotaWindow | null): QuotaWindow | null {
+  return win ? { ...win } : null
+}
+
+function cloneQuotaPools(pools: QuotaPool[]): QuotaPool[] {
+  return pools.map((pool) => ({
+    ...pool,
+    session: cloneQuotaWindow(pool.session),
+    weekly: cloneQuotaWindow(pool.weekly)
+  }))
+}
+
+function hasIdentityConflict(
+  activeAccount: QuotaAccountSummary,
+  accounts: QuotaAccountSummary[],
+  identityHints: AccountIdentityHint[]
+): boolean {
+  const activeEmailLower = activeAccount.email?.toLowerCase() ?? null
+  for (const hint of identityHints) {
+    const hintId = asString(hint.id)
+    const hintEmail = asString(hint.email)
+    const hintEmailLower = hintEmail?.toLowerCase() ?? null
+
+    if (hintId) {
+      if (activeAccount.id && activeAccount.id !== hintId) return true
+      if (!activeAccount.id && accounts.some((a) => !a.active && a.id === hintId)) return true
+    }
+    if (hintEmailLower) {
+      if (activeEmailLower && activeEmailLower !== hintEmailLower) return true
+      if (
+        !activeEmailLower &&
+        accounts.some((a) => !a.active && a.email?.toLowerCase() === hintEmailLower)
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+function backfillActiveAccountQuota(
+  accounts: QuotaAccountSummary[],
+  top: {
+    session: QuotaWindow | null
+    weekly: QuotaWindow | null
+    pools: QuotaPool[]
+    status: QuotaProviderStatus
+    error: string | null
+    identityHints?: AccountIdentityHint[]
+  }
+): QuotaAccountSummary[] {
+  const hasTopQuota = Boolean(top.session || top.weekly || top.pools.length > 0)
+  if (!hasTopQuota && !top.error) return accounts
+
+  const activeIdx = accounts.findIndex((a) => a.active)
+  if (activeIdx < 0) return accounts
+
+  const activeAccount = accounts[activeIdx]
+  if (hasIdentityConflict(activeAccount, accounts, top.identityHints ?? [])) {
+    return accounts
+  }
+
+  const accountHasQuota =
+    activeAccount.pools.length > 0 || activeAccount.session !== null || activeAccount.weekly !== null
+  if (accountHasQuota || activeAccount.error) {
+    return accounts
+  }
+
+  const pools = cloneQuotaPools(top.pools)
+  const session = cloneQuotaWindow(top.session)
+  const weekly = cloneQuotaWindow(top.weekly)
+  const error = activeAccount.error ?? top.error
+  const status =
+    activeAccount.status && activeAccount.status !== 'unavailable'
+      ? activeAccount.status
+      : normalizeStatus(top.status, session, weekly, pools, error)
+
+  const updated: QuotaAccountSummary = {
+    ...activeAccount,
+    pools,
+    session,
+    weekly,
+    error,
+    status
+  }
+  return accounts.map((a, idx) => (idx === activeIdx ? updated : a))
+}
+
 function buildCodexSnapshot(result: Record<string, unknown>): QuotaProviderSnapshot {
   const rateLimits = asRecord(result.rateLimits)
   const codexLimits = asRecord(rateLimits?.codex)
@@ -345,8 +442,8 @@ function buildCodexSnapshot(result: Record<string, unknown>): QuotaProviderSnaps
   const activeId = asString(codexSection?.activeAccountId)
   const sectionAccounts = parseAccountListEntries(codexSection?.accounts, activeId)
   const inactiveAccounts = parseAccountListEntries(rateLimits?.inactiveCodexAccounts, activeId)
-  const accounts = mergeAccounts(sectionAccounts, inactiveAccounts)
-  const activeAccount = accounts.find((a) => a.active) ?? null
+  const mergedAccounts = mergeAccounts(sectionAccounts, inactiveAccounts)
+  const activeAccount = mergedAccounts.find((a) => a.active) ?? null
 
   const session = parseQuotaWindow(codexLimits?.session)
   const weekly = parseQuotaWindow(codexLimits?.weekly)
@@ -354,6 +451,15 @@ function buildCodexSnapshot(result: Record<string, unknown>): QuotaProviderSnaps
   const error = asString(codexLimits?.error)
   const status = normalizeStatus(codexLimits?.status, session, weekly, [], error)
   const updatedAt = asFiniteNumber(codexLimits?.updatedAt)
+
+  const accounts = backfillActiveAccountQuota(mergedAccounts, {
+    session,
+    weekly,
+    pools: [],
+    status,
+    error,
+    identityHints: [extractIdentityHintFromMetadata(codexLimits)]
+  })
 
   const accountEmail =
     activeAccount?.email ??
@@ -393,9 +499,9 @@ function buildAntigravitySnapshot(result: Record<string, unknown>): QuotaProvide
 
   const sectionAccounts = parseAccountListEntries(agSection?.accounts, activeId)
   const rateLimitAccounts = parseAccountListEntries(rateLimits?.antigravityAccounts, activeId)
-  const accounts = mergeAccounts(rateLimitAccounts, sectionAccounts)
+  const mergedAccounts = mergeAccounts(rateLimitAccounts, sectionAccounts)
 
-  const activeAccount = accounts.find((a) => a.active) ?? accounts[0] ?? null
+  const activeAccount = mergedAccounts.find((a) => a.active) ?? mergedAccounts[0] ?? null
   const agLimits = asRecord(rateLimits?.antigravity)
   const currentAccount = asRecord(agSection?.currentAccount)
 
@@ -412,6 +518,21 @@ function buildAntigravitySnapshot(result: Record<string, unknown>): QuotaProvide
   const error = asString(agLimits?.error) ?? activeAccount?.error ?? null
   const status = normalizeStatus(agLimits?.status ?? activeAccount?.status, session, weekly, pools, error)
   const updatedAt = asFiniteNumber(agLimits?.updatedAt)
+
+  const accounts = backfillActiveAccountQuota(mergedAccounts, {
+    session,
+    weekly,
+    pools,
+    status,
+    error,
+    identityHints: [
+      {
+        id: asString(currentAccount?.id) ?? asString(currentAccount?.accountId),
+        email: asString(currentAccount?.email)
+      },
+      extractIdentityHintFromMetadata(agLimits)
+    ]
+  })
 
   const accountEmail =
     asString(currentAccount?.email) ??
@@ -453,14 +574,23 @@ function buildClaudeSnapshot(result: Record<string, unknown>): QuotaProviderSnap
   const activeId = asString(claudeSection?.activeAccountId)
   const sectionAccounts = parseAccountListEntries(claudeSection?.accounts, activeId)
   const inactiveAccounts = parseAccountListEntries(rateLimits?.inactiveClaudeAccounts, activeId)
-  const accounts = mergeAccounts(sectionAccounts, inactiveAccounts)
-  const activeAccount = accounts.find((a) => a.active) ?? null
+  const mergedAccounts = mergeAccounts(sectionAccounts, inactiveAccounts)
+  const activeAccount = mergedAccounts.find((a) => a.active) ?? null
 
   const session = parseQuotaWindow(claudeLimits?.session)
   const weekly = parseQuotaWindow(claudeLimits?.weekly)
   const error = asString(claudeLimits?.error)
   const status = normalizeStatus(claudeLimits?.status, session, weekly, [], error)
   const updatedAt = asFiniteNumber(claudeLimits?.updatedAt)
+
+  const accounts = backfillActiveAccountQuota(mergedAccounts, {
+    session,
+    weekly,
+    pools: [],
+    status,
+    error,
+    identityHints: [extractIdentityHintFromMetadata(claudeLimits)]
+  })
 
   const meta = asRecord(claudeLimits?.usageMetadata)
   const credSource = asString(meta?.credentialSource)
@@ -784,18 +914,28 @@ export class QuotaEngine {
       const weekly = parseQuotaWindow(rec.weekly)
       const pools = sanitizeCachedPools(rec.pools)
       const error = asString(rec.error)
+      const status = normalizeStatus(rec.status, session, weekly, pools, error)
+      const accountEmail = asString(rec.accountEmail)
+      const accounts = backfillActiveAccountQuota(sanitizeCachedAccounts(rec.accounts), {
+        session,
+        weekly,
+        pools,
+        status,
+        error,
+        identityHints: [{ email: accountEmail }]
+      })
       validProviders.push({
         provider: kind,
         label: asString(rec.label) ?? PROVIDER_LABELS[kind],
-        status: normalizeStatus(rec.status, session, weekly, pools, error),
+        status,
         error,
-        accountEmail: asString(rec.accountEmail),
+        accountEmail,
         authKind: asString(rec.authKind),
         session,
         weekly,
         pools,
         resetCredits: parseResetCredits(rec.resetCredits),
-        accounts: sanitizeCachedAccounts(rec.accounts),
+        accounts,
         updatedAt: asFiniteNumber(rec.updatedAt),
         officialQuotaAvailable:
           rec.officialQuotaAvailable === false ? false : rec.officialQuotaAvailable === true ? true : undefined,
