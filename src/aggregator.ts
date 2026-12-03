@@ -17,14 +17,19 @@ import type {
   DashboardSnapshot,
   LiveAgentCard,
   ModelSummaryRow,
+  OrcaLiveAgentInfo,
   PeriodSummary,
   ProjectSummaryRow,
+  ProvenanceBucket,
+  ProvenanceClient,
+  ProvenanceClientBreakdownEntry,
+  ProvenanceSummary,
   TimeBucket,
   TokenBreakdown,
   TpsStats,
-  WorktreeSessionItem,
-  OrcaLiveAgentInfo
+  WorktreeSessionItem
 } from './protocol'
+import { inferSourceDirKind } from './scanner'
 
 export { type OrcaLiveAgentInfo }
 
@@ -57,6 +62,10 @@ export interface WorkspaceRuntimeContext {
   botByWorkspacePath?: ReadonlyMap<string, string | null>
   /** Agents switched off in the plugin settings. */
   disabledAgents?: ReadonlySet<AgentKind>
+  /** Optional home directory override (defaults to TOKEN_PULSE_HOME_DIR or os.homedir()). */
+  homeDir?: string
+  /** Optional Orca app data directories for Antigravity managed-dir provenance detection. */
+  orcaAppDirs?: readonly string[]
 }
 
 export function emptyTokenBreakdown(): TokenBreakdown {
@@ -207,6 +216,390 @@ function resolveSessionBotName(
   return null
 }
 
+export interface ResolvedProvenance {
+  bucket: ProvenanceBucket
+  client: ProvenanceClient
+  label: string
+}
+
+function sanitizeClientLabel(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null
+  const cleaned = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!cleaned) return null
+  return cleaned.length > 32 ? `${cleaned.slice(0, 31)}…` : cleaned
+}
+
+function isPathUnderRoot(normPath: string, normRoot: string | null): boolean {
+  if (!normRoot) return false
+  if (normPath === normRoot) return true
+  return normPath.startsWith(normRoot + path.sep)
+}
+
+function isOrcaExclusiveWorkspacePath(
+  workspacePath: string | null | undefined,
+  homeNorm: string | null
+): boolean {
+  const norm = normalizeFsPath(workspacePath)
+  if (!norm) return false
+  if (homeNorm) {
+    const botsRoot = normalizeFsPath(path.join(homeNorm, '.orca', 'bots'))
+    const dotOrcaWorkspaces = normalizeFsPath(path.join(homeNorm, '.orca', 'workspaces'))
+    const orcaWorkspaces = normalizeFsPath(path.join(homeNorm, 'orca', 'workspaces'))
+    if (
+      isPathUnderRoot(norm, botsRoot) ||
+      isPathUnderRoot(norm, dotOrcaWorkspaces) ||
+      isPathUnderRoot(norm, orcaWorkspaces)
+    ) {
+      return true
+    }
+  }
+  const segments = norm.split(/[\\/]+/).filter(Boolean)
+  const dotOrcaIdx = segments.indexOf('.orca')
+  if (dotOrcaIdx >= 0) {
+    const child = segments[dotOrcaIdx + 1]
+    if (child === 'bots' || child === 'workspaces') return true
+  }
+  return false
+}
+
+function isUnderDotOrca(
+  workspacePath: string | null | undefined,
+  homeNorm: string | null
+): boolean {
+  const norm = normalizeFsPath(workspacePath)
+  if (!norm) return false
+  if (homeNorm) {
+    const dotOrcaRoot = normalizeFsPath(path.join(homeNorm, '.orca'))
+    if (isPathUnderRoot(norm, dotOrcaRoot)) return true
+  }
+  const segments = norm.split(/[\\/]+/).filter(Boolean)
+  return segments.includes('.orca')
+}
+
+function isInRegisteredWorkspace(
+  workspacePath: string | null | undefined,
+  indexedWorkspaces: readonly IndexedWorkspace[]
+): boolean {
+  const norm = normalizeFsPath(workspacePath)
+  if (!norm) return false
+  for (const w of indexedWorkspaces) {
+    if (norm === w.normPath || norm.startsWith(w.normPath + path.sep)) {
+      return true
+    }
+  }
+  return false
+}
+
+export function resolveSessionProvenance(params: {
+  state: SessionTranscriptState
+  workspacePath: string | null
+  botName: string | null
+  liveAgent?: OrcaLiveAgentInfo
+  indexedWorkspaces: readonly IndexedWorkspace[]
+  homeDir?: string
+  orcaAppDirs?: readonly string[]
+  parentProvenance?: ResolvedProvenance
+}): ResolvedProvenance {
+  const {
+    state,
+    workspacePath,
+    botName,
+    liveAgent,
+    indexedWorkspaces,
+    homeDir,
+    orcaAppDirs,
+    parentProvenance
+  } = params
+  const effectiveHome = homeDir || process.env.TOKEN_PULSE_HOME_DIR || os.homedir()
+  const homeNorm = normalizeFsPath(effectiveHome)
+  const signals = state.provenanceSignals
+  const isOrcaObserved = Boolean(state.orcaObserved || liveAgent?.terminalId)
+
+  if (state.agent === 'codex') {
+    const orig = signals?.originator?.trim() || ''
+    const origLower = orig.toLowerCase()
+    const src = signals?.source?.trim().toLowerCase() || ''
+
+    if (origLower === 'orca_desktop') {
+      return { bucket: 'orca', client: 'orca', label: 'Orca' }
+    }
+    if (
+      origLower === 'codex desktop' ||
+      origLower === 'codex_desktop' ||
+      origLower === 'codex app'
+    ) {
+      return { bucket: 'external', client: 'codex-app', label: 'Codex App' }
+    }
+    if (
+      origLower === 'codex_cli_rs' ||
+      origLower === 'codex_vscode' ||
+      origLower.includes('vscode')
+    ) {
+      return { bucket: 'external', client: 'vscode', label: 'VS Code' }
+    }
+
+    const isCliOriginator =
+      !orig ||
+      origLower === 'codex-tui' ||
+      origLower === 'codex_tui' ||
+      origLower === 'codex_exec' ||
+      origLower === 'codex-exec' ||
+      origLower === 'codex'
+    if (!isCliOriginator) {
+      return {
+        bucket: 'external',
+        client: 'external-other',
+        label: sanitizeClientLabel(orig) || 'External'
+      }
+    }
+
+    if (src === 'vscode') {
+      return { bucket: 'external', client: 'vscode', label: 'VS Code' }
+    }
+
+    if (!orig && parentProvenance) {
+      return parentProvenance
+    }
+
+    if (
+      isOrcaObserved ||
+      botName != null ||
+      isOrcaExclusiveWorkspacePath(workspacePath, homeNorm) ||
+      signals?.orcaMarker
+    ) {
+      return { bucket: 'orca', client: 'orca', label: 'Orca' }
+    }
+    if (
+      workspacePath &&
+      !isInRegisteredWorkspace(workspacePath, indexedWorkspaces) &&
+      !isUnderDotOrca(workspacePath, homeNorm)
+    ) {
+      return { bucket: 'external', client: 'external-cli', label: 'External CLI' }
+    }
+    return { bucket: 'cli', client: 'cli', label: 'CLI' }
+  }
+
+  if (state.agent === 'antigravity') {
+    const dirKind =
+      signals?.sourceDirKind && signals.sourceDirKind !== 'unknown'
+        ? signals.sourceDirKind
+        : inferSourceDirKind('antigravity', state.filePath, effectiveHome, orcaAppDirs)
+
+    if (dirKind === 'orca-managed') {
+      return { bucket: 'orca', client: 'orca', label: 'Orca' }
+    }
+    if (dirKind === 'agy-ide') {
+      return { bucket: 'external', client: 'agy-ide', label: 'AGY IDE' }
+    }
+    if (
+      isOrcaObserved ||
+      botName != null ||
+      isOrcaExclusiveWorkspacePath(workspacePath, homeNorm) ||
+      signals?.orcaMarker
+    ) {
+      return { bucket: 'orca', client: 'orca', label: 'Orca' }
+    }
+    if (
+      parentProvenance &&
+      (parentProvenance.bucket === 'orca' || parentProvenance.bucket === 'external')
+    ) {
+      return parentProvenance
+    }
+    if (
+      workspacePath &&
+      !isInRegisteredWorkspace(workspacePath, indexedWorkspaces) &&
+      !isUnderDotOrca(workspacePath, homeNorm)
+    ) {
+      return { bucket: 'external', client: 'external-cli', label: 'External CLI' }
+    }
+    return { bucket: 'cli', client: 'cli', label: 'CLI' }
+  }
+
+  if (state.agent === 'claude') {
+    const ep = signals?.entrypoint?.trim() || ''
+    const epLower = ep.toLowerCase()
+    if (epLower && epLower !== 'cli' && epLower !== 'sdk-cli') {
+      if (epLower.includes('vscode')) {
+        return { bucket: 'external', client: 'vscode', label: 'VS Code' }
+      }
+      return {
+        bucket: 'external',
+        client: 'external-other',
+        label: sanitizeClientLabel(ep) || 'External'
+      }
+    }
+    if (
+      isOrcaObserved ||
+      botName != null ||
+      isOrcaExclusiveWorkspacePath(workspacePath, homeNorm) ||
+      signals?.orcaMarker
+    ) {
+      return { bucket: 'orca', client: 'orca', label: 'Orca' }
+    }
+    if (
+      parentProvenance &&
+      (parentProvenance.bucket === 'orca' || parentProvenance.bucket === 'external')
+    ) {
+      return parentProvenance
+    }
+    if (
+      workspacePath &&
+      !isInRegisteredWorkspace(workspacePath, indexedWorkspaces) &&
+      !isUnderDotOrca(workspacePath, homeNorm)
+    ) {
+      return { bucket: 'external', client: 'external-cli', label: 'External CLI' }
+    }
+    return { bucket: 'cli', client: 'cli', label: 'CLI' }
+  }
+
+  // Gemini CLI
+  if (
+    isOrcaObserved ||
+    botName != null ||
+    isOrcaExclusiveWorkspacePath(workspacePath, homeNorm) ||
+    signals?.orcaMarker
+  ) {
+    return { bucket: 'orca', client: 'orca', label: 'Orca' }
+  }
+  if (
+    workspacePath &&
+    !isInRegisteredWorkspace(workspacePath, indexedWorkspaces) &&
+    !isUnderDotOrca(workspacePath, homeNorm)
+  ) {
+    return { bucket: 'external', client: 'external-cli', label: 'External CLI' }
+  }
+  return { bucket: 'cli', client: 'cli', label: 'CLI' }
+}
+
+interface ProvenanceAccumulator {
+  orca: { tokens: number; costUsd: number; sessionIds: Set<string> }
+  external: { tokens: number; costUsd: number; sessionIds: Set<string> }
+  cli: { tokens: number; costUsd: number; sessionIds: Set<string> }
+  clients: Map<
+    string,
+    {
+      client: ProvenanceClient
+      bucket: ProvenanceBucket
+      label: string
+      tokens: number
+      costUsd: number
+      sessionIds: Set<string>
+    }
+  >
+}
+
+function createProvenanceAccumulator(): ProvenanceAccumulator {
+  return {
+    orca: { tokens: 0, costUsd: 0, sessionIds: new Set() },
+    external: { tokens: 0, costUsd: 0, sessionIds: new Set() },
+    cli: { tokens: 0, costUsd: 0, sessionIds: new Set() },
+    clients: new Map()
+  }
+}
+
+function addToProvenanceAccumulator(
+  acc: ProvenanceAccumulator,
+  prov: ResolvedProvenance,
+  tokens: number,
+  costUsd: number,
+  sessionKey: string
+): void {
+  const bucketSlot = acc[prov.bucket]
+  bucketSlot.tokens += tokens
+  bucketSlot.costUsd += costUsd
+  bucketSlot.sessionIds.add(sessionKey)
+
+  const clientKey = `${prov.client}:${prov.label}`
+  let clientSlot = acc.clients.get(clientKey)
+  if (!clientSlot) {
+    clientSlot = {
+      client: prov.client,
+      bucket: prov.bucket,
+      label: prov.label,
+      tokens: 0,
+      costUsd: 0,
+      sessionIds: new Set()
+    }
+    acc.clients.set(clientKey, clientSlot)
+  }
+  clientSlot.tokens += tokens
+  clientSlot.costUsd += costUsd
+  clientSlot.sessionIds.add(sessionKey)
+}
+
+export function emptyProvenanceSummary(): ProvenanceSummary {
+  return {
+    orca: { tokens: 0, costUsd: 0, sessionCount: 0 },
+    external: { tokens: 0, costUsd: 0, sessionCount: 0 },
+    cli: { tokens: 0, costUsd: 0, sessionCount: 0 },
+    clients: []
+  }
+}
+
+function finalizeProvenanceSummary(
+  acc: ProvenanceAccumulator,
+  expectedTotalCostUsd: number
+): ProvenanceSummary {
+  const targetCost = +expectedTotalCostUsd.toFixed(6)
+  const costs: Record<ProvenanceBucket, number> = {
+    orca: +acc.orca.costUsd.toFixed(6),
+    external: +acc.external.costUsd.toFixed(6),
+    cli: +acc.cli.costUsd.toFixed(6)
+  }
+  const bucketDiff = +(targetCost - (costs.orca + costs.external + costs.cli)).toFixed(6)
+  if (bucketDiff !== 0) {
+    const buckets: ProvenanceBucket[] = ['orca', 'external', 'cli']
+    let largest: ProvenanceBucket | null = null
+    for (const b of buckets) {
+      if (acc[b].tokens > 0 && (!largest || acc[b].costUsd > acc[largest].costUsd)) {
+        largest = b
+      }
+    }
+    if (largest) {
+      costs[largest] = Math.max(0, +(costs[largest] + bucketDiff).toFixed(6))
+    }
+  }
+
+  const clients: ProvenanceClientBreakdownEntry[] = Array.from(acc.clients.values())
+    .filter((c) => c.tokens > 0)
+    .map((c) => ({
+      client: c.client,
+      bucket: c.bucket,
+      label: c.label,
+      tokens: c.tokens,
+      costUsd: +c.costUsd.toFixed(6),
+      sessionCount: c.sessionIds.size
+    }))
+    .sort((a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens || a.label.localeCompare(b.label))
+
+  if (clients.length > 0) {
+    const clientCostSum = clients.reduce((sum, c) => sum + c.costUsd, 0)
+    const clientDiff = +(targetCost - clientCostSum).toFixed(6)
+    if (clientDiff !== 0) {
+      clients[0].costUsd = Math.max(0, +(clients[0].costUsd + clientDiff).toFixed(6))
+    }
+  }
+
+  return {
+    orca: {
+      tokens: acc.orca.tokens,
+      costUsd: costs.orca,
+      sessionCount: acc.orca.sessionIds.size
+    },
+    external: {
+      tokens: acc.external.tokens,
+      costUsd: costs.external,
+      sessionCount: acc.external.sessionIds.size
+    },
+    cli: {
+      tokens: acc.cli.tokens,
+      costUsd: costs.cli,
+      sessionCount: acc.cli.sessionIds.size
+    },
+    clients
+  }
+}
+
 interface EnrichedSession {
   state: SessionTranscriptState
   isSubagent: boolean
@@ -214,6 +607,8 @@ interface EnrichedSession {
   projectName: string | null
   workspacePath: string | null
   workspaceName: string
+  botName: string | null
+  provenance: ResolvedProvenance
   modelLabel: string
   reasoningLevels: string[]
   providerLabel: string
@@ -484,9 +879,16 @@ function enrichSessions(
   pricing: PricingEngine,
   indexedWorkspaces: IndexedWorkspace[],
   liveBySessionKey: Map<string, OrcaLiveAgentInfo>,
-  parentContextSessions: Iterable<SessionTranscriptState> = sessions
+  parentContextSessions: Iterable<SessionTranscriptState> = sessions,
+  runtimeContext?: {
+    botByWorkspacePath?: ReadonlyMap<string, string | null>
+    liveAgents?: readonly OrcaLiveAgentInfo[]
+    homeDir?: string
+    orcaAppDirs?: readonly string[]
+  }
 ): EnrichedSession[] {
-  const homeNorm = normalizeFsPath(os.homedir())
+  const effectiveHome = runtimeContext?.homeDir || process.env.TOKEN_PULSE_HOME_DIR || os.homedir()
+  const homeNorm = normalizeFsPath(effectiveHome)
   const spawnedSubagentIndex = indexSpawnedSubagents(parentContextSessions)
 
   // Deduplicate by `${agent}:${sessionId}` so archived or multi-home copies never double-count.
@@ -575,6 +977,8 @@ function enrichSessions(
       projectName,
       workspacePath,
       workspaceName,
+      botName: null,
+      provenance: { bucket: 'cli', client: 'cli', label: 'CLI' },
       modelLabel,
       reasoningLevels: st.reasoningLevels,
       providerLabel,
@@ -583,6 +987,56 @@ function enrichSessions(
       sparkline: summary.sparkline
     })
   }
+
+  // Resolve botName (with parent inheritance) and honest 3-state provenance (parents before subagents)
+  const botLookup = buildSessionBotLookup(out, runtimeContext?.liveAgents ?? [])
+  for (const s of out) {
+    const sKey = `${s.state.agent}:${s.state.sessionId}`
+    const pKey = parentSessionKey(s.state.agent, s.state.parentSessionId)
+    s.botName = resolveSessionBotName(
+      sKey,
+      s.workspacePath,
+      pKey,
+      runtimeContext?.botByWorkspacePath,
+      botLookup
+    )
+  }
+
+  const provenanceByKey = new Map<string, ResolvedProvenance>()
+  const resolveAndStore = (s: EnrichedSession, parentProv?: ResolvedProvenance): void => {
+    const sKey = `${s.state.agent}:${s.state.sessionId}`
+    const liveAgent = liveBySessionKey.get(sKey)
+    const resolved = resolveSessionProvenance({
+      state: s.state,
+      workspacePath: s.workspacePath,
+      botName: s.botName,
+      liveAgent,
+      indexedWorkspaces,
+      homeDir: effectiveHome,
+      orcaAppDirs: runtimeContext?.orcaAppDirs,
+      parentProvenance: parentProv
+    })
+    s.provenance = resolved
+    s.state.provenance = {
+      bucket: resolved.bucket,
+      client: resolved.client,
+      ...(resolved.bucket === 'orca' ? {} : { clientLabel: resolved.label })
+    }
+    provenanceByKey.set(sKey, resolved)
+  }
+
+  // Pass 1: root sessions
+  for (const s of out) {
+    if (!s.isSubagent) resolveAndStore(s)
+  }
+  // Pass 2: subagents (inheriting parent provenance when child lacks explicit originator)
+  for (const s of out) {
+    if (!s.isSubagent) continue
+    const pKey = parentSessionKey(s.state.agent, s.state.parentSessionId)
+    const parentProv = pKey ? provenanceByKey.get(pKey) : undefined
+    resolveAndStore(s, parentProv)
+  }
+
   return out
 }
 
@@ -642,7 +1096,8 @@ function aggregatePeriod(
   prevStartMs: number,
   prevEndMs: number,
   pricing: PricingEngine,
-  agents: readonly AgentKind[] = ALL_AGENTS
+  agents: readonly AgentKind[] = ALL_AGENTS,
+  omitZeroAgents = false
 ): PeriodSummary {
   if (buckets.length === 0) {
     return {
@@ -653,7 +1108,8 @@ function aggregatePeriod(
       buckets: [],
       byAgent: [],
       byModel: [],
-      byProject: []
+      byProject: [],
+      provenance: emptyProvenanceSummary()
     }
   }
 
@@ -669,6 +1125,13 @@ function aggregatePeriod(
   let latestTps = 0
   let latestTs = 0
 
+  const periodProv = createProvenanceAccumulator()
+  const perAgentProv: Record<AgentKind, ProvenanceAccumulator> = {
+    claude: createProvenanceAccumulator(),
+    codex: createProvenanceAccumulator(),
+    antigravity: createProvenanceAccumulator(),
+    gemini: createProvenanceAccumulator()
+  }
   const perAgentTurns: Record<AgentKind, ParsedTurnUsage[]> = {
     claude: [],
     codex: [],
@@ -676,14 +1139,18 @@ function aggregatePeriod(
     gemini: []
   }
   const perAgentFallbackModel: Record<AgentKind, string> = { ...DEFAULT_MODEL_DISPLAY }
-  const perModelMap = new Map<string, { agent: AgentKind; modelLabel: string; turns: ParsedTurnUsage[] }>()
+  const perModelMap = new Map<
+    string,
+    { agent: AgentKind; modelLabel: string; turns: ParsedTurnUsage[]; prov: ProvenanceAccumulator }
+  >()
   const perProjectMap = new Map<
     string,
-    { label: string; tokens: TokenBreakdown; sessionIds: Set<string> }
+    { label: string; tokens: TokenBreakdown; sessionIds: Set<string>; prov: ProvenanceAccumulator }
   >()
 
   for (const session of enriched) {
     const agent = session.state.agent
+    const sessionKey = `${agent}:${session.state.sessionId}`
     if (session.modelLabel) {
       perAgentFallbackModel[agent] = session.modelLabel
     }
@@ -724,20 +1191,34 @@ function aggregatePeriod(
       totalTokens.total += turn.total
       totalTokens.costUsd += turnCost
 
+      addToProvenanceAccumulator(periodProv, session.provenance, turn.total, turnCost, sessionKey)
+      addToProvenanceAccumulator(perAgentProv[agent], session.provenance, turn.total, turnCost, sessionKey)
+
       const resolvedTurn = turn.model ? turn : { ...turn, model: resolvedTurnModel }
       perAgentTurns[agent].push(resolvedTurn)
 
       const modelKey = `${agent}::${resolvedTurnModel.toLowerCase()}`
       let modelBucket = perModelMap.get(modelKey)
       if (!modelBucket) {
-        modelBucket = { agent, modelLabel: resolvedTurnModel, turns: [] }
+        modelBucket = {
+          agent,
+          modelLabel: resolvedTurnModel,
+          turns: [],
+          prov: createProvenanceAccumulator()
+        }
         perModelMap.set(modelKey, modelBucket)
       }
       modelBucket.turns.push(resolvedTurn)
+      addToProvenanceAccumulator(modelBucket.prov, session.provenance, turn.total, turnCost, sessionKey)
 
       let projBucket = perProjectMap.get(projectKey)
       if (!projBucket) {
-        projBucket = { label: projectLabel, tokens: emptyTokenBreakdown(), sessionIds: new Set() }
+        projBucket = {
+          label: projectLabel,
+          tokens: emptyTokenBreakdown(),
+          sessionIds: new Set(),
+          prov: createProvenanceAccumulator()
+        }
         perProjectMap.set(projectKey, projBucket)
       }
       projBucket.tokens.input += turn.input
@@ -748,6 +1229,7 @@ function aggregatePeriod(
       projBucket.tokens.total += turn.total
       projBucket.tokens.costUsd += turnCost
       projBucket.sessionIds.add(session.state.sessionId)
+      addToProvenanceAccumulator(projBucket.prov, session.provenance, turn.total, turnCost, sessionKey)
 
       if (turn.tps !== null && turn.durationSec !== null && turn.tps > 0) {
         totalGenOut += turn.output + turn.reasoning
@@ -774,19 +1256,23 @@ function aggregatePeriod(
   totalTokens.costUsd = +totalTokens.costUsd.toFixed(6)
   const avgTps = totalDurSec > 0 ? +(totalGenOut / totalDurSec).toFixed(1) : 0
 
-  const byAgent: AgentSummaryRow[] = agents.map((agent) => {
-    const sub = computeTurnSummary(agent, perAgentTurns[agent], pricing, perAgentFallbackModel[agent])
-    const sharePercent =
-      totalTokens.total > 0 ? +((sub.tokens.total / totalTokens.total) * 100).toFixed(1) : 0
-    return {
-      agent,
-      providerLabel: providerLabelForAgent(agent, sub.topModel),
-      sharePercent,
-      tokens: sub.tokens,
-      tps: sub.tps,
-      topModel: sub.topModel
-    }
-  }).sort((a, b) => b.tokens.total - a.tokens.total)
+  const byAgent: AgentSummaryRow[] = agents
+    .map((agent) => {
+      const sub = computeTurnSummary(agent, perAgentTurns[agent], pricing, perAgentFallbackModel[agent])
+      const sharePercent =
+        totalTokens.total > 0 ? +((sub.tokens.total / totalTokens.total) * 100).toFixed(1) : 0
+      return {
+        agent,
+        providerLabel: providerLabelForAgent(agent, sub.topModel),
+        sharePercent,
+        tokens: sub.tokens,
+        tps: sub.tps,
+        topModel: sub.topModel,
+        provenance: finalizeProvenanceSummary(perAgentProv[agent], sub.tokens.costUsd)
+      }
+    })
+    .filter((row) => !omitZeroAgents || row.tokens.total > 0)
+    .sort((a, b) => b.tokens.total - a.tokens.total)
 
   const byModel: ModelSummaryRow[] = Array.from(perModelMap.values())
     .map((entry) => {
@@ -799,7 +1285,8 @@ function aggregatePeriod(
         agent: entry.agent,
         sharePercent,
         tokens: sub.tokens,
-        tps: sub.tps
+        tps: sub.tps,
+        provenance: finalizeProvenanceSummary(entry.prov, sub.tokens.costUsd)
       }
     })
     .filter((row) => row.tokens.total > 0)
@@ -815,7 +1302,8 @@ function aggregatePeriod(
         label: entry.label,
         sharePercent,
         tokens: entry.tokens,
-        sessionCount: entry.sessionIds.size
+        sessionCount: entry.sessionIds.size,
+        provenance: finalizeProvenanceSummary(entry.prov, entry.tokens.costUsd)
       }
     })
     .filter((row) => row.tokens.total > 0)
@@ -838,7 +1326,8 @@ function aggregatePeriod(
     buckets,
     byAgent,
     byModel,
-    byProject
+    byProject,
+    provenance: finalizeProvenanceSummary(periodProv, totalTokens.costUsd)
   }
 }
 
@@ -854,7 +1343,20 @@ export function buildDashboardSnapshot(
   const enabledAgents = ALL_AGENTS.filter((a) => !disabledAgents?.has(a))
   const indexedWorkspaces = indexKnownWorkspaces(runtime.knownWorkspaces ?? [])
   const liveBySessionKey = indexLiveAgents(runtime.liveAgents)
-  const enrichedAll = enrichSessions(rawSessions, journal, pricing, indexedWorkspaces, liveBySessionKey)
+  const enrichedAll = enrichSessions(
+    rawSessions,
+    journal,
+    pricing,
+    indexedWorkspaces,
+    liveBySessionKey,
+    rawSessions,
+    {
+      botByWorkspacePath: runtime.botByWorkspacePath,
+      liveAgents: runtime.liveAgents,
+      homeDir: runtime.homeDir,
+      orcaAppDirs: runtime.orcaAppDirs
+    }
+  )
   const userSessions = enrichedAll.filter((s) => !s.isSubagent)
 
   const focusedPathNorm = normalizeFsPath(runtime.focusedPath)
@@ -917,7 +1419,10 @@ export function buildDashboardSnapshot(
         projectName: s.projectName,
         workspaceName: s.workspaceName,
         workspacePath: s.workspacePath,
-        botName: resolveWorkspaceBotName(s.workspacePath, runtime.botByWorkspacePath),
+        botName: s.botName ?? resolveWorkspaceBotName(s.workspacePath, runtime.botByWorkspacePath),
+        provenanceBucket: s.provenance.bucket,
+        provenanceClient: s.provenance.client,
+        provenanceLabel: s.provenance.bucket === 'orca' ? null : s.provenance.label,
         updatedAt: s.state.updatedAtMs,
         createdAt: s.state.createdAtMs,
         active,
@@ -1003,7 +1508,7 @@ export function buildDashboardSnapshot(
   const todayStart = startOfLocalDay(now).getTime()
   const yesterdayStart = todayStart - 86_400_000
 
-  const buildScopePeriods = (scopeSessions: EnrichedSession[]) => {
+  const buildScopePeriods = (scopeSessions: EnrichedSession[], omitZeroAgents = false) => {
     const dayBuckets = buildDayBuckets(now)
     const weekBuckets = buildMultiDayBuckets(now, 7)
     const monthBuckets = buildMultiDayBuckets(now, 30)
@@ -1012,14 +1517,23 @@ export function buildDashboardSnapshot(
     const monthStart = monthBuckets[0].startMs
 
     return {
-      day: aggregatePeriod(scopeSessions, dayBuckets, yesterdayStart, todayStart, pricing, enabledAgents),
+      day: aggregatePeriod(
+        scopeSessions,
+        dayBuckets,
+        yesterdayStart,
+        todayStart,
+        pricing,
+        enabledAgents,
+        omitZeroAgents
+      ),
       week: aggregatePeriod(
         scopeSessions,
         weekBuckets,
         weekStart - 7 * 86_400_000,
         weekStart,
         pricing,
-        enabledAgents
+        enabledAgents,
+        omitZeroAgents
       ),
       month: aggregatePeriod(
         scopeSessions,
@@ -1027,10 +1541,21 @@ export function buildDashboardSnapshot(
         monthStart - 30 * 86_400_000,
         monthStart,
         pricing,
-        enabledAgents
+        enabledAgents,
+        omitZeroAgents
       )
     }
   }
+
+  const filterBySource = (
+    scopeSessions: EnrichedSession[],
+    source: 'orca' | 'external'
+  ): EnrichedSession[] =>
+    scopeSessions.filter((s) =>
+      source === 'orca'
+        ? s.provenance.bucket === 'orca'
+        : s.provenance.bucket === 'external' || s.provenance.bucket === 'cli'
+    )
 
   return {
     generatedAt: now,
@@ -1056,6 +1581,16 @@ export function buildDashboardSnapshot(
     periods: {
       all: buildScopePeriods(enrichedAll),
       worktree: buildScopePeriods(worktreeAllSessions)
+    },
+    periodsBySource: {
+      orca: {
+        all: buildScopePeriods(filterBySource(enrichedAll, 'orca'), true),
+        worktree: buildScopePeriods(filterBySource(worktreeAllSessions, 'orca'), true)
+      },
+      external: {
+        all: buildScopePeriods(filterBySource(enrichedAll, 'external'), true),
+        worktree: buildScopePeriods(filterBySource(worktreeAllSessions, 'external'), true)
+      }
     }
   }
 }
@@ -1523,6 +2058,10 @@ function buildLiveAgentCards(params: {
           runtime.botByWorkspacePath,
           sessionBotLookup
         ),
+        provenanceBucket: matchedSession.provenance.bucket,
+        provenanceClient: matchedSession.provenance.client,
+        provenanceLabel:
+          matchedSession.provenance.bucket === 'orca' ? null : matchedSession.provenance.label,
         updatedAt: Math.max(matchedSession.state.updatedAtMs, la.stateStartedAt || 0),
         tps: liveCardTps(matchedSession.tps, io.liveOutRate),
         sparkline: matchedSession.sparkline,
@@ -1562,6 +2101,9 @@ function buildLiveAgentCards(params: {
         workspaceName: resolvedWs.workspaceName,
         workspacePath: termWsPath,
         botName: resolveWorkspaceBotName(termWsPath, runtime.botByWorkspacePath),
+        provenanceBucket: 'orca',
+        provenanceClient: 'orca',
+        provenanceLabel: null,
         updatedAt: la.stateStartedAt || now,
         tps: emptyTpsStats(),
         sparkline: [],
@@ -1620,6 +2162,9 @@ function buildLiveAgentCards(params: {
         runtime.botByWorkspacePath,
         sessionBotLookup
       ),
+      provenanceBucket: s.provenance.bucket,
+      provenanceClient: s.provenance.client,
+      provenanceLabel: s.provenance.bucket === 'orca' ? null : s.provenance.label,
       updatedAt: s.state.updatedAtMs,
       tps: liveCardTps(s.tps, io.liveOutRate),
       sparkline: s.sparkline,
@@ -1670,7 +2215,18 @@ export function pollSingleLiveAgent(
   )
   const indexedWorkspaces = indexKnownWorkspaces(runtime.knownWorkspaces ?? [])
   const enrichedAll = enrichSessions(
-    hotRaw, journal, pricing, indexedWorkspaces, indexLiveAgents(runtime.liveAgents), rawSessions
+    hotRaw,
+    journal,
+    pricing,
+    indexedWorkspaces,
+    indexLiveAgents(runtime.liveAgents),
+    rawSessions,
+    {
+      botByWorkspacePath: runtime.botByWorkspacePath,
+      liveAgents: runtime.liveAgents,
+      homeDir: runtime.homeDir,
+      orcaAppDirs: runtime.orcaAppDirs
+    }
   )
   const focusedPathNorm = normalizeFsPath(runtime.focusedPath)
   const liveCards = buildLiveAgentCards({
@@ -1742,6 +2298,9 @@ export function pollSingleLiveAgent(
       runtime.botByWorkspacePath,
       fallbackBotLookup
     ),
+    provenanceBucket: fallback.provenance.bucket,
+    provenanceClient: fallback.provenance.client,
+    provenanceLabel: fallback.provenance.bucket === 'orca' ? null : fallback.provenance.label,
     updatedAt: fallback.state.updatedAtMs,
     tps: liveCardTps(fallback.tps, io.liveOutRate),
     sparkline: fallback.sparkline,

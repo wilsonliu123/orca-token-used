@@ -18,6 +18,9 @@ import type {
   LiveAgentCard,
   LocalQuotaUsageWindow,
   PeriodSummary,
+  ProvenanceBucket,
+  ProvenanceClient,
+  ProvenanceSummary,
   QuotaAccountSummary,
   QuotaProviderKind,
   QuotaProviderSnapshot,
@@ -25,6 +28,7 @@ import type {
   QuotasSnapshot,
   QuotaWindow,
   ScopeMode,
+  SourceFilterMode,
   StatsBreakdownMode,
   TimeBucket,
   TokenBreakdown,
@@ -116,6 +120,315 @@ function reasoningBadgeHtml(levels: string[] | undefined, msg: UiMessages): stri
     ? `${msg.reasoningLabel}: ${values.join(' → ')}`
     : `${msg.reasoningLabel}: ${msg.reasoningNotRecorded}`
   return `<span class="tp-reasoning-chip" title="${escapeHtml(title)}">${escapeHtml(current)}</span>`
+}
+
+export function formatProvenanceClientLabel(
+  client: ProvenanceClient | undefined,
+  label: string | null | undefined,
+  msg: UiMessages
+): string {
+  if (client === 'orca') return msg.provenanceOrca
+  if (client === 'cli') return msg.provenanceCli
+  if (client === 'external-cli') return msg.provenanceExternalCli
+  const trimmed = label?.trim()
+  if (trimmed) return trimmed
+  if (client === 'codex-app') return 'Codex App'
+  if (client === 'vscode') return 'VS Code'
+  if (client === 'agy-ide') return 'AGY IDE'
+  return msg.provenanceExternal
+}
+
+export function renderProvenanceBadgeHtml(
+  bucket: ProvenanceBucket | undefined,
+  client: ProvenanceClient | undefined,
+  label: string | null | undefined,
+  msg: UiMessages
+): string {
+  if (!bucket || bucket === 'orca') return ''
+  if (bucket === 'cli') {
+    return `<span class="tp-prov-badge tp-prov-badge-cli" data-provenance-bucket="cli" title="${escapeHtml(msg.provenanceCliTooltip)}">${escapeHtml(msg.provenanceCli)}</span>`
+  }
+  const display = formatProvenanceClientLabel(client, label, msg)
+  return `<span class="tp-prov-badge tp-prov-badge-external" data-provenance-bucket="external" title="${escapeHtml(display)}">${escapeHtml(display)}</span>`
+}
+
+function computeProvenanceBucketShares(prov: ProvenanceSummary): {
+  pct: Record<ProvenanceBucket, number>
+  barWidth: Record<ProvenanceBucket, number>
+} {
+  const buckets: readonly ProvenanceBucket[] = ['orca', 'external', 'cli']
+  const totalCost = prov.orca.costUsd + prov.external.costUsd + prov.cli.costUsd
+  const useCost = totalCost > 0
+  const rawVals: Record<ProvenanceBucket, number> = {
+    orca: useCost ? prov.orca.costUsd : prov.orca.tokens,
+    external: useCost ? prov.external.costUsd : prov.external.tokens,
+    cli: useCost ? prov.cli.costUsd : prov.cli.tokens
+  }
+  const denom = rawVals.orca + rawVals.external + rawVals.cli
+  const pct: Record<ProvenanceBucket, number> = { orca: 0, external: 0, cli: 0 }
+  const barWidth: Record<ProvenanceBucket, number> = { orca: 0, external: 0, cli: 0 }
+  if (denom <= 0) return { pct, barWidth }
+
+  const active = buckets.filter((b) => prov[b].tokens > 0)
+  const exact: Record<ProvenanceBucket, number> = {
+    orca: (rawVals.orca / denom) * 100,
+    external: (rawVals.external / denom) * 100,
+    cli: (rawVals.cli / denom) * 100
+  }
+
+  // Largest-remainder integer percentages summing to 100 across active buckets
+  let floorSum = 0
+  for (const b of active) {
+    pct[b] = Math.floor(exact[b])
+    floorSum += pct[b]
+  }
+  let remainder = 100 - floorSum
+  const byFrac = [...active].sort((a, b) => (exact[b] - Math.floor(exact[b])) - (exact[a] - Math.floor(exact[a])))
+  for (let i = 0; i < byFrac.length && remainder > 0; i++) {
+    pct[byFrac[i]] += 1
+    remainder--
+  }
+  // Ensure every non-zero bucket displays at least 1% rather than 0%
+  for (const b of active) {
+    if (pct[b] === 0) {
+      const donor = active.reduce((best, cur) => (pct[cur] > pct[best] ? cur : best), active[0])
+      if (pct[donor] > 1) {
+        pct[b] = 1
+        pct[donor] -= 1
+      }
+    }
+  }
+
+  // Visual bar widths with a tiny 2% floor so thin non-zero slivers remain visible
+  let rawWidthSum = 0
+  for (const b of active) {
+    barWidth[b] = Math.max(2, exact[b])
+    rawWidthSum += barWidth[b]
+  }
+  if (rawWidthSum > 0) {
+    for (const b of active) {
+      barWidth[b] = (barWidth[b] / rawWidthSum) * 100
+    }
+  }
+  return { pct, barWidth }
+}
+
+function buildProvenanceClientsTooltip(prov: ProvenanceSummary, msg: UiMessages): string {
+  const clients = (prov.clients ?? []).filter((c) => c.tokens > 0)
+  const totalCost = prov.orca.costUsd + prov.external.costUsd + prov.cli.costUsd
+  const totalTok = prov.orca.tokens + prov.external.tokens + prov.cli.tokens
+  const parts: string[] = []
+  if (clients.length > 0) {
+    for (const c of clients) {
+      const share =
+        totalCost > 0
+          ? Math.round((c.costUsd / totalCost) * 100)
+          : totalTok > 0
+            ? Math.round((c.tokens / totalTok) * 100)
+            : 0
+      const name = formatProvenanceClientLabel(c.client, c.label, msg)
+      parts.push(`${name}: ${share}% (${formatUsd(c.costUsd)} · ${formatTokens(c.tokens)} tok)`)
+    }
+  } else {
+    const { pct } = computeProvenanceBucketShares(prov)
+    if (prov.orca.tokens > 0) parts.push(`${msg.provenanceOrca}: ${pct.orca}% (${formatUsd(prov.orca.costUsd)})`)
+    if (prov.external.tokens > 0) parts.push(`${msg.provenanceExternal}: ${pct.external}% (${formatUsd(prov.external.costUsd)})`)
+    if (prov.cli.tokens > 0) parts.push(`${msg.provenanceCli}: ${pct.cli}% (${formatUsd(prov.cli.costUsd)})`)
+  }
+  if (prov.cli.tokens > 0) {
+    parts.push(`${msg.provenanceCli}: ${msg.provenanceCliTooltip}`)
+  }
+  return parts.join('\n')
+}
+
+function renderSourceFilterStripHtml(
+  sourceFilter: SourceFilterMode,
+  msg: UiMessages
+): string {
+  const options: Array<{ key: SourceFilterMode; label: string }> = [
+    { key: 'all', label: msg.sourceFilterAll },
+    { key: 'orca', label: msg.sourceFilterOrca },
+    { key: 'external', label: msg.sourceFilterExternal }
+  ]
+  return `
+    <div class="tp-source-filter-row">
+      <div class="tp-source-switch" role="group" aria-label="${escapeHtml(msg.sourceFilterAriaLabel)}">
+        ${options
+          .map(
+            (opt) => `
+          <button
+            type="button"
+            class="tp-scope-btn ${sourceFilter === opt.key ? 'active' : ''}"
+            data-source-filter="${opt.key}"
+            aria-pressed="${sourceFilter === opt.key ? 'true' : 'false'}"
+          >${escapeHtml(opt.label)}</button>`
+          )
+          .join('')}
+      </div>
+    </div>
+  `
+}
+
+function renderPeriodProvenanceStripHtml(
+  period: PeriodSummary,
+  sourceFilter: SourceFilterMode,
+  msg: UiMessages
+): string {
+  const prov = period.provenance
+  if (!prov || period.tokens.total <= 0) return ''
+  const hasNonOrca = prov.external.tokens > 0 || prov.cli.tokens > 0
+  if (sourceFilter === 'orca' || !hasNonOrca) return ''
+
+  const { pct, barWidth } = computeProvenanceBucketShares(prov)
+  const segmentsHtml = [
+    prov.orca.tokens > 0
+      ? `<div class="tp-prov-seg-orca" style="width:${barWidth.orca.toFixed(1)}%"></div>`
+      : '',
+    prov.external.tokens > 0
+      ? `<div class="tp-prov-seg-external" style="width:${barWidth.external.toFixed(1)}%"></div>`
+      : '',
+    prov.cli.tokens > 0
+      ? `<div class="tp-prov-seg-cli" style="width:${barWidth.cli.toFixed(1)}%"></div>`
+      : ''
+  ].join('')
+
+  const extClients = (prov.clients ?? []).filter((c) => c.bucket === 'external' && c.tokens > 0)
+  const extTooltip = extClients
+    .map((c) => `${formatProvenanceClientLabel(c.client, c.label, msg)}: ${formatUsd(c.costUsd)} (${formatTokens(c.tokens)} tok)`)
+    .join(' · ')
+  const extLabel =
+    sourceFilter === 'external' && extClients.length === 1
+      ? formatProvenanceClientLabel(extClients[0].client, extClients[0].label, msg)
+      : msg.provenanceExternalShort
+
+  const items: string[] = []
+  if (prov.orca.tokens > 0) {
+    items.push(
+      `<span class="tp-prov-legend-item"><i class="tp-dot" style="background:var(--tp-prov-orca)"></i>${escapeHtml(msg.provenanceOrca)} ${pct.orca}% (${formatUsd(prov.orca.costUsd)})</span>`
+    )
+  }
+  if (prov.external.tokens > 0) {
+    items.push(
+      `<span class="tp-prov-legend-item"${extTooltip ? ` title="${escapeHtml(extTooltip)}"` : ''}><i class="tp-dot" style="background:var(--tp-prov-external)"></i>${escapeHtml(extLabel)} ${pct.external}% (${formatUsd(prov.external.costUsd)})</span>`
+    )
+  }
+  if (prov.cli.tokens > 0) {
+    items.push(
+      `<span class="tp-prov-legend-item tp-prov-cli-hint" title="${escapeHtml(msg.provenanceCliTooltip)}"><i class="tp-dot" style="background:var(--tp-prov-cli)"></i>${escapeHtml(msg.provenanceCli)} ${pct.cli}% (${formatUsd(prov.cli.costUsd)})</span>`
+    )
+  }
+
+  return `
+    <div class="tp-prov-strip" data-provenance-summary="1">
+      <div class="tp-prov-bar">${segmentsHtml}</div>
+      <div class="tp-prov-legend">${items.join('<span class="tp-prov-sep" aria-hidden="true">·</span>')}</div>
+    </div>
+  `
+}
+
+function renderRowProvenanceParts(
+  prov: ProvenanceSummary | undefined,
+  sharePercent: number,
+  fallbackColor: string,
+  sourceFilter: SourceFilterMode,
+  msg: UiMessages
+): { barHtml: string; sublineHtml: string; rowTooltip: string } {
+  const clampedShare = Math.min(100, Math.max(0, sharePercent))
+  const hasNonOrca = Boolean(prov && (prov.external.tokens > 0 || prov.cli.tokens > 0))
+  if (!prov || !hasNonOrca || sourceFilter === 'orca') {
+    return {
+      barHtml: `<div class="tp-share-track"><div class="tp-share-fill" style="width:${clampedShare.toFixed(1)}%;background:${fallbackColor}"></div></div>`,
+      sublineHtml: '',
+      rowTooltip: ''
+    }
+  }
+
+  const { pct, barWidth } = computeProvenanceBucketShares(prov)
+  const segmentsHtml = [
+    prov.orca.tokens > 0
+      ? `<div class="tp-prov-seg-orca" style="width:${barWidth.orca.toFixed(1)}%"></div>`
+      : '',
+    prov.external.tokens > 0
+      ? `<div class="tp-prov-seg-external" style="width:${barWidth.external.toFixed(1)}%"></div>`
+      : '',
+    prov.cli.tokens > 0
+      ? `<div class="tp-prov-seg-cli" style="width:${barWidth.cli.toFixed(1)}%"></div>`
+      : ''
+  ].join('')
+
+  const extClients = (prov.clients ?? []).filter((c) => c.bucket === 'external' && c.tokens > 0)
+  const extInlineLabel =
+    extClients.length === 1
+      ? formatProvenanceClientLabel(extClients[0].client, extClients[0].label, msg)
+      : msg.provenanceExternal
+
+  const subParts: string[] = []
+  if (prov.orca.tokens > 0) {
+    subParts.push(`<span>${escapeHtml(msg.provenanceOrca)} ${pct.orca}%</span>`)
+  }
+  if (prov.external.tokens > 0) {
+    subParts.push(`<span>${escapeHtml(extInlineLabel)} ${pct.external}%</span>`)
+  }
+  if (prov.cli.tokens > 0) {
+    subParts.push(
+      `<span class="tp-prov-cli-hint" title="${escapeHtml(msg.provenanceCliTooltip)}">${escapeHtml(msg.provenanceCli)} ${pct.cli}%</span>`
+    )
+  }
+
+  const rowTooltip = buildProvenanceClientsTooltip(prov, msg)
+  return {
+    barHtml: `<div class="tp-share-track"><div class="tp-share-fill-segmented" style="width:${clampedShare.toFixed(1)}%">${segmentsHtml}</div></div>`,
+    sublineHtml:
+      subParts.length > 0
+        ? `<div class="tp-prov-subline" data-provenance-subline="1">${subParts.join('<span class="tp-prov-sep" aria-hidden="true">·</span>')}</div>`
+        : '',
+    rowTooltip
+  }
+}
+
+function emptyFallbackPeriod(): PeriodSummary {
+  return {
+    tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0, costUsd: 0 },
+    tps: { liveTps: 0, avgTps: 0, peakTps: 0 },
+    previousTotalTokens: null,
+    deltaPercent: null,
+    buckets: [],
+    byAgent: [],
+    byModel: [],
+    byProject: [],
+    provenance: {
+      orca: { tokens: 0, costUsd: 0, sessionCount: 0 },
+      external: { tokens: 0, costUsd: 0, sessionCount: 0 },
+      cli: { tokens: 0, costUsd: 0, sessionCount: 0 },
+      clients: []
+    }
+  }
+}
+
+function resolvePeriodForSource(
+  snap: DashboardSnapshot,
+  scope: ScopeMode,
+  tab: 'day' | 'week' | 'month',
+  sourceFilter: SourceFilterMode
+): PeriodSummary {
+  if (sourceFilter === 'all') return snap.periods[scope][tab]
+  if (sourceFilter === 'orca') {
+    return snap.periodsBySource?.orca[scope][tab] ?? snap.periods[scope][tab]
+  }
+  return snap.periodsBySource?.external[scope][tab] ?? emptyFallbackPeriod()
+}
+
+function filterSessionsBySource(
+  sessions: WorktreeSessionItem[],
+  sourceFilter: SourceFilterMode
+): WorktreeSessionItem[] {
+  if (sourceFilter === 'all') return sessions
+  if (sourceFilter === 'orca') {
+    return sessions.filter((s) => (s.provenanceBucket ?? 'orca') === 'orca')
+  }
+  return sessions.filter(
+    (s) => s.provenanceBucket === 'external' || s.provenanceBucket === 'cli'
+  )
 }
 
 type CollapsedGroups = Readonly<Record<string, boolean>>
@@ -503,6 +816,25 @@ export function patchLiveDetailBotSlot(
   return true
 }
 
+export function patchLiveDetailProvenanceSlot(
+  root: ParentNode,
+  agent: Pick<LiveAgentCard, 'provenanceBucket' | 'provenanceClient' | 'provenanceLabel'>,
+  msg: UiMessages
+): boolean {
+  const slot = root.querySelector<HTMLElement>('[data-io-prov-slot]')
+  if (!slot) return false
+  const nextKey = `${agent.provenanceBucket ?? ''}|${agent.provenanceClient ?? ''}|${agent.provenanceLabel ?? ''}`
+  if ((slot.dataset.ioProvKey ?? '') === nextKey) return false
+  slot.dataset.ioProvKey = nextKey
+  slot.innerHTML = renderProvenanceBadgeHtml(
+    agent.provenanceBucket,
+    agent.provenanceClient,
+    agent.provenanceLabel,
+    msg
+  )
+  return true
+}
+
 export function renderLiveAgentDetailHtml(
   agent: LiveAgentCard,
   msg: UiMessages,
@@ -539,6 +871,7 @@ export function renderLiveAgentDetailHtml(
             <span class="tp-state-dot"></span><span data-io-text="state-label">${escapeHtml(msg.states[agent.state])}</span>
           </span>
           <span class="tp-io-bot-slot" data-io-bot-slot data-io-bot-name="${escapeHtml(detailBotName)}">${renderBotPillHtml(detailBotName)}</span>
+          <span class="tp-io-prov-slot" data-io-prov-slot data-io-prov-key="${escapeHtml(`${agent.provenanceBucket ?? ''}|${agent.provenanceClient ?? ''}|${agent.provenanceLabel ?? ''}`)}">${renderProvenanceBadgeHtml(agent.provenanceBucket, agent.provenanceClient, agent.provenanceLabel, msg)}</span>
           <span class="tp-row-left" style="gap:5px">
             <span class="tp-model-chip" title="${escapeHtml(providerModel)}">${providerLogoHtml(agent.providerLabel, agent.agent)}<span data-io-text="model">${escapeHtml(agent.modelLabel)}</span></span>
             ${reasoningBadgeHtml(agent.reasoningLevels, msg)}
@@ -747,6 +1080,7 @@ function renderLiveView(
             ${avatarHtml}
             <span class="tp-agent-badge tp-agent-${a.agent}">${escapeHtml(msg.agentNames[a.agent])}</span>
             ${botPillHtml}
+            ${renderProvenanceBadgeHtml(a.provenanceBucket, a.provenanceClient, a.provenanceLabel, msg)}
             <span class="tp-state tp-state-${a.state}">
               <span class="tp-state-dot"></span>${escapeHtml(msg.states[a.state])}
             </span>
@@ -930,9 +1264,13 @@ function renderSessionsView(
   snap: DashboardSnapshot,
   msg: UiMessages,
   nowMs: number,
-  collapsedGroups: CollapsedGroups = {}
+  _collapsedGroups: CollapsedGroups = {},
+  sourceFilter: SourceFilterMode = 'all'
 ): string {
-  const list = snap.sessions
+  const hasNonOrca = snap.sessions.some(
+    (s) => s.provenanceBucket === 'external' || s.provenanceBucket === 'cli'
+  )
+  const list = filterSessionsBySource(snap.sessions, sourceFilter)
   const totalWorktreeCost = list.reduce((acc, s) => acc + s.tokens.costUsd, 0)
   const totalWorktreeTok = list.reduce((acc, s) => acc + s.tokens.total, 0)
   const currentProjWt = formatProjectWorktreeLabel(
@@ -941,7 +1279,13 @@ function renderSessionsView(
     snap.workspace.branch
   )
 
+  const filterHtml =
+    hasNonOrca || sourceFilter !== 'all'
+      ? renderSourceFilterStripHtml(sourceFilter, msg)
+      : ''
+
   const summaryStrip = `
+    ${filterHtml}
     <div class="tp-card">
       <div class="tp-row-between">
         <span class="tp-kpi-label">${escapeHtml(currentProjWt)} · ${list.length} ${escapeHtml(msg.sessionsCountSuffix)}</span>
@@ -961,12 +1305,19 @@ function renderSessionsView(
       const rel = formatRelativeTime(s.updatedAt, nowMs, msg)
       const providerModel = `${s.providerLabel} · ${s.modelLabel}`
       const projWt = formatProjectWorktreeLabel(s.projectName, s.workspaceName)
+      const provBadgeHtml = renderProvenanceBadgeHtml(
+        s.provenanceBucket,
+        s.provenanceClient,
+        s.provenanceLabel,
+        msg
+      )
       return `
         <div class="tp-item-card">
           <div class="tp-session-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</div>
           <div class="tp-row-between">
             <div class="tp-row-left">
               <span class="tp-agent-badge tp-agent-${s.agent}">${escapeHtml(msg.agentNames[s.agent])}</span>
+              ${provBadgeHtml}
             <span class="tp-model-chip" title="${escapeHtml(providerModel)}">${providerLogoHtml(s.providerLabel, s.agent)}<span>${escapeHtml(s.modelLabel)}</span></span>
             ${reasoningBadgeHtml(s.reasoningLevels, msg)}
             </div>
@@ -1002,7 +1353,8 @@ function renderPeriodView(
   snap: DashboardSnapshot,
   scope: ScopeMode,
   msg: UiMessages,
-  breakdown: StatsBreakdownMode = 'agent'
+  breakdown: StatsBreakdownMode = 'agent',
+  sourceFilter: SourceFilterMode = 'all'
 ): string {
   const chartHeader =
     periodKey === 'day'
@@ -1039,6 +1391,7 @@ function renderPeriodView(
         </button>
       </div>
     </div>
+    ${renderSourceFilterStripHtml(sourceFilter, msg)}
     ${
       scope === 'worktree' && (snap.workspace.project || snap.workspace.name)
         ? `<div class="tp-kpi-meta" style="margin-top:-2px">${escapeHtml(
@@ -1047,6 +1400,8 @@ function renderPeriodView(
         : ''
     }
   `
+
+  const provenanceStripHtml = renderPeriodProvenanceStripHtml(period, sourceFilter, msg)
 
   const kpiHtml = `
     ${periodSwitchHtml}
@@ -1062,6 +1417,7 @@ function renderPeriodView(
         <div class="tp-kpi-meta">${escapeHtml(msg.avgLabel)} ${period.tps.avgTps.toFixed(1)} · ${escapeHtml(msg.peakLabel)} ${period.tps.peakTps.toFixed(1)} tok/s</div>
       </div>
     </div>
+    ${provenanceStripHtml}
     <div class="tp-card">
       ${(() => {
         const hit = computeCacheHitPercent(period.tokens)
@@ -1102,8 +1458,15 @@ function renderPeriodView(
       .map((row) => {
         const color = AGENT_COLORS[row.agent]
         const providerModel = `${row.providerLabel} · ${row.modelLabel}`
+        const provParts = renderRowProvenanceParts(
+          row.provenance,
+          row.sharePercent,
+          color,
+          sourceFilter,
+          msg
+        )
         return `
-          <div class="tp-agent-row">
+          <div class="tp-agent-row"${provParts.rowTooltip ? ` title="${escapeHtml(provParts.rowTooltip)}"` : ''}>
             <div class="tp-row-between">
               <div class="tp-row-left" style="min-width:0">
                 <span class="tp-model-inline" title="${escapeHtml(providerModel)}">${providerLogoHtml(row.providerLabel, row.agent)}<strong style="font-size:11.5px;color:var(--tp-fg)">${escapeHtml(row.modelLabel)}</strong></span>
@@ -1114,9 +1477,8 @@ function renderPeriodView(
                 <span class="tp-cost-pill">${formatUsd(row.tokens.costUsd)}</span>
               </div>
             </div>
-            <div class="tp-share-track">
-              <div class="tp-share-fill" style="width:${Math.min(100, row.sharePercent).toFixed(1)}%;background:${color}"></div>
-            </div>
+            ${provParts.barHtml}
+            ${provParts.sublineHtml}
             <div class="tp-row-between" style="font-size:10.5px;color:var(--tp-muted);font-family:var(--tp-font-mono)">
               <span>${escapeHtml(msg.agentNames[row.agent])}</span>
               <span>${escapeHtml(msg.avgLabel)} ${row.tps.avgTps.toFixed(1)} · ${escapeHtml(msg.peakLabel)} ${row.tps.peakTps.toFixed(1)} tok/s</span>
@@ -1128,8 +1490,16 @@ function renderPeriodView(
   } else if (breakdown === 'project') {
     const projects = period.byProject ?? []
     rowsHtml = projects
-      .map((row) => `
-        <div class="tp-agent-row">
+      .map((row) => {
+        const provParts = renderRowProvenanceParts(
+          row.provenance,
+          row.sharePercent,
+          'var(--tp-accent)',
+          sourceFilter,
+          msg
+        )
+        return `
+        <div class="tp-agent-row"${provParts.rowTooltip ? ` title="${escapeHtml(provParts.rowTooltip)}"` : ''}>
           <div class="tp-row-between">
             <div class="tp-row-left" style="min-width:0">
               <strong style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(row.label)}">${escapeHtml(row.label)}</strong>
@@ -1140,23 +1510,30 @@ function renderPeriodView(
               <span class="tp-cost-pill">${formatUsd(row.tokens.costUsd)}</span>
             </div>
           </div>
-          <div class="tp-share-track">
-            <div class="tp-share-fill" style="width:${Math.min(100, row.sharePercent).toFixed(1)}%;background:var(--tp-accent)"></div>
-          </div>
+          ${provParts.barHtml}
+          ${provParts.sublineHtml}
           <div class="tp-row-between" style="font-size:10.5px;color:var(--tp-muted);font-family:var(--tp-font-mono)">
             <span>${row.sessionCount} ${escapeHtml(msg.sessionsCountSuffix)}</span>
             <span>${escapeHtml(msg.outputShort)} ${formatTokens(row.tokens.output + row.tokens.reasoning)}</span>
           </div>
         </div>
-      `)
+      `
+      })
       .join('')
   } else {
     rowsHtml = period.byAgent
       .map((row) => {
         const color = AGENT_COLORS[row.agent]
         const providerModel = `${row.providerLabel} · ${row.topModel}`
+        const provParts = renderRowProvenanceParts(
+          row.provenance,
+          row.sharePercent,
+          color,
+          sourceFilter,
+          msg
+        )
         return `
-          <div class="tp-agent-row">
+          <div class="tp-agent-row"${provParts.rowTooltip ? ` title="${escapeHtml(provParts.rowTooltip)}"` : ''}>
             <div class="tp-row-between">
               <div class="tp-row-left">
                 <i class="tp-dot" style="background:${color}"></i>
@@ -1168,9 +1545,8 @@ function renderPeriodView(
                 <span class="tp-cost-pill">${formatUsd(row.tokens.costUsd)}</span>
               </div>
             </div>
-            <div class="tp-share-track">
-              <div class="tp-share-fill" style="width:${Math.min(100, row.sharePercent).toFixed(1)}%;background:${color}"></div>
-            </div>
+            ${provParts.barHtml}
+            ${provParts.sublineHtml}
             <div class="tp-row-between" style="font-size:10.5px;color:var(--tp-muted);font-family:var(--tp-font-mono)">
               <span class="tp-model-inline" title="${escapeHtml(providerModel)}">${providerLogoHtml(row.providerLabel, row.agent)}<span>${escapeHtml(row.topModel)}</span></span>
               <span>${escapeHtml(msg.avgLabel)} ${row.tps.avgTps.toFixed(1)} · ${escapeHtml(msg.peakLabel)} ${row.tps.peakTps.toFixed(1)} tok/s</span>
@@ -1793,6 +2169,7 @@ export function renderDashboardShellHtml(params: {
   locale: string
   lastPeriodTab?: 'day' | 'week' | 'month'
   statsBreakdown?: StatsBreakdownMode
+  sourceFilter?: SourceFilterMode
   selectedLiveAgentKey?: string | null
   liveDetailAgent?: LiveAgentCard | null
   liveBotFilter?: LiveBotFilter
@@ -1811,6 +2188,7 @@ export function renderDashboardShellHtml(params: {
     locale,
     lastPeriodTab = 'day',
     statsBreakdown = 'agent',
+    sourceFilter = 'all',
     selectedLiveAgentKey = null,
     liveDetailAgent = null,
     liveBotFilter = { kind: 'all' },
@@ -1901,7 +2279,7 @@ export function renderDashboardShellHtml(params: {
         )
       }
     } else if (tab === 'sessions') {
-      mainBodyHtml = renderSessionsView(snap, msg, nowMs, collapsedGroups)
+      mainBodyHtml = renderSessionsView(snap, msg, nowMs, collapsedGroups, sourceFilter)
     } else if (tab === 'quotas') {
       mainBodyHtml = renderQuotasView(
         snap,
@@ -1912,8 +2290,16 @@ export function renderDashboardShellHtml(params: {
         quotasError
       )
     } else {
-      const scopeBag = snap.periods[scope]
-      mainBodyHtml = renderPeriodView(tab, scopeBag[tab], snap, scope, msg, statsBreakdown)
+      const filteredPeriod = resolvePeriodForSource(snap, scope, tab, sourceFilter)
+      mainBodyHtml = renderPeriodView(
+        tab,
+        filteredPeriod,
+        snap,
+        scope,
+        msg,
+        statsBreakdown,
+        sourceFilter
+      )
     }
 
     const p = snap.pricing
@@ -2141,6 +2527,7 @@ function initBrowserPanel(): void {
   let lastPeriodTab: 'day' | 'week' | 'month' = 'day'
   let statsBreakdown: StatsBreakdownMode = 'agent'
   let currentScope: ScopeMode = 'all'
+  let currentSourceFilter: SourceFilterMode = 'all'
   let overrideLocale: string | null = null
   let selectedLiveAgentKey: string | null = null
   let liveDetailAgent: LiveAgentCard | null = null
@@ -2184,6 +2571,10 @@ function initBrowserPanel(): void {
       statsBreakdown = savedBreakdown
     }
     if (localStorage.getItem('tp.scope') === 'worktree') currentScope = 'worktree'
+    const savedSourceFilter = localStorage.getItem('tp.sourceFilter')
+    if (savedSourceFilter === 'orca' || savedSourceFilter === 'external') {
+      currentSourceFilter = savedSourceFilter
+    }
     const savedGroups = localStorage.getItem('tp.collapsedGroups')
     if (savedGroups) {
       const parsed = JSON.parse(savedGroups)
@@ -2533,6 +2924,7 @@ function initBrowserPanel(): void {
     }
 
     patchLiveDetailBotSlot(detailRoot, agent.botName)
+    patchLiveDetailProvenanceSlot(detailRoot, agent, msg)
 
     const nextBgSig = bgTasksSignature(agent.backgroundTasks)
     const existingBgSection = monitorEl.querySelector<HTMLElement>('[data-io-bg-tasks]')
@@ -2677,6 +3069,7 @@ function initBrowserPanel(): void {
       locale,
       lastPeriodTab,
       statsBreakdown,
+      sourceFilter: currentSourceFilter,
       selectedLiveAgentKey,
       liveDetailAgent,
       liveBotFilter: activeBotFilter,
@@ -2899,6 +3292,21 @@ function initBrowserPanel(): void {
         // Ignore
       }
       renderApp()
+      return
+    }
+
+    const sourceFilterBtn = target.closest<HTMLButtonElement>('[data-source-filter]')
+    if (sourceFilterBtn) {
+      const nextSource = sourceFilterBtn.dataset.sourceFilter
+      if (nextSource === 'all' || nextSource === 'orca' || nextSource === 'external') {
+        currentSourceFilter = nextSource
+        try {
+          localStorage.setItem('tp.sourceFilter', currentSourceFilter)
+        } catch {
+          // Ignore
+        }
+        renderApp()
+      }
       return
     }
 

@@ -10,6 +10,16 @@ export interface UiMessages {
   tabSubtitles: Record<ViewTab, string>
   scopeAll: string
   scopeWorktree: string
+  sourceFilterAll: string
+  sourceFilterOrca: string
+  sourceFilterExternal: string
+  sourceFilterAriaLabel: string
+  provenanceOrca: string
+  provenanceExternalShort: string
+  provenanceExternal: string
+  provenanceExternalCli: string
+  provenanceCli: string
+  provenanceCliTooltip: string
   refreshTooltip: string
   syncPricingTooltip: string
   liveTpsLabel: string
@@ -138,6 +148,16 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     },
     scopeAll: '全機',
     scopeWorktree: '當前 Worktree',
+    sourceFilterAll: '全部',
+    sourceFilterOrca: 'Orca',
+    sourceFilterExternal: '外部與 CLI',
+    sourceFilterAriaLabel: '依使用來源篩選',
+    provenanceOrca: 'Orca',
+    provenanceExternalShort: '外部',
+    provenanceExternal: '外部',
+    provenanceExternalCli: '外部 CLI',
+    provenanceCli: 'CLI',
+    provenanceCliTooltip: '在已註冊工作區目錄內執行的 CLI 工作階段（歷史紀錄無法判定是否來自 Orca 終端）',
     refreshTooltip: '重新掃描對話紀錄與即時費率',
     syncPricingTooltip: '立即同步最新線上官方費率',
     liveTpsLabel: '即時生成 TPS',
@@ -275,6 +295,16 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     },
     scopeAll: '全机',
     scopeWorktree: '当前 Worktree',
+    sourceFilterAll: '全部',
+    sourceFilterOrca: 'Orca',
+    sourceFilterExternal: '外部与 CLI',
+    sourceFilterAriaLabel: '按使用来源筛选',
+    provenanceOrca: 'Orca',
+    provenanceExternalShort: '外部',
+    provenanceExternal: '外部',
+    provenanceExternalCli: '外部 CLI',
+    provenanceCli: 'CLI',
+    provenanceCliTooltip: '在已注册工作区目录内执行的 CLI 会话（历史记录无法判定是否来自 Orca 终端）',
     refreshTooltip: '重新扫描对话记录与实时费率',
     syncPricingTooltip: '立即同步最新线上官方费率',
     liveTpsLabel: '实时生成 TPS',
@@ -412,6 +442,16 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     },
     scopeAll: 'All Machine',
     scopeWorktree: 'Worktree',
+    sourceFilterAll: 'All',
+    sourceFilterOrca: 'Orca',
+    sourceFilterExternal: 'External & CLI',
+    sourceFilterAriaLabel: 'Filter usage by source',
+    provenanceOrca: 'Orca',
+    provenanceExternalShort: 'Ext',
+    provenanceExternal: 'External',
+    provenanceExternalCli: 'External CLI',
+    provenanceCli: 'CLI',
+    provenanceCliTooltip: 'CLI sessions run inside a registered workspace directory (terminal host indeterminate for historical runs)',
     refreshTooltip: 'Rescan transcripts & live pricing',
     syncPricingTooltip: 'Sync latest online official model rates',
     liveTpsLabel: 'LIVE TPS',
@@ -549,6 +589,16 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     },
     scopeAll: 'マシン全体',
     scopeWorktree: 'ワークツリー',
+    sourceFilterAll: 'すべて',
+    sourceFilterOrca: 'Orca',
+    sourceFilterExternal: '外部・CLI',
+    sourceFilterAriaLabel: '使用元で絞り込み',
+    provenanceOrca: 'Orca',
+    provenanceExternalShort: '外部',
+    provenanceExternal: '外部',
+    provenanceExternalCli: '外部 CLI',
+    provenanceCli: 'CLI',
+    provenanceCliTooltip: '登録済みワークスペース内で実行された CLI セッション（過去の履歴では Orca 端末か外部端末かを判別不可）',
     refreshTooltip: 'ログと最新料金を再スキャン',
     syncPricingTooltip: '最新の公式モデル料金を同期',
     liveTpsLabel: 'リアルタイム TPS',
@@ -686,6 +736,16 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     },
     scopeAll: '전체 기기',
     scopeWorktree: '워크트리',
+    sourceFilterAll: '전체',
+    sourceFilterOrca: 'Orca',
+    sourceFilterExternal: '외부 및 CLI',
+    sourceFilterAriaLabel: '사용 출처별 필터',
+    provenanceOrca: 'Orca',
+    provenanceExternalShort: '외부',
+    provenanceExternal: '외부',
+    provenanceExternalCli: '외부 CLI',
+    provenanceCli: 'CLI',
+    provenanceCliTooltip: '등록된 워크스페이스 디렉터리에서 실행된 CLI 세션(과거 기록은 Orca 터미널 여부를 판별할 수 없음)',
     refreshTooltip: '세션 기록 및 실시간 요금 새로고침',
     syncPricingTooltip: '최신 공식 모델 요금 동기화',
     liveTpsLabel: '실시간 TPS',
@@ -823,6 +883,16 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     },
     scopeAll: 'Celý počítač',
     scopeWorktree: 'Worktree',
+    sourceFilterAll: 'Vše',
+    sourceFilterOrca: 'Orca',
+    sourceFilterExternal: 'Externí a CLI',
+    sourceFilterAriaLabel: 'Filtrovat využití podle zdroje',
+    provenanceOrca: 'Orca',
+    provenanceExternalShort: 'Ext',
+    provenanceExternal: 'Externí',
+    provenanceExternalCli: 'Externí CLI',
+    provenanceCli: 'CLI',
+    provenanceCliTooltip: 'CLI relace spuštěné v registrovaném pracovním prostoru (u historických běhů nelze určit hostitelský terminál)',
     refreshTooltip: 'Znovu prohledat přepisy a aktuální ceny',
     syncPricingTooltip: 'Synchronizovat nejnovější oficiální ceny modelů',
     liveTpsLabel: 'ŽIVÉ TPS',

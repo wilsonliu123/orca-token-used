@@ -170,7 +170,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     focusedPath: null,
     knownWorkspaces: [],
     liveAgents: [],
-    botByWorkspacePath
+    botByWorkspacePath,
+    homeDir: scanner.getHomeDir(),
+    orcaAppDirs: scanner.getOrcaAppDirs()
   }
 
   function mapsEqual(
@@ -505,6 +507,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
     runtime.liveAgents = [...next.values()].filter((a) => !isLiveAgentDisabled(a))
+    scanner.recordObservedOrcaAgents(runtime.liveAgents, now)
   }
 
   function refreshHistory(force = false): Promise<void> {
@@ -763,6 +766,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let backfillGeneration = 0
 
   function buildSnapshotFromCurrentState(now = Date.now()): DashboardSnapshot {
+    scanner.recordObservedOrcaAgents(runtime.liveAgents, now)
     const sessions = scanner.getSessions()
     lastScannedSessions = sessions
     const journal = getSessionIndex()
@@ -1015,6 +1019,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (!phase1Done && phase1Promise) await phase1Promise
       if (stopped) return { generatedAt: now, agent: null }
       scanner.refreshJournal(now, 800)
+      scanner.recordObservedOrcaAgents(runtime.liveAgents, now)
       const sessions = scanner.pollHotFiles(now, sessionKey, { allowSyncFallback: false })
       const journal = getSessionIndex()
       const agent = pollSingleLiveAgent(
@@ -1229,6 +1234,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         stateStartedAt: startedAt
       }
       runtime.liveAgents = [agent, ...runtime.liveAgents.filter((a) => a !== previous)]
+      scanner.recordObservedOrcaAgents([agent], Date.now())
       if (stopped) return
       if (statusDebounceTimer) clearTimeout(statusDebounceTimer)
       statusDebounceTimer = setTimeout(() => {

@@ -8,6 +8,41 @@ export type ViewTab = DashboardTab
 
 export type ScopeMode = 'all' | 'worktree'
 
+export type SourceFilterMode = 'all' | 'orca' | 'external'
+
+export type ProvenanceBucket = 'orca' | 'external' | 'cli'
+
+export type ProvenanceClient =
+  | 'orca'
+  | 'codex-app'
+  | 'vscode'
+  | 'agy-ide'
+  | 'external-cli'
+  | 'external-other'
+  | 'cli'
+
+export interface ProvenanceBucketMetrics {
+  tokens: number
+  costUsd: number
+  sessionCount: number
+}
+
+export interface ProvenanceClientBreakdownEntry {
+  client: ProvenanceClient
+  bucket: ProvenanceBucket
+  label: string
+  tokens: number
+  costUsd: number
+  sessionCount: number
+}
+
+export interface ProvenanceSummary {
+  orca: ProvenanceBucketMetrics
+  external: ProvenanceBucketMetrics
+  cli: ProvenanceBucketMetrics
+  clients?: ProvenanceClientBreakdownEntry[]
+}
+
 export type StatsBreakdownMode = 'agent' | 'model' | 'project'
 
 export type AgentRunState = 'working' | 'waiting' | 'blocked' | 'done'
@@ -66,6 +101,12 @@ export interface LiveAgentCard {
   workspacePath: string | null
   /** Orcabot owner name for the local workspace, when attributed via `orca worktree ps`. */
   botName?: string | null
+  /** Coarse usage source provenance bucket (`orca` | `external` | `cli`). */
+  provenanceBucket?: ProvenanceBucket
+  /** Specific usage source provenance client code. */
+  provenanceClient?: ProvenanceClient
+  /** Display badge label for non-Orca sessions (`Codex App`, `AGY IDE`, `VS Code`, `External CLI`, `CLI`), or `null` for Orca. */
+  provenanceLabel?: string | null
   updatedAt: number
   tps: TpsStats
   sparkline: number[]
@@ -96,6 +137,12 @@ export interface WorktreeSessionItem {
   workspacePath: string | null
   /** Orcabot owner name for the local workspace, when attributed via `orca worktree ps`. */
   botName?: string | null
+  /** Coarse usage source provenance bucket (`orca` | `external` | `cli`). */
+  provenanceBucket?: ProvenanceBucket
+  /** Specific usage source provenance client code. */
+  provenanceClient?: ProvenanceClient
+  /** Display badge label for non-Orca sessions (`Codex App`, `AGY IDE`, `VS Code`, `External CLI`, `CLI`), or `null` for Orca. */
+  provenanceLabel?: string | null
   updatedAt: number
   createdAt: number
   active: boolean
@@ -120,6 +167,7 @@ export interface AgentSummaryRow {
   tokens: TokenBreakdown
   tps: TpsStats
   topModel: string
+  provenance?: ProvenanceSummary
 }
 
 export interface ModelSummaryRow {
@@ -129,6 +177,7 @@ export interface ModelSummaryRow {
   sharePercent: number
   tokens: TokenBreakdown
   tps: TpsStats
+  provenance?: ProvenanceSummary
 }
 
 export interface ProjectSummaryRow {
@@ -137,6 +186,7 @@ export interface ProjectSummaryRow {
   sharePercent: number
   tokens: TokenBreakdown
   sessionCount: number
+  provenance?: ProvenanceSummary
 }
 
 export interface PeriodSummary {
@@ -148,6 +198,20 @@ export interface PeriodSummary {
   byAgent: AgentSummaryRow[]
   byModel?: ModelSummaryRow[]
   byProject?: ProjectSummaryRow[]
+  provenance?: ProvenanceSummary
+}
+
+export interface ScopedPeriodsSnapshot {
+  all: {
+    day: PeriodSummary
+    week: PeriodSummary
+    month: PeriodSummary
+  }
+  worktree: {
+    day: PeriodSummary
+    week: PeriodSummary
+    month: PeriodSummary
+  }
 }
 
 export interface PricingStatus {
@@ -293,17 +357,11 @@ export interface DashboardSnapshot {
     subagents: LiveAgentCard[]
   }
   sessions: WorktreeSessionItem[]
-  periods: {
-    all: {
-      day: PeriodSummary
-      week: PeriodSummary
-      month: PeriodSummary
-    }
-    worktree: {
-      day: PeriodSummary
-      week: PeriodSummary
-      month: PeriodSummary
-    }
+  periods: ScopedPeriodsSnapshot
+  /** Pre-filtered period summaries by usage source (`orca` vs `external` = External & CLI). */
+  periodsBySource?: {
+    orca: ScopedPeriodsSnapshot
+    external: ScopedPeriodsSnapshot
   }
 }
 

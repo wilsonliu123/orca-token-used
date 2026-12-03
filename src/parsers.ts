@@ -1,7 +1,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { normalizeReasoningLevel } from './journal'
-import type { AgentKind, BackgroundTaskInfo } from './protocol'
+import type {
+  AgentKind,
+  BackgroundTaskInfo,
+  ProvenanceBucket,
+  ProvenanceClient
+} from './protocol'
 
 export interface ParsedTurnUsage {
   turnKey: string
@@ -32,6 +37,31 @@ export interface SpawnedSubagentMeta {
   name?: string
   role?: string
   description?: string
+}
+
+export type TranscriptDirKind =
+  | 'orca-managed'
+  | 'agy-ide'
+  | 'agy-cli'
+  | 'codex-shared'
+  | 'claude-home'
+  | 'gemini-cli'
+  | 'unknown'
+
+export interface SessionProvenanceSignals {
+  originator?: string | null
+  source?: string | null
+  entrypoint?: string | null
+  promptSource?: string | null
+  turnOrigin?: string | null
+  orcaMarker?: boolean
+  sourceDirKind?: TranscriptDirKind
+}
+
+export interface ResolvedSessionProvenance {
+  bucket: ProvenanceBucket
+  client: ProvenanceClient
+  clientLabel?: string
 }
 
 export interface SessionTranscriptState {
@@ -78,6 +108,12 @@ export interface SessionTranscriptState {
   agRecentRunCommandLabels?: string[]
   claudePendingSubagentCalls?: Map<string, SpawnedSubagentMeta>
   claudePendingSubagentByAssistantUuid?: Map<string, SpawnedSubagentMeta[]>
+  /** Immutable client/origin signals parsed from transcript headers & directory root */
+  provenanceSignals?: SessionProvenanceSignals
+  /** True once observed running inside an Orca terminal (`agents.list` with non-null `terminalId`) */
+  orcaObserved?: boolean
+  /** Optional last-resolved provenance snapshot */
+  provenance?: ResolvedSessionProvenance
 }
 
 export function createEmptySessionState(
@@ -316,6 +352,26 @@ function isInternalHelperPromptText(text: string): boolean {
   )
 }
 
+export function hasOrcaPromptMarker(text: string): boolean {
+  if (!text) return false
+  return (
+    text.includes('[Orca:') ||
+    text.includes('ORCA_SESSION_ID:') ||
+    text.includes('Your Orca session ID is:') ||
+    text.includes('You are working inside Orca, a multi-agent IDE.') ||
+    text.includes('Continue work from the prior Orca session') ||
+    text.includes('Orca handoff') ||
+    text.includes('<orca_handoff>') ||
+    text.includes('/Applications/Orca.app/Contents/Resources/native-chat-visuals/') ||
+    text.includes('Orca can show a chart, diagram, table, report or mockup inline in this chat')
+  )
+}
+
+function ensureProvenanceSignals(state: SessionTranscriptState): SessionProvenanceSignals {
+  if (!state.provenanceSignals) state.provenanceSignals = {}
+  return state.provenanceSignals
+}
+
 function touchTimestamps(state: SessionTranscriptState, tsMs: number | null): void {
   if (!tsMs) return
   if (state.createdAtMs === 0 || tsMs < state.createdAtMs) {
@@ -546,6 +602,27 @@ export function applyClaudeLines(state: SessionTranscriptState, lines: string[])
       state.titleHint = renamed
     }
 
+    const lineEntrypoint = cleanNonEmptyString(obj.entrypoint)
+    if (lineEntrypoint && !state.provenanceSignals?.entrypoint) {
+      ensureProvenanceSignals(state).entrypoint = lineEntrypoint
+    }
+    const lineOriginator = cleanNonEmptyString(obj.originator)
+    if (lineOriginator && !state.provenanceSignals?.originator) {
+      ensureProvenanceSignals(state).originator = lineOriginator
+    }
+    const lineSource = cleanNonEmptyString(obj.source)
+    if (lineSource && !state.provenanceSignals?.source) {
+      ensureProvenanceSignals(state).source = lineSource
+    }
+    if (
+      !state.provenanceSignals?.orcaMarker &&
+      obj.type === 'queue-operation' &&
+      typeof obj.content === 'string' &&
+      hasOrcaPromptMarker(obj.content)
+    ) {
+      ensureProvenanceSignals(state).orcaMarker = true
+    }
+
     const entryType = obj.type
     if (entryType === 'api-request') {
       const params = obj.params as
@@ -569,6 +646,9 @@ export function applyClaudeLines(state: SessionTranscriptState, lines: string[])
       const msg = obj.message as { content?: unknown } | undefined
       recordClaudeToolUseResult(state, obj, msg?.content)
       const rawText = extractMessageText(msg?.content)
+      if (!state.provenanceSignals?.orcaMarker && hasOrcaPromptMarker(rawText)) {
+        ensureProvenanceSignals(state).orcaMarker = true
+      }
       if (state.turnsByKey.size === 0 && isInternalHelperPromptText(rawText)) {
         state.isInternalHelper = true
       }
@@ -695,6 +775,18 @@ export function applyCodexLines(state: SessionTranscriptState, lines: string[]):
         state.cwd = payload.cwd.trim()
       }
       if (metaId) state.sessionId = metaId
+      const rawOriginator = cleanNonEmptyString(payload.originator)
+      if (rawOriginator && !state.provenanceSignals?.originator) {
+        ensureProvenanceSignals(state).originator = rawOriginator
+      }
+      const rawPromptSource = cleanNonEmptyString(payload.prompt_source ?? payload.promptSource)
+      if (rawPromptSource && !state.provenanceSignals?.promptSource) {
+        ensureProvenanceSignals(state).promptSource = rawPromptSource
+      }
+      const rawTurnOrigin = cleanNonEmptyString(payload.turn_origin ?? payload.turnOrigin)
+      if (rawTurnOrigin && !state.provenanceSignals?.turnOrigin) {
+        ensureProvenanceSignals(state).turnOrigin = rawTurnOrigin
+      }
       const source = payload.source as
         | { kind?: unknown; subagent?: unknown }
         | string
@@ -705,6 +797,14 @@ export function applyCodexLines(state: SessionTranscriptState, lines: string[]):
           : source && typeof source === 'object' && typeof source.kind === 'string'
             ? source.kind
             : ''
+      const rawSource =
+        cleanNonEmptyString(sourceKind) ??
+        (source && typeof source === 'object' && 'subagent' in source && Boolean(source.subagent)
+          ? 'subagent'
+          : undefined)
+      if (rawSource && !state.provenanceSignals?.source) {
+        ensureProvenanceSignals(state).source = rawSource
+      }
       const subagent = source && typeof source === 'object' ? source.subagent : null
       const subagentRecord =
         subagent && typeof subagent === 'object' ? (subagent as Record<string, unknown>) : null
@@ -771,6 +871,9 @@ export function applyCodexLines(state: SessionTranscriptState, lines: string[]):
     if (topType === 'response_item') {
       if (payload.type === 'message' && payload.role === 'user') {
         const text = extractMessageText(payload.content)
+        if (!state.provenanceSignals?.orcaMarker && hasOrcaPromptMarker(text)) {
+          ensureProvenanceSignals(state).orcaMarker = true
+        }
         if (state.turnsByKey.size === 0 && isInternalHelperPromptText(text)) {
           state.isInternalHelper = true
         }
@@ -812,6 +915,9 @@ export function applyCodexLines(state: SessionTranscriptState, lines: string[]):
       if (evType === 'task_started' || evType === 'user_message') {
         if (tsMs) state.lastInferenceStartMs = tsMs
         if (evType === 'user_message' && typeof payload.message === 'string') {
+          if (!state.provenanceSignals?.orcaMarker && hasOrcaPromptMarker(payload.message)) {
+            ensureProvenanceSignals(state).orcaMarker = true
+          }
           if (state.turnsByKey.size === 0 && isInternalHelperPromptText(payload.message)) {
             state.isInternalHelper = true
           }
@@ -1117,6 +1223,9 @@ export function applyAntigravityLines(state: SessionTranscriptState, lines: stri
       }
     } else if (stepType === 'SYSTEM_MESSAGE') {
       const content = typeof obj.content === 'string' ? obj.content : ''
+      if (!state.provenanceSignals?.orcaMarker && hasOrcaPromptMarker(content)) {
+        ensureProvenanceSignals(state).orcaMarker = true
+      }
       if (
         /All\s+your\s+(?:subagents\s+and\s+)?background\s+tasks\s+have\s+been\s+(?:stopped|cancel(?:ed|led)|terminated)/i.test(
           content
@@ -1159,6 +1268,17 @@ export function applyAntigravityLines(state: SessionTranscriptState, lines: stri
     if (stepType === 'USER_INPUT') {
       if (tsMs) state.lastInferenceStartMs = tsMs
       const content = typeof obj.content === 'string' ? obj.content : ''
+      const agPromptSource = cleanNonEmptyString(obj.prompt_source ?? obj.promptSource ?? obj.source)
+      if (agPromptSource && !state.provenanceSignals?.promptSource) {
+        ensureProvenanceSignals(state).promptSource = agPromptSource
+      }
+      const agTurnOrigin = cleanNonEmptyString(obj.turn_origin ?? obj.turnOrigin)
+      if (agTurnOrigin && !state.provenanceSignals?.turnOrigin) {
+        ensureProvenanceSignals(state).turnOrigin = agTurnOrigin
+      }
+      if (!state.provenanceSignals?.orcaMarker && hasOrcaPromptMarker(content)) {
+        ensureProvenanceSignals(state).orcaMarker = true
+      }
       if (stepIndex === 0 && isInternalHelperPromptText(content)) {
         state.isInternalHelper = true
       }
@@ -1305,6 +1425,13 @@ export function parseGeminiSessionJson(
 
   const state = createEmptySessionState(sessionId, 'gemini', filePath)
 
+  const docOriginator = cleanNonEmptyString(doc.originator)
+  if (docOriginator) ensureProvenanceSignals(state).originator = docOriginator
+  const docSource = cleanNonEmptyString(doc.source)
+  if (docSource) ensureProvenanceSignals(state).source = docSource
+  const docEntrypoint = cleanNonEmptyString(doc.entrypoint)
+  if (docEntrypoint) ensureProvenanceSignals(state).entrypoint = docEntrypoint
+
   if (typeof doc.cwd === 'string' && doc.cwd.trim()) {
     state.cwd = doc.cwd.trim()
   } else if (projectPathMap) {
@@ -1337,6 +1464,9 @@ export function parseGeminiSessionJson(
     if (role === 'user') {
       if (tsMs) lastStartMs = tsMs
       const rawText = extractMessageText(msg.content)
+      if (!state.provenanceSignals?.orcaMarker && hasOrcaPromptMarker(rawText)) {
+        ensureProvenanceSignals(state).orcaMarker = true
+      }
       if (state.turnsByKey.size === 0 && isInternalHelperPromptText(rawText)) {
         state.isInternalHelper = true
       }
