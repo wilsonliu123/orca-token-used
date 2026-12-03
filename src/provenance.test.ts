@@ -5,18 +5,33 @@ import { fileURLToPath } from 'node:url'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import {
   buildDashboardSnapshot,
+  pollSingleLiveAgent,
   type KnownOrcaWorkspace,
   type WorkspaceRuntimeContext
 } from './aggregator'
 import type { JournalIndex } from './journal'
 import {
+  captureFocusAnchor,
+  patchLiveDetailProvenanceSlot,
   renderDashboardShellHtml,
-  patchLiveDetailProvenanceSlot
+  restoreFocusAnchor
 } from './panel/app'
 import { getMessages, type SupportedLocale } from './panel/i18n'
+import {
+  cleanProvenanceToken,
+  createEmptySessionState,
+  hasOrcaPromptMarker,
+  type SessionTranscriptState
+} from './parsers'
 import { PricingEngine } from './pricing'
 import type { DashboardSnapshot, PeriodSummary, ProvenanceSummary } from './protocol'
-import { HISTORICAL_CACHE_STORAGE_KEY, TranscriptScanner } from './scanner'
+import {
+  HISTORICAL_CACHE_STORAGE_KEY,
+  LEGACY_HISTORICAL_CACHE_STORAGE_KEY,
+  MAX_HISTORICAL_CACHE_BYTES,
+  TranscriptScanner,
+  inferSourceDirKind
+} from './scanner'
 import * as workerModule from './worker'
 
 function emptyJournal(): JournalIndex {
@@ -914,7 +929,10 @@ describe('Usage Source Provenance Attribution (Option 2)', () => {
           assertPeriodConservation(`${scope}.${p}`, snap.periods[scope][p])
           const orcaP = snap.periodsBySource!.orca[scope][p]
           const extP = snap.periodsBySource!.external[scope][p]
-          assertPeriodConservation(`orca.${scope}.${p}`, orcaP)
+          // I-6: Orca-only sub-periods omit redundant provenance payloads
+          assert.equal(orcaP.provenance, undefined, `orca.${scope}.${p} should omit redundant provenance`)
+          for (const row of orcaP.byModel ?? []) assert.equal(row.provenance, undefined)
+          for (const row of orcaP.byAgent) assert.equal(row.provenance, undefined)
           assertPeriodConservation(`external.${scope}.${p}`, extP)
           assert.equal(
             orcaP.tokens.total + extP.tokens.total,
@@ -1212,6 +1230,8 @@ describe('Usage Source Provenance Attribution (Option 2)', () => {
         await worker.deactivate()
         const savedV7 = host.data().storage[HISTORICAL_CACHE_STORAGE_KEY] as { files?: Record<string, unknown> } | undefined
         assert.ok(savedV7 && savedV7.files && Object.keys(savedV7.files).length >= 80, 'Expected v7 cache persisted after backfill')
+        // I-6: legacy historicalSessions.v6 cleaned up asynchronously after first v7 write
+        assert.equal(host.data().storage[LEGACY_HISTORICAL_CACHE_STORAGE_KEY], undefined)
       } finally {
         await worker.deactivate().catch(() => {})
       }
@@ -1221,6 +1241,625 @@ describe('Usage Source Provenance Attribution (Option 2)', () => {
       if (prevOrcaData === undefined) delete process.env.TOKEN_PULSE_ORCA_DATA_DIR
       else process.env.TOKEN_PULSE_ORCA_DATA_DIR = prevOrcaData
       fs.rmSync(tmpHome, { recursive: true, force: true })
+    }
+  })
+
+  test('R1-1 (I-1): real Rust Codex CLI (codex_cli_rs + source cli) classifies via Orca/worktree/external-cli/cli, while source vscode stays VS Code', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-r1-codex-rs-'))
+    try {
+      const homeDir = path.join(tmpRoot, 'home')
+      const managedRepo = path.join(tmpRoot, 'projects', 'app')
+      const outsideRepo = path.join(tmpRoot, 'outside', 'scratch')
+      const orcaWt = path.join(homeDir, 'orca', 'workspaces', 'app', 'feat-rs')
+      fs.mkdirSync(managedRepo, { recursive: true })
+      fs.mkdirSync(outsideRepo, { recursive: true })
+      fs.mkdirSync(orcaWt, { recursive: true })
+
+      const now = Date.now()
+      const tsIso = new Date(now - 30_000).toISOString()
+
+      // 1) codex_cli_rs + source: 'cli' in managed workspace + observed Orca terminal -> orca
+      writeCodexRollout(
+        path.join(homeDir, '.codex', 'sessions', '2026', '12', '03', 'rollout-rs-orca-aaaaaaaa-1111-4111-8111-111111111111.jsonl'),
+        { sessionId: 'aaaaaaaa-1111-4111-8111-111111111111', originator: 'codex_cli_rs', source: 'cli', cwd: managedRepo, tsIso }
+      )
+      // 2) codex_cli_rs + source: 'cli' in Orca managed worktree -> orca
+      writeCodexRollout(
+        path.join(homeDir, '.codex', 'sessions', '2026', '12', '03', 'rollout-rs-wt-bbbbbbbb-2222-4222-8222-222222222222.jsonl'),
+        { sessionId: 'bbbbbbbb-2222-4222-8222-222222222222', originator: 'codex_cli_rs', source: 'cli', cwd: orcaWt, tsIso }
+      )
+      // 3) codex_cli_rs + source: 'cli' outside registered workspaces -> external-cli
+      writeCodexRollout(
+        path.join(homeDir, '.codex', 'sessions', '2026', '12', '03', 'rollout-rs-ext-cccccccc-3333-4333-8333-333333333333.jsonl'),
+        { sessionId: 'cccccccc-3333-4333-8333-333333333333', originator: 'codex_cli_rs', source: 'cli', cwd: outsideRepo, tsIso }
+      )
+      // 4) codex_cli_rs + source: 'cli' inside managed workspace without observation -> honest cli
+      writeCodexRollout(
+        path.join(homeDir, '.codex', 'sessions', '2026', '12', '03', 'rollout-rs-cli-dddddddd-4444-4444-8444-444444444444.jsonl'),
+        { sessionId: 'dddddddd-4444-4444-8444-444444444444', originator: 'codex_cli_rs', source: 'cli', cwd: managedRepo, tsIso }
+      )
+      // 5) codex_cli_rs + source: 'vscode' -> external (VS Code)
+      writeCodexRollout(
+        path.join(homeDir, '.codex', 'sessions', '2026', '12', '03', 'rollout-rs-vsc-eeeeeeee-5555-4555-8555-555555555555.jsonl'),
+        { sessionId: 'eeeeeeee-5555-4555-8555-555555555555', originator: 'codex_cli_rs', source: 'vscode', cwd: managedRepo, tsIso }
+      )
+      // 6) codex_cli_rs + source: 'cli' in isolated workspace -> matched via workspace+agent fallback (sessionId: null)
+      const fallbackRepo = path.join(tmpRoot, 'projects', 'app-fallback')
+      fs.mkdirSync(fallbackRepo, { recursive: true })
+      writeCodexRollout(
+        path.join(homeDir, '.codex', 'sessions', '2026', '12', '03', 'rollout-rs-fb-ffffffff-6666-4666-8666-666666666666.jsonl'),
+        { sessionId: 'ffffffff-6666-4666-8666-666666666666', originator: 'codex_cli_rs', source: 'cli', cwd: fallbackRepo, tsIso }
+      )
+
+      const scanner = new TranscriptScanner({ homeDir, orcaAppDirs: [] })
+      const sessions = scanner.scan({ forceFullDiscovery: true, now })
+
+      // Both exact sessionId observation AND workspace+agent fallback (sessionId: null) MUST work on codex_cli_rs + source: 'cli'
+      const obsChanged = scanner.recordObservedOrcaAgents(
+        [
+          {
+            terminalId: 'term-rs-1',
+            sessionId: 'aaaaaaaa-1111-4111-8111-111111111111',
+            agent: 'codex',
+            title: 'codex',
+            state: 'working',
+            stateStartedAt: now - 40_000,
+            workspacePath: managedRepo
+          },
+          {
+            terminalId: 'term-rs-fb',
+            sessionId: null,
+            agent: 'codex',
+            title: 'codex',
+            state: 'working',
+            stateStartedAt: now - 40_000,
+            workspacePath: fallbackRepo
+          }
+        ],
+        now
+      )
+      assert.equal(obsChanged, true)
+
+      buildDashboardSnapshot(
+        sessions,
+        emptyJournal(),
+        new PricingEngine(),
+        {
+          focusedId: null,
+          focusedName: null,
+          focusedBranch: null,
+          focusedPath: null,
+          knownWorkspaces: [
+            { id: 'ws-app', project: 'app', name: 'main', path: managedRepo, branch: 'main' },
+            { id: 'ws-fb', project: 'app-fallback', name: 'main', path: fallbackRepo, branch: 'main' }
+          ],
+          liveAgents: [],
+          homeDir
+        },
+        now
+      )
+
+      const byId = new Map(sessions.map((s) => [s.sessionId, s.provenance]))
+      assert.deepEqual(byId.get('aaaaaaaa-1111-4111-8111-111111111111'), { bucket: 'orca', client: 'orca' })
+      assert.deepEqual(byId.get('ffffffff-6666-4666-8666-666666666666'), { bucket: 'orca', client: 'orca' })
+      assert.deepEqual(byId.get('bbbbbbbb-2222-4222-8222-222222222222'), { bucket: 'orca', client: 'orca' })
+      assert.deepEqual(byId.get('cccccccc-3333-4333-8333-333333333333'), {
+        bucket: 'external',
+        client: 'external-cli',
+        clientLabel: 'External CLI'
+      })
+      assert.deepEqual(byId.get('dddddddd-4444-4444-8444-444444444444'), {
+        bucket: 'cli',
+        client: 'cli',
+        clientLabel: 'CLI'
+      })
+      assert.deepEqual(byId.get('eeeeeeee-5555-4555-8555-555555555555'), {
+        bucket: 'external',
+        client: 'vscode',
+        clientLabel: 'VS Code'
+      })
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('R1-2 (I-3): external GUI opening an Orca/Orcabot worktree (including spawned subagents & 3-level reverse-ordered chains) stays external, and pollSingleLiveAgent loads >6h ancestors', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-r1-subagent-'))
+    try {
+      const homeDir = path.join(tmpRoot, 'home')
+      const botWorktree = path.join(homeDir, 'orca', 'workspaces', 'proj', 'bot-wt')
+      fs.mkdirSync(botWorktree, { recursive: true })
+      const now = Date.now()
+      const oldTs = now - 10 * 3600_000 // >6h ago!
+      const recentTs = now - 30_000
+
+      const makeTurn = (k: string, ts: number, model: string) => ({
+        turnKey: k,
+        timestampMs: ts,
+        input: 1000,
+        output: 200,
+        reasoning: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        total: 1200,
+        durationSec: 2,
+        tps: 100,
+        model,
+        explicitCostUsd: null
+      })
+
+      // 3-level Codex chain in REVERSE order (Grandchild C -> Subagent B -> Root A), all on Orcabot worktree!
+      const rootCodex = createEmptySessionState('codex-root', 'codex', path.join(homeDir, '.codex', 'sessions', 'root.jsonl'))
+      rootCodex.cwd = botWorktree
+      rootCodex.updatedAtMs = oldTs
+      rootCodex.createdAtMs = oldTs
+      rootCodex.provenanceSignals = { originator: 'Codex Desktop', source: 'vscode', sourceDirKind: 'codex-shared' }
+      rootCodex.turnsByKey.set('t1', makeTurn('t1', oldTs, 'gpt-5.4'))
+
+      // Child B has codex_cli_rs originator (non-empty!) and subagent source — must STILL inherit Codex App!
+      const childCodex = createEmptySessionState('codex-child', 'codex', path.join(homeDir, '.codex', 'sessions', 'child.jsonl'))
+      childCodex.isSubagent = true
+      childCodex.parentSessionId = 'codex-root'
+      childCodex.cwd = botWorktree
+      childCodex.updatedAtMs = recentTs - 10_000
+      childCodex.createdAtMs = recentTs - 10_000
+      childCodex.provenanceSignals = { originator: 'codex_cli_rs', source: 'subagent', sourceDirKind: 'codex-shared' }
+      childCodex.turnsByKey.set('t2', makeTurn('t2', recentTs - 10_000, 'gpt-5.4'))
+
+      const grandchildCodex = createEmptySessionState('codex-grandchild', 'codex', path.join(homeDir, '.codex', 'sessions', 'grandchild.jsonl'))
+      grandchildCodex.isSubagent = true
+      grandchildCodex.parentSessionId = 'codex-child'
+      grandchildCodex.cwd = botWorktree
+      grandchildCodex.updatedAtMs = recentTs
+      grandchildCodex.createdAtMs = recentTs
+      grandchildCodex.provenanceSignals = { originator: 'codex-tui', source: 'subagent', sourceDirKind: 'codex-shared' }
+      grandchildCodex.turnsByKey.set('t3', makeTurn('t3', recentTs, 'gpt-5.4'))
+
+      // Claude VS Code root + sidechain child opened on Orcabot worktree
+      const claudeVscRoot = createEmptySessionState('cl-vsc-root', 'claude', path.join(homeDir, '.claude', 'projects', 'p', 'root.jsonl'))
+      claudeVscRoot.cwd = botWorktree
+      claudeVscRoot.updatedAtMs = recentTs - 5_000
+      claudeVscRoot.createdAtMs = recentTs - 5_000
+      claudeVscRoot.provenanceSignals = { entrypoint: 'claude-vscode', sourceDirKind: 'claude-home' }
+      claudeVscRoot.turnsByKey.set('c1', makeTurn('c1', recentTs - 5_000, 'claude-sonnet-4-6'))
+
+      const claudeVscChild = createEmptySessionState('cl-vsc-child', 'claude', path.join(homeDir, '.claude', 'projects', 'p', 'subagents', 'agent-c1.jsonl'))
+      claudeVscChild.isSubagent = true
+      claudeVscChild.parentSessionId = 'cl-vsc-root'
+      claudeVscChild.cwd = botWorktree
+      claudeVscChild.updatedAtMs = recentTs
+      claudeVscChild.createdAtMs = recentTs
+      claudeVscChild.provenanceSignals = { entrypoint: 'cli', sourceDirKind: 'claude-home' }
+      claudeVscChild.turnsByKey.set('c2', makeTurn('c2', recentTs, 'claude-sonnet-4-6'))
+
+      // AGY IDE root + agy-cli child opened on Orcabot worktree
+      const agIdeRoot = createEmptySessionState('ag-ide-root', 'antigravity', path.join(homeDir, '.gemini', 'antigravity', 'brain', 'ag-ide-root', '.system_generated', 'logs', 'transcript.jsonl'))
+      agIdeRoot.cwd = botWorktree
+      agIdeRoot.updatedAtMs = recentTs - 5_000
+      agIdeRoot.createdAtMs = recentTs - 5_000
+      agIdeRoot.provenanceSignals = { sourceDirKind: 'agy-ide' }
+      agIdeRoot.turnsByKey.set('a1', makeTurn('a1', recentTs - 5_000, 'gemini-3-pro'))
+
+      const agIdeChild = createEmptySessionState('ag-ide-child', 'antigravity', path.join(homeDir, '.gemini', 'antigravity-cli', 'brain', 'ag-ide-child', '.system_generated', 'logs', 'transcript.jsonl'))
+      agIdeChild.isSubagent = true
+      agIdeChild.parentSessionId = 'ag-ide-root'
+      agIdeChild.cwd = botWorktree
+      agIdeChild.updatedAtMs = recentTs
+      agIdeChild.createdAtMs = recentTs
+      agIdeChild.provenanceSignals = { sourceDirKind: 'agy-cli' }
+      agIdeChild.turnsByKey.set('a2', makeTurn('a2', recentTs, 'gemini-3-pro'))
+
+      // Reverse array order: grandchild before child before root!
+      const rawSessions: SessionTranscriptState[] = [
+        grandchildCodex,
+        childCodex,
+        rootCodex,
+        claudeVscChild,
+        claudeVscRoot,
+        agIdeChild,
+        agIdeRoot
+      ]
+      const botMap = new Map<string, string | null>([[botWorktree, 'AlphaBot']])
+      const runtime: WorkspaceRuntimeContext = {
+        focusedId: null,
+        focusedName: null,
+        focusedBranch: null,
+        focusedPath: null,
+        knownWorkspaces: [{ id: 'ws-b', project: 'proj', name: 'bot-wt', path: botWorktree, branch: 'bot-wt' }],
+        liveAgents: [],
+        botByWorkspacePath: botMap,
+        homeDir
+      }
+
+      const pricing = new PricingEngine()
+      buildDashboardSnapshot(rawSessions, emptyJournal(), pricing, runtime, now)
+      assert.equal(rootCodex.provenance?.client, 'codex-app')
+      assert.equal(childCodex.provenance?.client, 'codex-app')
+      assert.equal(grandchildCodex.provenance?.client, 'codex-app')
+      assert.equal(claudeVscRoot.provenance?.client, 'vscode')
+      assert.equal(claudeVscChild.provenance?.client, 'vscode')
+      assert.equal(agIdeRoot.provenance?.client, 'agy-ide')
+      assert.equal(agIdeChild.provenance?.client, 'agy-ide')
+
+      // pollSingleLiveAgent for grandchild whose root was updated >6h ago must still resolve 'codex-app'!
+      const polled = pollSingleLiveAgent('codex:codex-grandchild', rawSessions, emptyJournal(), pricing, runtime, now)
+      assert.ok(polled)
+      assert.equal(polled.provenanceBucket, 'external')
+      assert.equal(polled.provenanceClient, 'codex-app')
+      assert.equal(polled.provenanceLabel, 'Codex App')
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('R1-3 (I-2): >=500 archived Orca files hydration + 920 KB cache budget preserves newest observedOrca entries without duplication', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-r1-v7lru-'))
+    try {
+      const homeDir = path.join(tmpRoot, 'home')
+      const now = Date.now()
+      const archivedTs = now - 5 * 86_400_000
+      const files: Record<string, unknown> = {}
+      for (let i = 0; i < 550; i++) {
+        files[`/archive/orca-arch-${i}.jsonl`] = {
+          sessionId: `arch-orca-${i}`,
+          agent: 'claude',
+          sizeBytes: 2048,
+          mtimeMs: archivedTs - i * 1000,
+          updatedAtMs: archivedTs - i * 1000,
+          latestModel: 'claude-sonnet-4-6',
+          orcaObs: 1,
+          turns: [{ k: 'd0', ts: archivedTs - i * 1000, in: 1000, out: 200, tot: 1200 }]
+        }
+      }
+      // Today's unarchived observed Orca keys (newest-first in v7 payload)
+      const todayObserved = ['claude:today-newest', 'codex:today-second', 'gemini:today-third']
+
+      const scanner1 = new TranscriptScanner({ homeDir, orcaAppDirs: [] })
+      scanner1.hydrateHistoricalCache({ files, observedOrca: todayObserved })
+
+      // Re-add one more live observation today so cache becomes dirty and flush under budget
+      scanner1.recordObservedOrcaAgents(
+        [
+          {
+            terminalId: 'term-live-new',
+            sessionId: 'today-brand-new',
+            agent: 'claude',
+            title: 'claude',
+            state: 'working',
+            stateStartedAt: now - 5000,
+            workspacePath: '/proj/a'
+          }
+        ],
+        now
+      )
+      const persisted = scanner1.consumeHistoricalCacheSnapshot(now)
+      assert.ok(persisted)
+      const totalBytes = Buffer.byteLength(JSON.stringify(persisted), 'utf8')
+      assert.ok(totalBytes <= MAX_HISTORICAL_CACHE_BYTES, `Expected <= 920 KiB, got ${totalBytes}`)
+      assert.ok(persisted.observedOrca, 'observedOrca must not be starved by archived files')
+      // Newest-first ordering preserved and today's keys were NOT evicted by 550 archived files!
+      assert.equal(persisted.observedOrca![0], 'claude:today-brand-new')
+      assert.ok(persisted.observedOrca!.includes('claude:today-newest'))
+      assert.ok(persisted.observedOrca!.includes('codex:today-second'))
+      assert.ok(persisted.observedOrca!.includes('gemini:today-third'))
+      // Archived files with orcaObs: 1 are NOT duplicated inside observedOrca
+      assert.equal(persisted.observedOrca!.includes('claude:arch-orca-0'), false)
+      assert.equal(persisted.files['/archive/orca-arch-0.jsonl']?.orcaObs, 1)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('R1-4 (I-4): recordObservedOrcaAgents ignores done terminals and pre-start external CLI sessions', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-r1-obs-guard-'))
+    try {
+      const homeDir = path.join(tmpRoot, 'home')
+      const repoDir = path.join(tmpRoot, 'proj')
+      fs.mkdirSync(repoDir, { recursive: true })
+      const now = Date.now()
+
+      // External CLI session modified 5 minutes ago (BEFORE the Orca terminal started 30s ago)
+      const preStartMs = now - 5 * 60_000
+      const fp = path.join(homeDir, '.claude', 'projects', 'p', 'ext-before-orca.jsonl')
+      writeClaudeTranscript(fp, {
+        sessionId: 'ext-before-orca',
+        cwd: repoDir,
+        entrypoint: 'cli',
+        tsStartIso: new Date(preStartMs - 10_000).toISOString(),
+        tsEndIso: new Date(preStartMs).toISOString()
+      })
+      fs.utimesSync(fp, new Date(preStartMs), new Date(preStartMs))
+
+      const scanner = new TranscriptScanner({ homeDir, orcaAppDirs: [] })
+      const sessions = scanner.scan({ forceFullDiscovery: true, now })
+      assert.equal(sessions.length, 1)
+
+      // 1) A `done` terminal without sessionId must NOT stamp workspace sessions as orcaObserved
+      const doneChanged = scanner.recordObservedOrcaAgents(
+        [
+          {
+            terminalId: 'term-done',
+            sessionId: null,
+            agent: 'claude',
+            title: 'claude',
+            state: 'done',
+            stateStartedAt: preStartMs - 5_000,
+            workspacePath: repoDir
+          }
+        ],
+        now
+      )
+      assert.equal(doneChanged, false)
+      assert.equal(sessions[0].orcaObserved, undefined)
+
+      // 2) An active terminal started AFTER the external CLI session finished must NOT stamp it
+      const preStartChanged = scanner.recordObservedOrcaAgents(
+        [
+          {
+            terminalId: 'term-new',
+            sessionId: null,
+            agent: 'claude',
+            title: 'claude',
+            state: 'working',
+            stateStartedAt: now - 30_000,
+            workspacePath: repoDir
+          }
+        ],
+        now
+      )
+      assert.equal(preStartChanged, false)
+      assert.equal(sessions[0].orcaObserved, undefined)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('R1-5 (I-5 & I-7): non-hardlink duplicate dedupe merges orcaObserved & provenanceSignals; parser hygiene & Gemini re-read preservation', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-r1-dedupe-'))
+    try {
+      const homeDir = path.join(tmpRoot, 'home')
+      const repoDir = path.join(tmpRoot, 'proj')
+      fs.mkdirSync(repoDir, { recursive: true })
+      const now = Date.now()
+
+      // Winning copy (more tokens) lacks orcaObserved; losing copy has orcaObserved: true
+      const winner = createEmptySessionState('dup-sess', 'claude', path.join(homeDir, '.claude', 'projects', 'p', 'a.jsonl'))
+      winner.cwd = repoDir
+      winner.updatedAtMs = now - 10_000
+      winner.createdAtMs = now - 20_000
+      winner.lastSizeBytes = 4096
+      winner.provenanceSignals = { entrypoint: 'cli', sourceDirKind: 'claude-home' }
+      winner.turnsByKey.set('t1', {
+        turnKey: 't1', timestampMs: now - 10_000, input: 4000, output: 1000, reasoning: 0,
+        cacheRead: 0, cacheWrite: 0, total: 5000, durationSec: 2, tps: 500, model: 'claude-sonnet-4-6', explicitCostUsd: null
+      })
+
+      const loser = createEmptySessionState('dup-sess', 'claude', path.join(homeDir, '.claude', 'projects', 'p', 'b.jsonl'))
+      loser.cwd = repoDir
+      loser.updatedAtMs = now - 15_000
+      loser.createdAtMs = now - 20_000
+      loser.lastSizeBytes = 1024
+      loser.orcaObserved = true
+      loser.provenanceSignals = { orcaMarker: true, sourceDirKind: 'claude-home' }
+      loser.turnsByKey.set('t1', {
+        turnKey: 't1', timestampMs: now - 15_000, input: 1000, output: 200, reasoning: 0,
+        cacheRead: 0, cacheWrite: 0, total: 1200, durationSec: 2, tps: 100, model: 'claude-sonnet-4-6', explicitCostUsd: null
+      })
+
+      const snap = buildDashboardSnapshot(
+        [winner, loser],
+        emptyJournal(),
+        new PricingEngine(),
+        {
+          focusedId: null, focusedName: null, focusedBranch: null, focusedPath: null,
+          knownWorkspaces: [{ id: 'ws-1', project: 'proj', name: 'main', path: repoDir, branch: 'main' }],
+          liveAgents: [],
+          homeDir
+        },
+        now
+      )
+      assert.equal(snap.periods.all.day.provenance?.orca.tokens, 5000)
+      assert.equal(snap.periods.all.day.provenance?.cli.tokens, 0)
+      // Raw winner state was not mutated for orcaObserved
+      assert.equal(winner.orcaObserved, undefined)
+
+      // I-7: cleanProvenanceToken strips control chars and caps to 128
+      assert.equal(cleanProvenanceToken('  Bad\x00\x1f  Name\nHere  '), 'Bad Name Here')
+      assert.equal(cleanProvenanceToken('x'.repeat(200))?.length, 128)
+      // I-7: bare 'Orca handoff' phrase no longer triggers hasOrcaPromptMarker
+      assert.equal(hasOrcaPromptMarker('We discussed Orca handoff design in our notes'), false)
+      assert.equal(hasOrcaPromptMarker('<orca_handoff>payload</orca_handoff>'), true)
+      // I-7: Windows case-insensitive inferSourceDirKind
+      assert.equal(
+        inferSourceDirKind(
+          'antigravity',
+          'C:\\Users\\Alice\\AppData\\Roaming\\Orca\\antigravity-chat\\antigravity-acp\\brain\\conv1\\transcript.jsonl',
+          'C:\\Users\\Alice',
+          ['c:\\users\\alice\\appdata\\roaming\\orca']
+        ),
+        'orca-managed'
+      )
+      assert.equal(
+        inferSourceDirKind(
+          'antigravity',
+          'C:\\Users\\Alice\\.gemini\\antigravity\\brain\\conv2\\transcript.jsonl',
+          'c:\\users\\alice',
+          []
+        ),
+        'agy-ide'
+      )
+
+      // I-7: Gemini JSON re-read preserves existing.orcaObserved even if not in observedOrcaSessionKeys
+      const gemPath = path.join(homeDir, '.gemini', 'tmp', 'proj1', 'chats', 'session-gem-reread.json')
+      writeGeminiSession(gemPath, {
+        sessionId: 'gem-reread',
+        cwd: repoDir,
+        tsStartIso: new Date(now - 30_000).toISOString(),
+        tsEndIso: new Date(now - 20_000).toISOString(),
+        inputTokens: 1000,
+        outputTokens: 200
+      })
+      const scanner = new TranscriptScanner({ homeDir, orcaAppDirs: [] })
+      let gemSessions = scanner.scan({ forceFullDiscovery: true, now })
+      assert.equal(gemSessions.length, 1)
+      gemSessions[0].orcaObserved = true // simulated hydrated archived flag not in observedOrcaSessionKeys
+      writeGeminiSession(gemPath, {
+        sessionId: 'gem-reread',
+        cwd: repoDir,
+        tsStartIso: new Date(now - 30_000).toISOString(),
+        tsEndIso: new Date(now - 5_000).toISOString(),
+        inputTokens: 2000,
+        outputTokens: 500
+      })
+      gemSessions = scanner.scan({ forceFullDiscovery: true, now: now + 5_000 })
+      assert.equal(gemSessions[0].orcaObserved, true)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('R1-6 (I-6, I-8, I-10): pure Orca omits periodsBySource & hides Stats filter strip; clients capped with 100% conservation; tooltip vs inline % parity; source-filter focus anchor', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-r1-ui-'))
+    try {
+      const homeDir = path.join(tmpRoot, 'home')
+      const repoDir = path.join(tmpRoot, 'proj')
+      fs.mkdirSync(repoDir, { recursive: true })
+      const now = Date.now()
+      const tsIso = new Date(now - 30_000).toISOString()
+
+      // 1) Pure Orca snapshot omits periodsBySource & hides Stats source filter strip when sourceFilter === 'all'
+      writeCodexRollout(
+        path.join(homeDir, '.codex', 'sessions', '2026', '12', '03', 'rollout-o-11111111-1111-4111-8111-111111111111.jsonl'),
+        { sessionId: '11111111-1111-4111-8111-111111111111', originator: 'orca_desktop', source: 'vscode', cwd: repoDir, tsIso }
+      )
+      const scannerPure = new TranscriptScanner({ homeDir, orcaAppDirs: [] })
+      const pureSessions = scannerPure.scan({ forceFullDiscovery: true, now })
+      const pureSnap = buildDashboardSnapshot(
+        pureSessions,
+        emptyJournal(),
+        new PricingEngine(),
+        {
+          focusedId: 'ws-1', focusedProject: 'proj', focusedName: 'main', focusedBranch: 'main', focusedPath: repoDir,
+          knownWorkspaces: [{ id: 'ws-1', project: 'proj', name: 'main', path: repoDir, branch: 'main' }],
+          liveAgents: [],
+          homeDir
+        },
+        now
+      )
+      assert.equal(pureSnap.periodsBySource, undefined)
+      const pureHtml = renderDashboardShellHtml({
+        snap: pureSnap, tab: 'day', scope: 'all', locale: 'en', statsBreakdown: 'model', sourceFilter: 'all', nowMs: now
+      })
+      assert.equal(pureHtml.includes('data-source-filter='), false)
+
+      // 2) >8 external clients capped to 8 + 'Other' with strict 100% conservation
+      const manySessions: SessionTranscriptState[] = []
+      for (let i = 0; i < 11; i++) {
+        const st = createEmptySessionState(`ext-client-${i}`, 'codex', path.join(homeDir, '.codex', 'sessions', `c-${i}.jsonl`))
+        st.cwd = repoDir
+        st.updatedAtMs = now - 20_000
+        st.createdAtMs = now - 30_000
+        st.provenanceSignals = { originator: `CustomIDE-${i}`, source: 'ide', sourceDirKind: 'codex-shared' }
+        st.turnsByKey.set(`t-${i}`, {
+          turnKey: `t-${i}`,
+          timestampMs: now - 20_000,
+          input: 1000 * (i + 1),
+          output: 200 * (i + 1),
+          reasoning: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          total: 1200 * (i + 1),
+          durationSec: 2,
+          tps: 100,
+          model: 'gpt-5.4',
+          explicitCostUsd: null
+        })
+        manySessions.push(st)
+      }
+      const cappedSnap = buildDashboardSnapshot(
+        manySessions,
+        emptyJournal(),
+        new PricingEngine(),
+        {
+          focusedId: null, focusedName: null, focusedBranch: null, focusedPath: null,
+          knownWorkspaces: [],
+          liveAgents: [],
+          homeDir
+        },
+        now
+      )
+      const cappedProv = cappedSnap.periods.all.day.provenance!
+      assert.equal(cappedProv.clients?.length, 9, 'Expected top 8 clients + 1 merged Other entry')
+      assert.equal(cappedProv.clients?.[8]?.label, 'Other')
+      assertPeriodConservation('capped.day', cappedSnap.periods.all.day)
+
+      // 3) Tooltip vs inline largest-remainder % parity (3 equal thirds -> 34/33/33 in BOTH inline and tooltip)
+      const equalSessions: SessionTranscriptState[] = [
+        (() => {
+          const s = createEmptySessionState('eq-orca', 'codex', path.join(homeDir, '.codex', 'sessions', 'eq1.jsonl'))
+          s.cwd = repoDir; s.updatedAtMs = now - 10_000; s.createdAtMs = now - 10_000
+          s.provenanceSignals = { originator: 'orca_desktop', source: 'vscode', sourceDirKind: 'codex-shared' }
+          s.turnsByKey.set('t', { turnKey: 't', timestampMs: now - 10_000, input: 1000, output: 1000, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 2000, durationSec: 2, tps: 500, model: 'gpt-5.4', explicitCostUsd: 1.0 })
+          return s
+        })(),
+        (() => {
+          const s = createEmptySessionState('eq-ext', 'codex', path.join(homeDir, '.codex', 'sessions', 'eq2.jsonl'))
+          s.cwd = repoDir; s.updatedAtMs = now - 10_000; s.createdAtMs = now - 10_000
+          s.provenanceSignals = { originator: 'Codex Desktop', source: 'vscode', sourceDirKind: 'codex-shared' }
+          s.turnsByKey.set('t', { turnKey: 't', timestampMs: now - 10_000, input: 1000, output: 1000, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 2000, durationSec: 2, tps: 500, model: 'gpt-5.4', explicitCostUsd: 1.0 })
+          return s
+        })(),
+        (() => {
+          const s = createEmptySessionState('eq-cli', 'codex', path.join(homeDir, '.codex', 'sessions', 'eq3.jsonl'))
+          s.cwd = repoDir; s.updatedAtMs = now - 10_000; s.createdAtMs = now - 10_000
+          s.provenanceSignals = { originator: 'codex_cli_rs', source: 'cli', sourceDirKind: 'codex-shared' }
+          s.turnsByKey.set('t', { turnKey: 't', timestampMs: now - 10_000, input: 1000, output: 1000, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 2000, durationSec: 2, tps: 500, model: 'gpt-5.4', explicitCostUsd: 1.0 })
+          return s
+        })()
+      ]
+      const eqSnap = buildDashboardSnapshot(
+        equalSessions,
+        emptyJournal(),
+        new PricingEngine(),
+        {
+          focusedId: null, focusedName: null, focusedBranch: null, focusedPath: null,
+          knownWorkspaces: [{ id: 'ws-1', project: 'proj', name: 'main', path: repoDir, branch: 'main' }],
+          liveAgents: [],
+          homeDir
+        },
+        now
+      )
+      const eqHtml = renderDashboardShellHtml({
+        snap: eqSnap, tab: 'day', scope: 'all', locale: 'en', statsBreakdown: 'model', sourceFilter: 'all', nowMs: now
+      })
+      const tooltipMatch = eqHtml.match(/class="tp-agent-row" title="([^"]+)"/)
+      assert.ok(tooltipMatch, 'Expected row tooltip')
+      const tipPcts = Array.from(tooltipMatch[1].matchAll(/:\s*(\d+)%/g)).map((m) => Number(m[1]))
+      assert.equal(tipPcts.reduce((a, b) => a + b, 0), 100, `Tooltip percentages must sum to 100, got ${tipPcts.join(',')}`)
+      const inlineMatch = eqHtml.match(/data-provenance-subline="1">([\s\S]*?)<\/div>/)
+      assert.ok(inlineMatch)
+      const inlinePcts = Array.from(inlineMatch[1].matchAll(/(\d+)%/g)).map((m) => Number(m[1]))
+      assert.equal(inlinePcts.reduce((a, b) => a + b, 0), 100)
+      assert.deepEqual([...tipPcts].sort(), [...inlinePcts].sort())
+
+      // 4) I-8: captureFocusAnchor / restoreFocusAnchor for [data-source-filter]
+      let focused = false
+      const fakeBtn = {
+        dataset: { sourceFilter: 'external' },
+        closest: (sel: string) => (sel === '[data-source-filter]' ? fakeBtn : null),
+        focus: () => { focused = true }
+      } as unknown as HTMLElement
+      const fakeRoot = {
+        contains: (el: Element | null) => el === fakeBtn,
+        querySelectorAll: (sel: string) => (sel === '[data-source-filter]' ? [fakeBtn] : [])
+      } as unknown as HTMLElement
+      const anchor = captureFocusAnchor(fakeRoot, fakeBtn)
+      assert.deepEqual(anchor, { kind: 'source-filter', sourceFilter: 'external' })
+      const restored = restoreFocusAnchor(fakeRoot, anchor)
+      assert.equal(restored, fakeBtn)
+      assert.equal(focused, true)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
     }
   })
 })

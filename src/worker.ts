@@ -27,7 +27,11 @@ import type { SessionTranscriptState } from './parsers'
 import { PRICING_STORAGE_KEY, PricingEngine } from './pricing'
 import type { AgentKind, DashboardSnapshot, QuotasSnapshot, ScopeMode, ViewTab } from './protocol'
 import { QUOTAS_STORAGE_KEY, QuotaEngine } from './quotas'
-import { HISTORICAL_CACHE_STORAGE_KEY, TranscriptScanner } from './scanner'
+import {
+  HISTORICAL_CACHE_STORAGE_KEY,
+  LEGACY_HISTORICAL_CACHE_STORAGE_KEY,
+  TranscriptScanner
+} from './scanner'
 
 const LOCALE_STORAGE_KEY = 'lastLocale.v1'
 const VALID_TABS: readonly ViewTab[] = ['live', 'sessions', 'day', 'week', 'month', 'quotas']
@@ -651,6 +655,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   let histPersistChain: Promise<void> = Promise.resolve()
+  let cleanedLegacyHistCache = false
   function flushHistoricalCache(force = false, allowWhenStopped = false): Promise<void> {
     const write = histPersistChain.then(async () => {
       if (stopped && !allowWhenStopped) return
@@ -665,6 +670,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           HISTORICAL_CACHE_STORAGE_KEY,
           dirtyHist as unknown as import('orca/worker').JsonValue
         )
+        if (!cleanedLegacyHistCache) {
+          cleanedLegacyHistCache = true
+          void orca.storage.delete(LEGACY_HISTORICAL_CACHE_STORAGE_KEY).catch(() => {
+            // Ignore missing legacy v6 cache key or transient delete failure
+          })
+        }
       } catch {
         // Preserve dirty state so a transient storage write failure retries on the next flush
         scanner.markHistoricalCacheDirty()

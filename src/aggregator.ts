@@ -7,7 +7,12 @@ import {
   type JournalIndex
 } from './journal'
 import { isUncPath, resolveBotEntryForPath } from './orca-cli'
-import type { ParsedTurnUsage, SessionTranscriptState, SpawnedSubagentMeta } from './parsers'
+import type {
+  ParsedTurnUsage,
+  SessionProvenanceSignals,
+  SessionTranscriptState,
+  SpawnedSubagentMeta
+} from './parsers'
 import { type PricingEngine, providerLabelForAgent } from './pricing'
 import type {
   AgentKind,
@@ -290,6 +295,16 @@ function isInRegisteredWorkspace(
   return false
 }
 
+function isExplicitExternalGuiProvenance(prov: ResolvedProvenance | undefined): boolean {
+  if (!prov || prov.bucket !== 'external') return false
+  return (
+    prov.client === 'codex-app' ||
+    prov.client === 'vscode' ||
+    prov.client === 'agy-ide' ||
+    prov.client === 'external-other'
+  )
+}
+
 export function resolveSessionProvenance(params: {
   state: SessionTranscriptState
   workspacePath: string | null
@@ -314,6 +329,8 @@ export function resolveSessionProvenance(params: {
   const homeNorm = normalizeFsPath(effectiveHome)
   const signals = state.provenanceSignals
   const isOrcaObserved = Boolean(state.orcaObserved || liveAgent?.terminalId)
+  const hasDirectOrcaSignal = isOrcaObserved || Boolean(signals?.orcaMarker)
+  const parentIsExternalGui = isExplicitExternalGuiProvenance(parentProvenance)
 
   if (state.agent === 'codex') {
     const orig = signals?.originator?.trim() || ''
@@ -330,11 +347,7 @@ export function resolveSessionProvenance(params: {
     ) {
       return { bucket: 'external', client: 'codex-app', label: 'Codex App' }
     }
-    if (
-      origLower === 'codex_cli_rs' ||
-      origLower === 'codex_vscode' ||
-      origLower.includes('vscode')
-    ) {
+    if (origLower === 'codex_vscode' || origLower.includes('vscode')) {
       return { bucket: 'external', client: 'vscode', label: 'VS Code' }
     }
 
@@ -344,6 +357,7 @@ export function resolveSessionProvenance(params: {
       origLower === 'codex_tui' ||
       origLower === 'codex_exec' ||
       origLower === 'codex-exec' ||
+      origLower === 'codex_cli_rs' ||
       origLower === 'codex'
     if (!isCliOriginator) {
       return {
@@ -357,17 +371,20 @@ export function resolveSessionProvenance(params: {
       return { bucket: 'external', client: 'vscode', label: 'VS Code' }
     }
 
-    if (!orig && parentProvenance) {
+    if (hasDirectOrcaSignal) {
+      return { bucket: 'orca', client: 'orca', label: 'Orca' }
+    }
+    if (parentIsExternalGui && parentProvenance) {
       return parentProvenance
     }
-
-    if (
-      isOrcaObserved ||
-      botName != null ||
-      isOrcaExclusiveWorkspacePath(workspacePath, homeNorm) ||
-      signals?.orcaMarker
-    ) {
+    if (botName != null || isOrcaExclusiveWorkspacePath(workspacePath, homeNorm)) {
       return { bucket: 'orca', client: 'orca', label: 'Orca' }
+    }
+    if (
+      parentProvenance &&
+      (parentProvenance.bucket === 'orca' || parentProvenance.bucket === 'external')
+    ) {
+      return parentProvenance
     }
     if (
       workspacePath &&
@@ -391,12 +408,13 @@ export function resolveSessionProvenance(params: {
     if (dirKind === 'agy-ide') {
       return { bucket: 'external', client: 'agy-ide', label: 'AGY IDE' }
     }
-    if (
-      isOrcaObserved ||
-      botName != null ||
-      isOrcaExclusiveWorkspacePath(workspacePath, homeNorm) ||
-      signals?.orcaMarker
-    ) {
+    if (hasDirectOrcaSignal) {
+      return { bucket: 'orca', client: 'orca', label: 'Orca' }
+    }
+    if (parentIsExternalGui && parentProvenance) {
+      return parentProvenance
+    }
+    if (botName != null || isOrcaExclusiveWorkspacePath(workspacePath, homeNorm)) {
       return { bucket: 'orca', client: 'orca', label: 'Orca' }
     }
     if (
@@ -428,12 +446,13 @@ export function resolveSessionProvenance(params: {
         label: sanitizeClientLabel(ep) || 'External'
       }
     }
-    if (
-      isOrcaObserved ||
-      botName != null ||
-      isOrcaExclusiveWorkspacePath(workspacePath, homeNorm) ||
-      signals?.orcaMarker
-    ) {
+    if (hasDirectOrcaSignal) {
+      return { bucket: 'orca', client: 'orca', label: 'Orca' }
+    }
+    if (parentIsExternalGui && parentProvenance) {
+      return parentProvenance
+    }
+    if (botName != null || isOrcaExclusiveWorkspacePath(workspacePath, homeNorm)) {
       return { bucket: 'orca', client: 'orca', label: 'Orca' }
     }
     if (
@@ -453,13 +472,20 @@ export function resolveSessionProvenance(params: {
   }
 
   // Gemini CLI
-  if (
-    isOrcaObserved ||
-    botName != null ||
-    isOrcaExclusiveWorkspacePath(workspacePath, homeNorm) ||
-    signals?.orcaMarker
-  ) {
+  if (hasDirectOrcaSignal) {
     return { bucket: 'orca', client: 'orca', label: 'Orca' }
+  }
+  if (parentIsExternalGui && parentProvenance) {
+    return parentProvenance
+  }
+  if (botName != null || isOrcaExclusiveWorkspacePath(workspacePath, homeNorm)) {
+    return { bucket: 'orca', client: 'orca', label: 'Orca' }
+  }
+  if (
+    parentProvenance &&
+    (parentProvenance.bucket === 'orca' || parentProvenance.bucket === 'external')
+  ) {
+    return parentProvenance
   }
   if (
     workspacePath &&
@@ -536,6 +562,8 @@ export function emptyProvenanceSummary(): ProvenanceSummary {
   }
 }
 
+const MAX_PROVENANCE_CLIENTS = 8
+
 function finalizeProvenanceSummary(
   acc: ProvenanceAccumulator,
   expectedTotalCostUsd: number
@@ -560,8 +588,12 @@ function finalizeProvenanceSummary(
     }
   }
 
-  const clients: ProvenanceClientBreakdownEntry[] = Array.from(acc.clients.values())
+  const sortedRaw = Array.from(acc.clients.values())
     .filter((c) => c.tokens > 0)
+    .sort((a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens || a.label.localeCompare(b.label))
+
+  const clients: ProvenanceClientBreakdownEntry[] = sortedRaw
+    .slice(0, MAX_PROVENANCE_CLIENTS)
     .map((c) => ({
       client: c.client,
       bucket: c.bucket,
@@ -570,7 +602,26 @@ function finalizeProvenanceSummary(
       costUsd: +c.costUsd.toFixed(6),
       sessionCount: c.sessionIds.size
     }))
-    .sort((a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens || a.label.localeCompare(b.label))
+
+  if (sortedRaw.length > MAX_PROVENANCE_CLIENTS) {
+    const remainder = sortedRaw.slice(MAX_PROVENANCE_CLIENTS)
+    let remTokens = 0
+    let remCost = 0
+    const remSessions = new Set<string>()
+    for (const r of remainder) {
+      remTokens += r.tokens
+      remCost += r.costUsd
+      for (const sid of r.sessionIds) remSessions.add(sid)
+    }
+    clients.push({
+      client: 'external-other',
+      bucket: remainder[0].bucket,
+      label: 'Other',
+      tokens: remTokens,
+      costUsd: +remCost.toFixed(6),
+      sessionCount: remSessions.size
+    })
+  }
 
   if (clients.length > 0) {
     const clientCostSum = clients.reduce((sum, c) => sum + c.costUsd, 0)
@@ -600,8 +651,34 @@ function finalizeProvenanceSummary(
   }
 }
 
+function mergeProvenanceSignals(
+  primary: SessionProvenanceSignals | undefined,
+  secondary: SessionProvenanceSignals | undefined
+): SessionProvenanceSignals | undefined {
+  if (!primary && !secondary) return undefined
+  const merged: SessionProvenanceSignals = {}
+  const orig = primary?.originator || secondary?.originator
+  if (orig) merged.originator = orig
+  const src = primary?.source || secondary?.source
+  if (src) merged.source = src
+  const ep = primary?.entrypoint || secondary?.entrypoint
+  if (ep) merged.entrypoint = ep
+  const ps = primary?.promptSource || secondary?.promptSource
+  if (ps) merged.promptSource = ps
+  const to = primary?.turnOrigin || secondary?.turnOrigin
+  if (to) merged.turnOrigin = to
+  if (primary?.orcaMarker || secondary?.orcaMarker) merged.orcaMarker = true
+  const primaryDir = primary?.sourceDirKind && primary.sourceDirKind !== 'unknown' ? primary.sourceDirKind : undefined
+  const secondaryDir = secondary?.sourceDirKind && secondary.sourceDirKind !== 'unknown' ? secondary.sourceDirKind : undefined
+  const dirKind = primaryDir ?? secondaryDir ?? primary?.sourceDirKind ?? secondary?.sourceDirKind
+  if (dirKind) merged.sourceDirKind = dirKind
+  return Object.keys(merged).length > 0 ? merged : undefined
+}
+
 interface EnrichedSession {
   state: SessionTranscriptState
+  mergedOrcaObserved?: boolean
+  mergedProvenanceSignals?: SessionProvenanceSignals
   isSubagent: boolean
   title: string
   projectName: string | null
@@ -899,13 +976,21 @@ function enrichSessions(
     for (const t of st.turnsByKey.values()) total += t.total
     return total
   }
-  const dedupedStates = new Map<string, { state: SessionTranscriptState; totalTokens: number }>()
+  const dedupedStates = new Map<
+    string,
+    {
+      state: SessionTranscriptState
+      totalTokens: number
+      mergedOrcaObserved: boolean
+      mergedSignals: SessionProvenanceSignals | undefined
+    }
+  >()
   for (const st of sessions) {
     if (st.isInternalHelper) continue
     const key = `${st.agent}:${st.sessionId}`
     const totalTokens = sessionTokenTotal(st)
     const prev = dedupedStates.get(key)
-    if (
+    const stWins =
       !prev ||
       totalTokens > prev.totalTokens ||
       (totalTokens === prev.totalTokens &&
@@ -913,14 +998,30 @@ function enrichSessions(
           (st.lastSizeBytes === prev.state.lastSizeBytes &&
             (st.turnsByKey.size > prev.state.turnsByKey.size ||
               (st.turnsByKey.size === prev.state.turnsByKey.size && st.updatedAtMs > prev.state.updatedAtMs)))))
-    ) {
-      dedupedStates.set(key, { state: st, totalTokens })
+
+    if (!prev) {
+      dedupedStates.set(key, {
+        state: st,
+        totalTokens,
+        mergedOrcaObserved: Boolean(st.orcaObserved),
+        mergedSignals: st.provenanceSignals ? { ...st.provenanceSignals } : undefined
+      })
+    } else if (stWins) {
+      dedupedStates.set(key, {
+        state: st,
+        totalTokens,
+        mergedOrcaObserved: Boolean(st.orcaObserved || prev.mergedOrcaObserved),
+        mergedSignals: mergeProvenanceSignals(st.provenanceSignals, prev.mergedSignals)
+      })
+    } else {
+      prev.mergedOrcaObserved = Boolean(prev.mergedOrcaObserved || st.orcaObserved)
+      prev.mergedSignals = mergeProvenanceSignals(prev.mergedSignals, st.provenanceSignals)
     }
   }
 
   const out: EnrichedSession[] = []
 
-  for (const { state: st } of dedupedStates.values()) {
+  for (const { state: st, mergedOrcaObserved, mergedSignals } of dedupedStates.values()) {
     const jMeta = sessionMetadata(journal, st)
     const liveAgent = liveBySessionKey.get(`${st.agent}:${st.sessionId}`)
     const workspacePath = liveAgent?.workspacePath || jMeta?.workspacePath || st.cwd || null
@@ -972,6 +1073,8 @@ function enrichSessions(
 
     out.push({
       state: st,
+      mergedOrcaObserved,
+      mergedProvenanceSignals: mergedSignals,
       isSubagent,
       title,
       projectName,
@@ -988,7 +1091,7 @@ function enrichSessions(
     })
   }
 
-  // Resolve botName (with parent inheritance) and honest 3-state provenance (parents before subagents)
+  // Resolve botName (with parent inheritance) and honest 3-state provenance (memoized recursion with cycle guard)
   const botLookup = buildSessionBotLookup(out, runtimeContext?.liveAgents ?? [])
   for (const s of out) {
     const sKey = `${s.state.agent}:${s.state.sessionId}`
@@ -1002,12 +1105,40 @@ function enrichSessions(
     )
   }
 
+  const sessionByKey = new Map<string, EnrichedSession>(
+    out.map((s) => [`${s.state.agent}:${s.state.sessionId}`, s])
+  )
   const provenanceByKey = new Map<string, ResolvedProvenance>()
-  const resolveAndStore = (s: EnrichedSession, parentProv?: ResolvedProvenance): void => {
+  const visiting = new Set<string>()
+  const resolveRecursive = (s: EnrichedSession): ResolvedProvenance => {
     const sKey = `${s.state.agent}:${s.state.sessionId}`
+    const cached = provenanceByKey.get(sKey)
+    if (cached) return cached
+
+    visiting.add(sKey)
+    let parentProv: ResolvedProvenance | undefined
+    const pKey = parentSessionKey(s.state.agent, s.state.parentSessionId)
+    if (pKey && !visiting.has(pKey)) {
+      const parentSession = sessionByKey.get(pKey)
+      if (parentSession) {
+        parentProv = resolveRecursive(parentSession)
+      }
+    }
+    visiting.delete(sKey)
+
     const liveAgent = liveBySessionKey.get(sKey)
+    const stateOverlay: SessionTranscriptState =
+      s.mergedOrcaObserved !== Boolean(s.state.orcaObserved) ||
+      s.mergedProvenanceSignals !== s.state.provenanceSignals
+        ? {
+            ...s.state,
+            orcaObserved: s.mergedOrcaObserved,
+            provenanceSignals: s.mergedProvenanceSignals
+          }
+        : s.state
+
     const resolved = resolveSessionProvenance({
-      state: s.state,
+      state: stateOverlay,
       workspacePath: s.workspacePath,
       botName: s.botName,
       liveAgent,
@@ -1023,18 +1154,11 @@ function enrichSessions(
       ...(resolved.bucket === 'orca' ? {} : { clientLabel: resolved.label })
     }
     provenanceByKey.set(sKey, resolved)
+    return resolved
   }
 
-  // Pass 1: root sessions
   for (const s of out) {
-    if (!s.isSubagent) resolveAndStore(s)
-  }
-  // Pass 2: subagents (inheriting parent provenance when child lacks explicit originator)
-  for (const s of out) {
-    if (!s.isSubagent) continue
-    const pKey = parentSessionKey(s.state.agent, s.state.parentSessionId)
-    const parentProv = pKey ? provenanceByKey.get(pKey) : undefined
-    resolveAndStore(s, parentProv)
+    resolveRecursive(s)
   }
 
   return out
@@ -1097,7 +1221,8 @@ function aggregatePeriod(
   prevEndMs: number,
   pricing: PricingEngine,
   agents: readonly AgentKind[] = ALL_AGENTS,
-  omitZeroAgents = false
+  omitZeroAgents = false,
+  includeProvenance = true
 ): PeriodSummary {
   if (buckets.length === 0) {
     return {
@@ -1109,7 +1234,7 @@ function aggregatePeriod(
       byAgent: [],
       byModel: [],
       byProject: [],
-      provenance: emptyProvenanceSummary()
+      ...(includeProvenance ? { provenance: emptyProvenanceSummary() } : {})
     }
   }
 
@@ -1268,7 +1393,9 @@ function aggregatePeriod(
         tokens: sub.tokens,
         tps: sub.tps,
         topModel: sub.topModel,
-        provenance: finalizeProvenanceSummary(perAgentProv[agent], sub.tokens.costUsd)
+        ...(includeProvenance
+          ? { provenance: finalizeProvenanceSummary(perAgentProv[agent], sub.tokens.costUsd) }
+          : {})
       }
     })
     .filter((row) => !omitZeroAgents || row.tokens.total > 0)
@@ -1286,7 +1413,9 @@ function aggregatePeriod(
         sharePercent,
         tokens: sub.tokens,
         tps: sub.tps,
-        provenance: finalizeProvenanceSummary(entry.prov, sub.tokens.costUsd)
+        ...(includeProvenance
+          ? { provenance: finalizeProvenanceSummary(entry.prov, sub.tokens.costUsd) }
+          : {})
       }
     })
     .filter((row) => row.tokens.total > 0)
@@ -1303,7 +1432,9 @@ function aggregatePeriod(
         sharePercent,
         tokens: entry.tokens,
         sessionCount: entry.sessionIds.size,
-        provenance: finalizeProvenanceSummary(entry.prov, entry.tokens.costUsd)
+        ...(includeProvenance
+          ? { provenance: finalizeProvenanceSummary(entry.prov, entry.tokens.costUsd) }
+          : {})
       }
     })
     .filter((row) => row.tokens.total > 0)
@@ -1327,7 +1458,9 @@ function aggregatePeriod(
     byAgent,
     byModel,
     byProject,
-    provenance: finalizeProvenanceSummary(periodProv, totalTokens.costUsd)
+    ...(includeProvenance
+      ? { provenance: finalizeProvenanceSummary(periodProv, totalTokens.costUsd) }
+      : {})
   }
 }
 
@@ -1508,7 +1641,11 @@ export function buildDashboardSnapshot(
   const todayStart = startOfLocalDay(now).getTime()
   const yesterdayStart = todayStart - 86_400_000
 
-  const buildScopePeriods = (scopeSessions: EnrichedSession[], omitZeroAgents = false) => {
+  const buildScopePeriods = (
+    scopeSessions: EnrichedSession[],
+    omitZeroAgents = false,
+    includeProvenance = true
+  ) => {
     const dayBuckets = buildDayBuckets(now)
     const weekBuckets = buildMultiDayBuckets(now, 7)
     const monthBuckets = buildMultiDayBuckets(now, 30)
@@ -1524,7 +1661,8 @@ export function buildDashboardSnapshot(
         todayStart,
         pricing,
         enabledAgents,
-        omitZeroAgents
+        omitZeroAgents,
+        includeProvenance
       ),
       week: aggregatePeriod(
         scopeSessions,
@@ -1533,7 +1671,8 @@ export function buildDashboardSnapshot(
         weekStart,
         pricing,
         enabledAgents,
-        omitZeroAgents
+        omitZeroAgents,
+        includeProvenance
       ),
       month: aggregatePeriod(
         scopeSessions,
@@ -1542,7 +1681,8 @@ export function buildDashboardSnapshot(
         monthStart,
         pricing,
         enabledAgents,
-        omitZeroAgents
+        omitZeroAgents,
+        includeProvenance
       )
     }
   }
@@ -1556,6 +1696,8 @@ export function buildDashboardSnapshot(
         ? s.provenance.bucket === 'orca'
         : s.provenance.bucket === 'external' || s.provenance.bucket === 'cli'
     )
+
+  const hasNonOrcaSessions = enrichedAll.some((s) => s.provenance.bucket !== 'orca')
 
   return {
     generatedAt: now,
@@ -1582,16 +1724,20 @@ export function buildDashboardSnapshot(
       all: buildScopePeriods(enrichedAll),
       worktree: buildScopePeriods(worktreeAllSessions)
     },
-    periodsBySource: {
-      orca: {
-        all: buildScopePeriods(filterBySource(enrichedAll, 'orca'), true),
-        worktree: buildScopePeriods(filterBySource(worktreeAllSessions, 'orca'), true)
-      },
-      external: {
-        all: buildScopePeriods(filterBySource(enrichedAll, 'external'), true),
-        worktree: buildScopePeriods(filterBySource(worktreeAllSessions, 'external'), true)
-      }
-    }
+    ...(hasNonOrcaSessions
+      ? {
+          periodsBySource: {
+            orca: {
+              all: buildScopePeriods(filterBySource(enrichedAll, 'orca'), true, false),
+              worktree: buildScopePeriods(filterBySource(worktreeAllSessions, 'orca'), true, false)
+            },
+            external: {
+              all: buildScopePeriods(filterBySource(enrichedAll, 'external'), true, true),
+              worktree: buildScopePeriods(filterBySource(worktreeAllSessions, 'external'), true, true)
+            }
+          }
+        }
+      : {})
   }
 }
 
@@ -2207,12 +2353,43 @@ export function pollSingleLiveAgent(
   if (!sessionKey || typeof sessionKey !== 'string') return null
   runtime = withoutDisabledLiveAgents(runtime)
   const recentCutoff = now - 6 * 3600_000
-  const hotRaw = rawSessions.filter(
-    (st) =>
+  const rawByKey = new Map<string, SessionTranscriptState[]>()
+  for (const st of rawSessions) {
+    const k = `${st.agent}:${st.sessionId}`
+    const list = rawByKey.get(k)
+    if (list) list.push(st)
+    else rawByKey.set(k, [st])
+  }
+  const hotSet = new Set<SessionTranscriptState>()
+  const queue: SessionTranscriptState[] = []
+  for (const st of rawSessions) {
+    if (
       st.updatedAtMs >= recentCutoff ||
       `${st.agent}:${st.sessionId}` === sessionKey ||
       st.sessionId === sessionKey
-  )
+    ) {
+      hotSet.add(st)
+      queue.push(st)
+    }
+  }
+  // Walk ancestor parentSessionId chains (with cycle guard) so subagent provenance inheritance
+  // matches full dashboard snapshots even when the parent session was last updated >6h ago.
+  const visitedParentKeys = new Set<string>()
+  while (queue.length > 0) {
+    const cur = queue.pop()!
+    const pKey = parentSessionKey(cur.agent, cur.parentSessionId)
+    if (!pKey || visitedParentKeys.has(pKey)) continue
+    visitedParentKeys.add(pKey)
+    const parents = rawByKey.get(pKey)
+    if (!parents) continue
+    for (const parent of parents) {
+      if (!hotSet.has(parent)) {
+        hotSet.add(parent)
+        queue.push(parent)
+      }
+    }
+  }
+  const hotRaw = Array.from(hotSet)
   const indexedWorkspaces = indexKnownWorkspaces(runtime.knownWorkspaces ?? [])
   const enrichedAll = enrichSessions(
     hotRaw,

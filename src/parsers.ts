@@ -360,11 +360,17 @@ export function hasOrcaPromptMarker(text: string): boolean {
     text.includes('Your Orca session ID is:') ||
     text.includes('You are working inside Orca, a multi-agent IDE.') ||
     text.includes('Continue work from the prior Orca session') ||
-    text.includes('Orca handoff') ||
     text.includes('<orca_handoff>') ||
     text.includes('/Applications/Orca.app/Contents/Resources/native-chat-visuals/') ||
     text.includes('Orca can show a chart, diagram, table, report or mockup inline in this chat')
   )
+}
+
+export function cleanProvenanceToken(raw: unknown, maxLen = 128): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const cleaned = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim()
+  if (!cleaned) return undefined
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned
 }
 
 function ensureProvenanceSignals(state: SessionTranscriptState): SessionProvenanceSignals {
@@ -602,15 +608,15 @@ export function applyClaudeLines(state: SessionTranscriptState, lines: string[])
       state.titleHint = renamed
     }
 
-    const lineEntrypoint = cleanNonEmptyString(obj.entrypoint)
+    const lineEntrypoint = cleanProvenanceToken(obj.entrypoint)
     if (lineEntrypoint && !state.provenanceSignals?.entrypoint) {
       ensureProvenanceSignals(state).entrypoint = lineEntrypoint
     }
-    const lineOriginator = cleanNonEmptyString(obj.originator)
+    const lineOriginator = cleanProvenanceToken(obj.originator)
     if (lineOriginator && !state.provenanceSignals?.originator) {
       ensureProvenanceSignals(state).originator = lineOriginator
     }
-    const lineSource = cleanNonEmptyString(obj.source)
+    const lineSource = cleanProvenanceToken(obj.source)
     if (lineSource && !state.provenanceSignals?.source) {
       ensureProvenanceSignals(state).source = lineSource
     }
@@ -775,15 +781,15 @@ export function applyCodexLines(state: SessionTranscriptState, lines: string[]):
         state.cwd = payload.cwd.trim()
       }
       if (metaId) state.sessionId = metaId
-      const rawOriginator = cleanNonEmptyString(payload.originator)
+      const rawOriginator = cleanProvenanceToken(payload.originator)
       if (rawOriginator && !state.provenanceSignals?.originator) {
         ensureProvenanceSignals(state).originator = rawOriginator
       }
-      const rawPromptSource = cleanNonEmptyString(payload.prompt_source ?? payload.promptSource)
+      const rawPromptSource = cleanProvenanceToken(payload.prompt_source ?? payload.promptSource)
       if (rawPromptSource && !state.provenanceSignals?.promptSource) {
         ensureProvenanceSignals(state).promptSource = rawPromptSource
       }
-      const rawTurnOrigin = cleanNonEmptyString(payload.turn_origin ?? payload.turnOrigin)
+      const rawTurnOrigin = cleanProvenanceToken(payload.turn_origin ?? payload.turnOrigin)
       if (rawTurnOrigin && !state.provenanceSignals?.turnOrigin) {
         ensureProvenanceSignals(state).turnOrigin = rawTurnOrigin
       }
@@ -798,7 +804,7 @@ export function applyCodexLines(state: SessionTranscriptState, lines: string[]):
             ? source.kind
             : ''
       const rawSource =
-        cleanNonEmptyString(sourceKind) ??
+        cleanProvenanceToken(sourceKind) ??
         (source && typeof source === 'object' && 'subagent' in source && Boolean(source.subagent)
           ? 'subagent'
           : undefined)
@@ -1268,11 +1274,11 @@ export function applyAntigravityLines(state: SessionTranscriptState, lines: stri
     if (stepType === 'USER_INPUT') {
       if (tsMs) state.lastInferenceStartMs = tsMs
       const content = typeof obj.content === 'string' ? obj.content : ''
-      const agPromptSource = cleanNonEmptyString(obj.prompt_source ?? obj.promptSource ?? obj.source)
+      const agPromptSource = cleanProvenanceToken(obj.prompt_source ?? obj.promptSource ?? obj.source)
       if (agPromptSource && !state.provenanceSignals?.promptSource) {
         ensureProvenanceSignals(state).promptSource = agPromptSource
       }
-      const agTurnOrigin = cleanNonEmptyString(obj.turn_origin ?? obj.turnOrigin)
+      const agTurnOrigin = cleanProvenanceToken(obj.turn_origin ?? obj.turnOrigin)
       if (agTurnOrigin && !state.provenanceSignals?.turnOrigin) {
         ensureProvenanceSignals(state).turnOrigin = agTurnOrigin
       }
@@ -1425,11 +1431,11 @@ export function parseGeminiSessionJson(
 
   const state = createEmptySessionState(sessionId, 'gemini', filePath)
 
-  const docOriginator = cleanNonEmptyString(doc.originator)
+  const docOriginator = cleanProvenanceToken(doc.originator)
   if (docOriginator) ensureProvenanceSignals(state).originator = docOriginator
-  const docSource = cleanNonEmptyString(doc.source)
+  const docSource = cleanProvenanceToken(doc.source)
   if (docSource) ensureProvenanceSignals(state).source = docSource
-  const docEntrypoint = cleanNonEmptyString(doc.entrypoint)
+  const docEntrypoint = cleanProvenanceToken(doc.entrypoint)
   if (docEntrypoint) ensureProvenanceSignals(state).entrypoint = docEntrypoint
 
   if (typeof doc.cwd === 'string' && doc.cwd.trim()) {

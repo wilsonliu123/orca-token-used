@@ -152,6 +152,54 @@ export function renderProvenanceBadgeHtml(
   return `<span class="tp-prov-badge tp-prov-badge-external" data-provenance-bucket="external" title="${escapeHtml(display)}">${escapeHtml(display)}</span>`
 }
 
+/**
+ * Computes largest-remainder integer percentages summing to 100 across active entries
+ * while enforcing a 1% minimum floor for every active non-zero item.
+ */
+function computeLargestRemainderPercents(
+  items: ReadonlyArray<{ active: boolean; weight: number }>
+): number[] {
+  const pcts = new Array<number>(items.length).fill(0)
+  const activeIndices: number[] = []
+  let denom = 0
+  for (let i = 0; i < items.length; i++) {
+    if (items[i].active) {
+      activeIndices.push(i)
+      denom += Math.max(0, items[i].weight)
+    }
+  }
+  if (activeIndices.length === 0 || denom <= 0) return pcts
+
+  const exact = new Array<number>(items.length).fill(0)
+  let floorSum = 0
+  for (const idx of activeIndices) {
+    exact[idx] = (Math.max(0, items[idx].weight) / denom) * 100
+    pcts[idx] = Math.floor(exact[idx])
+    floorSum += pcts[idx]
+  }
+  let remainder = 100 - floorSum
+  const byFrac = [...activeIndices].sort(
+    (a, b) => (exact[b] - Math.floor(exact[b])) - (exact[a] - Math.floor(exact[a]))
+  )
+  for (let i = 0; i < byFrac.length && remainder > 0; i++) {
+    pcts[byFrac[i]] += 1
+    remainder--
+  }
+  for (const idx of activeIndices) {
+    if (pcts[idx] === 0) {
+      let donor = activeIndices[0]
+      for (const cand of activeIndices) {
+        if (pcts[cand] > pcts[donor]) donor = cand
+      }
+      if (pcts[donor] > 1) {
+        pcts[idx] = 1
+        pcts[donor] -= 1
+      }
+    }
+  }
+  return pcts
+}
+
 function computeProvenanceBucketShares(prov: ProvenanceSummary): {
   pct: Record<ProvenanceBucket, number>
   barWidth: Record<ProvenanceBucket, number>
@@ -169,40 +217,18 @@ function computeProvenanceBucketShares(prov: ProvenanceSummary): {
   const barWidth: Record<ProvenanceBucket, number> = { orca: 0, external: 0, cli: 0 }
   if (denom <= 0) return { pct, barWidth }
 
-  const active = buckets.filter((b) => prov[b].tokens > 0)
-  const exact: Record<ProvenanceBucket, number> = {
-    orca: (rawVals.orca / denom) * 100,
-    external: (rawVals.external / denom) * 100,
-    cli: (rawVals.cli / denom) * 100
-  }
-
-  // Largest-remainder integer percentages summing to 100 across active buckets
-  let floorSum = 0
-  for (const b of active) {
-    pct[b] = Math.floor(exact[b])
-    floorSum += pct[b]
-  }
-  let remainder = 100 - floorSum
-  const byFrac = [...active].sort((a, b) => (exact[b] - Math.floor(exact[b])) - (exact[a] - Math.floor(exact[a])))
-  for (let i = 0; i < byFrac.length && remainder > 0; i++) {
-    pct[byFrac[i]] += 1
-    remainder--
-  }
-  // Ensure every non-zero bucket displays at least 1% rather than 0%
-  for (const b of active) {
-    if (pct[b] === 0) {
-      const donor = active.reduce((best, cur) => (pct[cur] > pct[best] ? cur : best), active[0])
-      if (pct[donor] > 1) {
-        pct[b] = 1
-        pct[donor] -= 1
-      }
-    }
-  }
+  const pctList = computeLargestRemainderPercents(
+    buckets.map((b) => ({ active: prov[b].tokens > 0, weight: rawVals[b] }))
+  )
+  pct.orca = pctList[0]
+  pct.external = pctList[1]
+  pct.cli = pctList[2]
 
   // Visual bar widths with a tiny 2% floor so thin non-zero slivers remain visible
+  const active = buckets.filter((b) => prov[b].tokens > 0)
   let rawWidthSum = 0
   for (const b of active) {
-    barWidth[b] = Math.max(2, exact[b])
+    barWidth[b] = Math.max(2, (rawVals[b] / denom) * 100)
     rawWidthSum += barWidth[b]
   }
   if (rawWidthSum > 0) {
@@ -216,18 +242,16 @@ function computeProvenanceBucketShares(prov: ProvenanceSummary): {
 function buildProvenanceClientsTooltip(prov: ProvenanceSummary, msg: UiMessages): string {
   const clients = (prov.clients ?? []).filter((c) => c.tokens > 0)
   const totalCost = prov.orca.costUsd + prov.external.costUsd + prov.cli.costUsd
-  const totalTok = prov.orca.tokens + prov.external.tokens + prov.cli.tokens
+  const useCost = totalCost > 0
   const parts: string[] = []
   if (clients.length > 0) {
-    for (const c of clients) {
-      const share =
-        totalCost > 0
-          ? Math.round((c.costUsd / totalCost) * 100)
-          : totalTok > 0
-            ? Math.round((c.tokens / totalTok) * 100)
-            : 0
+    const clientPcts = computeLargestRemainderPercents(
+      clients.map((c) => ({ active: c.tokens > 0, weight: useCost ? c.costUsd : c.tokens }))
+    )
+    for (let i = 0; i < clients.length; i++) {
+      const c = clients[i]
       const name = formatProvenanceClientLabel(c.client, c.label, msg)
-      parts.push(`${name}: ${share}% (${formatUsd(c.costUsd)} · ${formatTokens(c.tokens)} tok)`)
+      parts.push(`${name}: ${clientPcts[i]}% (${formatUsd(c.costUsd)} · ${formatTokens(c.tokens)} tok)`)
     }
   } else {
     const { pct } = computeProvenanceBucketShares(prov)
@@ -1370,6 +1394,16 @@ function renderPeriodView(
     deltaHtml = `<span class="${cls}">${sign}${period.deltaPercent.toFixed(1)}%</span> ${escapeHtml(msg.vsPrevious)}`
   }
 
+  const scopePeriods = snap.periods[scope]
+  const hasNonOrcaInScope = (['day', 'week', 'month'] as const).some((p) => {
+    const pr = scopePeriods[p].provenance
+    return Boolean(pr && (pr.external.tokens > 0 || pr.cli.tokens > 0))
+  })
+  const sourceFilterStripHtml =
+    hasNonOrcaInScope || sourceFilter !== 'all'
+      ? renderSourceFilterStripHtml(sourceFilter, msg)
+      : ''
+
   const periodSwitchHtml = `
     <div class="tp-period-controls">
       <div class="tp-scope-switch" role="tablist" aria-label="${escapeHtml(msg.navShort.stats)}">
@@ -1391,7 +1425,7 @@ function renderPeriodView(
         </button>
       </div>
     </div>
-    ${renderSourceFilterStripHtml(sourceFilter, msg)}
+    ${sourceFilterStripHtml}
     ${
       scope === 'worktree' && (snap.workspace.project || snap.workspace.name)
         ? `<div class="tp-kpi-meta" style="margin-top:-2px">${escapeHtml(
@@ -2373,6 +2407,7 @@ export type FocusAnchor =
   | { kind: 'runner'; sessionKey: string }
   | { kind: 'card'; sessionKey: string }
   | { kind: 'tab'; tab: string }
+  | { kind: 'source-filter'; sourceFilter: string }
 
 export function resolveSpotlightTarget(
   el: HTMLElement | null,
@@ -2425,6 +2460,10 @@ export function captureFocusAnchor(
   if (card && card.dataset.liveAgentKey) {
     return { kind: 'card', sessionKey: card.dataset.liveAgentKey }
   }
+  const sourceFilterBtn = el.closest<HTMLElement>('[data-source-filter]')
+  if (sourceFilterBtn && sourceFilterBtn.dataset.sourceFilter) {
+    return { kind: 'source-filter', sourceFilter: sourceFilterBtn.dataset.sourceFilter }
+  }
   const tabBtn = el.closest<HTMLElement>('[data-tab]')
   if (tabBtn && tabBtn.dataset.tab) {
     return { kind: 'tab', tab: tabBtn.dataset.tab }
@@ -2458,6 +2497,13 @@ export function restoreFocusAnchor(
   } else if (anchor.kind === 'card') {
     for (const el of Array.from(root.querySelectorAll<HTMLElement>('[data-live-agent-key]'))) {
       if (el.dataset.liveAgentKey === anchor.sessionKey) {
+        match = el
+        break
+      }
+    }
+  } else if (anchor.kind === 'source-filter') {
+    for (const el of Array.from(root.querySelectorAll<HTMLElement>('[data-source-filter]'))) {
+      if (el.dataset.sourceFilter === anchor.sourceFilter) {
         match = el
         break
       }
