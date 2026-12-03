@@ -284,6 +284,416 @@ describe('Quotas payload parser, local rolling usage, and QuotaEngine', () => {
     ])
   })
 
+  test('backfills top-level Antigravity, Codex, and Claude official quota onto the active account without touching inactive accounts', () => {
+    const providers = parseOrcaAccountListPayload({
+      ok: true,
+      result: {
+        antigravity: {
+          accounts: [
+            { id: 'ag-1', email: 'active@example.com', authMethod: 'consumer' },
+            { id: 'ag-2', email: 'backup@example.com', authMethod: 'consumer' }
+          ],
+          activeAccountId: 'ag-1',
+          currentAccount: { email: 'Active@Example.com', authMethod: 'consumer' }
+        },
+        codex: {
+          accounts: [
+            { id: 'cx-1', email: 'codex-active@example.com', authKind: 'oauth' },
+            { id: 'cx-2', email: 'codex-backup@example.com', authKind: 'oauth' }
+          ],
+          activeAccountId: 'cx-1'
+        },
+        claude: {
+          accounts: [
+            { id: 'cl-1', email: 'claude-active@example.com', authKind: 'oauth' },
+            { id: 'cl-2', email: 'claude-backup@example.com', authKind: 'oauth' }
+          ],
+          activeAccountId: 'cl-1'
+        },
+        rateLimits: {
+          antigravity: {
+            provider: 'antigravity',
+            status: 'ok',
+            error: null,
+            updatedAt: 1794883077445,
+            session: { usedPercent: 15, windowMinutes: 300, resetsAt: 1794885620000, resetDescription: null },
+            weekly: { usedPercent: 5, windowMinutes: 10080, resetsAt: 1795472420000, resetDescription: null },
+            buckets: [
+              {
+                name: 'Gemini Models · Five Hour Limit Remaining',
+                group: 'Gemini Models',
+                windowName: 'Five Hour Limit Remaining',
+                usedPercent: 15,
+                windowMinutes: 300,
+                resetsAt: 1794885620000,
+                resetDescription: null
+              },
+              {
+                name: 'Gemini Models · Weekly Limit Remaining',
+                group: 'Gemini Models',
+                windowName: 'Weekly Limit Remaining',
+                usedPercent: 5,
+                windowMinutes: 10080,
+                resetsAt: 1795472420000,
+                resetDescription: null
+              },
+              {
+                name: 'Claude and GPT models · Five Hour Limit Remaining',
+                group: 'Claude and GPT models',
+                windowName: 'Five Hour Limit Remaining',
+                usedPercent: 30,
+                windowMinutes: 300,
+                resetsAt: 1794901076000,
+                resetDescription: null
+              },
+              {
+                name: 'Claude and GPT models · Weekly Limit Remaining',
+                group: 'Claude and GPT models',
+                windowName: 'Weekly Limit Remaining',
+                usedPercent: 12,
+                windowMinutes: 10080,
+                resetsAt: 1795487876000,
+                resetDescription: null
+              }
+            ],
+            usageMetadata: {
+              account: { id: 'ag-1', email: 'ACTIVE@example.com' }
+            }
+          },
+          antigravityAccounts: [],
+          codex: {
+            provider: 'codex',
+            status: 'ok',
+            error: null,
+            session: null,
+            weekly: { usedPercent: 41, windowMinutes: 10080, resetsAt: 1794988386000, resetDescription: 'Wed 3:53 PM' },
+            updatedAt: 1794883075178
+          },
+          inactiveCodexAccounts: [],
+          claude: {
+            provider: 'claude',
+            status: 'unavailable',
+            error: 'No subscription plan — API key billing',
+            session: null,
+            weekly: null,
+            updatedAt: 1794883073734
+          },
+          inactiveClaudeAccounts: []
+        }
+      }
+    })
+
+    const [codex, antigravity, claude] = providers
+    assert.equal(antigravity.officialQuotaAvailable, true)
+    assert.equal(antigravity.status, 'ok')
+    assert.equal(antigravity.pools.length, 2)
+    assert.equal(antigravity.accounts.length, 2)
+    assert.equal(antigravity.accounts[0].active, true)
+    assert.equal(antigravity.accounts[0].status, 'ok')
+    assert.equal(antigravity.accounts[0].pools.length, 2)
+    assert.equal(antigravity.accounts[0].pools[0].label, 'Gemini Models')
+    assert.equal(antigravity.accounts[0].pools[0].session?.usedPercent, 15)
+    assert.equal(antigravity.accounts[0].pools[0].weekly?.usedPercent, 5)
+    assert.equal(antigravity.accounts[0].pools[1].label, 'Claude and GPT models')
+    assert.equal(antigravity.accounts[0].pools[1].session?.usedPercent, 30)
+    assert.equal(antigravity.accounts[0].pools[1].weekly?.usedPercent, 12)
+    assert.equal(antigravity.accounts[0].session?.usedPercent, 15)
+    assert.equal(antigravity.accounts[0].weekly?.usedPercent, 5)
+    assert.equal(antigravity.accounts[1].active, false)
+    assert.equal(antigravity.accounts[1].status, 'unavailable')
+    assert.equal(antigravity.accounts[1].pools.length, 0)
+    assert.equal(antigravity.accounts[1].session, null)
+    assert.equal(antigravity.accounts[1].weekly, null)
+    assert.equal(antigravity.accounts[1].error, null)
+
+    assert.equal(codex.accounts[0].active, true)
+    assert.equal(codex.accounts[0].status, 'ok')
+    assert.equal(codex.accounts[0].weekly?.usedPercent, 41)
+    assert.equal(codex.accounts[1].status, 'unavailable')
+    assert.equal(codex.accounts[1].weekly, null)
+
+    assert.equal(claude.accounts[0].active, true)
+    assert.equal(claude.accounts[0].error, 'No subscription plan — API key billing')
+    assert.equal(claude.accounts[1].error, null)
+  })
+
+  test('guards against misattribution when top-level identity hints conflict with the active account and preserves per-account data', () => {
+    // 1. currentAccount.email conflict blocks backfill
+    const currentEmailMismatch = parseOrcaAccountListPayload({
+      ok: true,
+      result: {
+        antigravity: {
+          accounts: [
+            { id: 'ag-1', email: 'active@example.com', authMethod: 'consumer' },
+            { id: 'ag-2', email: 'other@example.com', authMethod: 'consumer' }
+          ],
+          activeAccountId: 'ag-1',
+          currentAccount: { email: 'other@example.com', authMethod: 'consumer' }
+        },
+        rateLimits: {
+          antigravity: {
+            status: 'ok',
+            session: { usedPercent: 25, windowMinutes: 300, resetsAt: null, resetDescription: null },
+            buckets: [
+              {
+                name: 'Gemini Models · Five Hour Limit Remaining',
+                group: 'Gemini Models',
+                windowName: 'Five Hour Limit Remaining',
+                usedPercent: 25,
+                windowMinutes: 300,
+                resetsAt: null,
+                resetDescription: null
+              }
+            ]
+          },
+          antigravityAccounts: []
+        }
+      }
+    }).find((p) => p.provider === 'antigravity')!
+    assert.equal(currentEmailMismatch.accounts[0].pools.length, 0)
+    assert.equal(currentEmailMismatch.accounts[0].session, null)
+    assert.equal(currentEmailMismatch.accounts[0].status, 'unavailable')
+
+    // 2. usageMetadata.account.id conflict blocks backfill even when email matches or is absent
+    const metadataIdMismatch = parseOrcaAccountListPayload({
+      ok: true,
+      result: {
+        antigravity: {
+          accounts: [
+            { id: 'ag-1', email: 'active@example.com', authMethod: 'consumer' },
+            { id: 'ag-2', email: 'backup@example.com', authMethod: 'consumer' }
+          ],
+          activeAccountId: 'ag-1'
+        },
+        codex: {
+          accounts: [{ id: 'cx-1', email: 'codex-a@example.com', authKind: 'oauth' }],
+          activeAccountId: 'cx-1'
+        },
+        claude: {
+          accounts: [{ id: 'cl-1', email: 'claude-a@example.com', authKind: 'oauth' }],
+          activeAccountId: 'cl-1'
+        },
+        rateLimits: {
+          antigravity: {
+            status: 'ok',
+            session: { usedPercent: 40, windowMinutes: 300, resetsAt: null, resetDescription: null },
+            usageMetadata: { account: { id: 'ag-2', email: 'backup@example.com' } }
+          },
+          codex: {
+            status: 'ok',
+            weekly: { usedPercent: 55, windowMinutes: 10080, resetsAt: null, resetDescription: null },
+            usageMetadata: { account: { email: 'codex-other@example.com' } }
+          },
+          claude: {
+            status: 'ok',
+            session: { usedPercent: 70, windowMinutes: 300, resetsAt: null, resetDescription: null },
+            usageMetadata: { account: { id: 'cl-999' } }
+          }
+        }
+      }
+    })
+    assert.equal(metadataIdMismatch.find((p) => p.provider === 'antigravity')!.accounts[0].session, null)
+    assert.equal(metadataIdMismatch.find((p) => p.provider === 'antigravity')!.accounts[0].status, 'unavailable')
+    assert.equal(metadataIdMismatch.find((p) => p.provider === 'codex')!.accounts[0].weekly, null)
+    assert.equal(metadataIdMismatch.find((p) => p.provider === 'codex')!.accounts[0].status, 'unavailable')
+    assert.equal(metadataIdMismatch.find((p) => p.provider === 'claude')!.accounts[0].session, null)
+    assert.equal(metadataIdMismatch.find((p) => p.provider === 'claude')!.accounts[0].status, 'unavailable')
+
+    // 3. Existing per-account quota or error is preserved, not overwritten
+    const preserved = parseOrcaAccountListPayload({
+      ok: true,
+      result: {
+        antigravity: {
+          accounts: [
+            {
+              id: 'ag-1',
+              email: 'active@example.com',
+              authMethod: 'consumer',
+              usage: {
+                status: 'ok',
+                buckets: [
+                  {
+                    name: 'Gemini Models · Five Hour Limit Remaining',
+                    group: 'Gemini Models',
+                    windowName: 'Five Hour Limit Remaining',
+                    usedPercent: 42,
+                    windowMinutes: 300,
+                    resetsAt: null,
+                    resetDescription: null
+                  }
+                ]
+              }
+            }
+          ],
+          activeAccountId: 'ag-1'
+        },
+        codex: {
+          accounts: [
+            {
+              id: 'cx-1',
+              email: 'codex@example.com',
+              authKind: 'oauth',
+              status: 'error',
+              error: 'Token expired'
+            }
+          ],
+          activeAccountId: 'cx-1'
+        },
+        rateLimits: {
+          antigravity: {
+            status: 'ok',
+            buckets: [
+              {
+                name: 'Gemini Models · Five Hour Limit Remaining',
+                group: 'Gemini Models',
+                windowName: 'Five Hour Limit Remaining',
+                usedPercent: 10,
+                windowMinutes: 300,
+                resetsAt: null,
+                resetDescription: null
+              },
+              {
+                name: 'Claude and GPT models · Five Hour Limit Remaining',
+                group: 'Claude and GPT models',
+                windowName: 'Five Hour Limit Remaining',
+                usedPercent: 99,
+                windowMinutes: 300,
+                resetsAt: null,
+                resetDescription: null
+              }
+            ]
+          },
+          codex: {
+            status: 'ok',
+            weekly: { usedPercent: 12, windowMinutes: 10080, resetsAt: null, resetDescription: null }
+          }
+        }
+      }
+    })
+    const agPreserved = preserved.find((p) => p.provider === 'antigravity')!
+    assert.equal(agPreserved.accounts[0].pools.length, 1)
+    assert.equal(agPreserved.accounts[0].pools[0].session?.usedPercent, 42)
+    const cxPreserved = preserved.find((p) => p.provider === 'codex')!
+    assert.equal(cxPreserved.accounts[0].error, 'Token expired')
+    assert.equal(cxPreserved.accounts[0].weekly, null)
+  })
+
+  test('loadFromCache immediately backfills active account quota on v0.2.8-shaped cache and enforces email misattribution guard', () => {
+    const t0 = 1_800_000_000_000
+    const pricing = new PricingEngine()
+    const engine = new QuotaEngine({
+      ttlMs: 5 * 60_000,
+      execCli: async () => {
+        throw new Error('should not invoke CLI within TTL')
+      }
+    })
+
+    engine.loadFromCache({
+      version: 1,
+      syncedAt: t0,
+      coveredProviders: ['codex', 'antigravity', 'claude'],
+      providers: [
+        {
+          provider: 'antigravity',
+          label: 'Antigravity',
+          status: 'ok',
+          error: null,
+          accountEmail: 'active@example.com',
+          authKind: 'consumer',
+          session: { usedPercent: 15, windowMinutes: 300, resetsAt: t0 + 3_600_000, resetDescription: null },
+          weekly: { usedPercent: 5, windowMinutes: 10080, resetsAt: t0 + 86_400_000, resetDescription: null },
+          pools: [
+            {
+              id: 'gemini-models',
+              label: 'Gemini Models',
+              session: { usedPercent: 15, windowMinutes: 300, resetsAt: t0 + 3_600_000, resetDescription: null },
+              weekly: { usedPercent: 5, windowMinutes: 10080, resetsAt: t0 + 86_400_000, resetDescription: null }
+            },
+            {
+              id: 'claude-and-gpt-models',
+              label: 'Claude and GPT models',
+              session: { usedPercent: 30, windowMinutes: 300, resetsAt: t0 + 3_600_000, resetDescription: null },
+              weekly: { usedPercent: 12, windowMinutes: 10080, resetsAt: t0 + 86_400_000, resetDescription: null }
+            }
+          ],
+          resetCredits: null,
+          accounts: [
+            {
+              id: 'ag-1',
+              email: 'ACTIVE@example.com',
+              label: null,
+              authKind: 'consumer',
+              active: true,
+              status: 'unavailable',
+              session: null,
+              weekly: null,
+              pools: [],
+              error: null
+            },
+            {
+              id: 'ag-2',
+              email: 'backup@example.com',
+              label: null,
+              authKind: 'consumer',
+              active: false,
+              status: 'unavailable',
+              session: null,
+              weekly: null,
+              pools: [],
+              error: null
+            }
+          ],
+          updatedAt: t0,
+          officialQuotaAvailable: true
+        },
+        {
+          provider: 'codex',
+          label: 'Codex',
+          status: 'ok',
+          error: null,
+          accountEmail: 'different@example.com',
+          authKind: 'oauth',
+          session: null,
+          weekly: { usedPercent: 41, windowMinutes: 10080, resetsAt: t0 + 86_400_000, resetDescription: null },
+          pools: [],
+          resetCredits: null,
+          accounts: [
+            {
+              id: 'cx-1',
+              email: 'active-codex@example.com',
+              label: null,
+              authKind: 'oauth',
+              active: true,
+              status: 'unavailable',
+              session: null,
+              weekly: null,
+              pools: [],
+              error: null
+            }
+          ],
+          updatedAt: t0
+        }
+      ]
+    })
+
+    assert.equal(engine.needsRefresh(t0 + 60_000), false)
+    const snap = engine.getSnapshot([], pricing, t0 + 60_000)
+    const ag = snap.providers.find((p) => p.provider === 'antigravity')!
+    assert.equal(ag.accounts[0].status, 'ok')
+    assert.equal(ag.accounts[0].pools.length, 2)
+    assert.equal(ag.accounts[0].pools[0].session?.usedPercent, 15)
+    assert.equal(ag.accounts[0].pools[1].weekly?.usedPercent, 12)
+    assert.equal(ag.accounts[0].session?.usedPercent, 15)
+    assert.equal(ag.accounts[0].weekly?.usedPercent, 5)
+    assert.equal(ag.accounts[1].status, 'unavailable')
+    assert.equal(ag.accounts[1].pools.length, 0)
+
+    // Mismatched top-level accountEmail in cache must NOT backfill onto active Codex account
+    const cx = snap.providers.find((p) => p.provider === 'codex')!
+    assert.equal(cx.accounts[0].status, 'unavailable')
+    assert.equal(cx.accounts[0].weekly, null)
+  })
+
   test('normalizes 10-digit epoch seconds to ms for resetsAt and nextExpiresAt while preserving ms', () => {
     const payload = sampleAccountListPayload()
     payload.result.rateLimits.codex.weekly.resetsAt = 1794988386

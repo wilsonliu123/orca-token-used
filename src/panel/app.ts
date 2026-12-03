@@ -1578,7 +1578,7 @@ function formatAccountMiniSummary(acc: QuotaAccountSummary, msg: UiMessages): st
     const w = acc.weekly ? `7d ${Math.round(acc.weekly.usedPercent)}%` : `7d ${msg.quotaNotApplicable}`
     return `${s} · ${w}`
   }
-  return acc.error || acc.status
+  return acc.error || ''
 }
 
 function renderQuotaProviderCard(
