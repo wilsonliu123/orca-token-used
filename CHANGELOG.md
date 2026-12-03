@@ -2,6 +2,18 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.2.10] - 2026-12-03
+
+### Added
+
+- **Honest 3-state usage source provenance attribution**: Distinguished local transcript usage across `Orca`, `External` (with concrete client labels such as `Codex App`, `AGY IDE`, `VS Code`, and `External CLI`), and `CLI` (shared-folder historical terminal sessions) without requesting additional capabilities, persisting runtime `agents.list` `terminalId` observations in `historicalSessions.v7` with non-blocking background backfill and automatic cleanup of legacy `v6` (#23).
+- **Stats source filter, mixed-row breakdown bars, and non-Orca badges**: Added an instant `All` / `Orca` / `External & CLI` source filter in **Stats**, 3-color breakdown bars and hover tooltips on mixed `By Model` / `By Agent` rows (keeping 100% Orca rows and pure-Orca views quiet), low-saturation source badges on non-Orca Live and Sessions cards, and full 6-locale i18n (`zh-TW`, `zh-CN`, `en`, `ja`, `ko`, `cs`) (#23).
+
+### Fixed
+
+- **Strict-JSON cached quota IPC error**: Omitted unset `officialQuotaAvailable` properties in `QuotaEngine.loadFromCache` instead of emitting explicit `undefined` values, and added recursive `sanitizeJsonValue` sanitization across all panel RPC replies and `orca.panels.post` payloads (#23).
+- **Panel IPC 256 KiB payload ceiling guard**: Added conserved `Other` capping for `byProject` (top 12) and `byModel` (top 20), capped `sessions` to 40, omitted empty zero-token buckets inside `periodsBySource`, and added progressive `<= 200 KiB` `boundDashboardSnapshotForIpc` bounding so `DashboardSnapshot` stays cleanly under Orca's 256 KiB IPC limit (#23).
+
 ## [0.2.9] - 2026-12-03
 
 ### Fixed
