@@ -2,6 +2,17 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.2.9] - 2026-12-03
+
+### Fixed
+
+- **Active-account official quota backfill**: Backfilled top-level official quota (`pools`, `session`, `weekly`, `status`, `error`) onto the matching active account entry across Antigravity, Codex, and Claude builders as well as `loadFromCache` (with identity-mismatch guards and without overwriting existing per-account data), so upgrading from `v0.2.8` immediately shows dual-pool summaries on Orca `v1.4.287+` (#21).
+- **Clean multi-account summary rows**: Stopped leaking raw status enum strings (`unavailable`/`ok`) in `formatAccountMiniSummary` when per-account quota is absent while preserving explicit account error messages across all 6 locales (#21).
+
+### Changed
+
+- **Neutral 6-locale `Local only` fallback tooltip copy**: Updated `quotaLocalOnlyHint` across `zh-TW`, `zh-CN`, `en`, `ja`, `ko`, and `cs` from the outdated safety-disable note to a factual explanation covering older Orca versions, unsigned `agy`, or disabled tracking while preserving the `v0.2.6` local-only chart fallback (#21).
+
 ## [0.2.8] - 2026-12-01
 
 ### Added
