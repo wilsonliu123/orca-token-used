@@ -563,6 +563,37 @@ export function emptyProvenanceSummary(): ProvenanceSummary {
 }
 
 const MAX_PROVENANCE_CLIENTS = 8
+const MAX_PROJECT_ROWS = 12
+const MAX_MODEL_ROWS = 20
+const MAX_SESSIONS_LIST = 40
+
+function mergeProvenanceAccumulators(
+  target: ProvenanceAccumulator,
+  src: ProvenanceAccumulator
+): void {
+  for (const bucket of ['orca', 'external', 'cli'] as const) {
+    target[bucket].tokens += src[bucket].tokens
+    target[bucket].costUsd += src[bucket].costUsd
+    for (const sid of src[bucket].sessionIds) target[bucket].sessionIds.add(sid)
+  }
+  for (const [key, entry] of src.clients.entries()) {
+    let slot = target.clients.get(key)
+    if (!slot) {
+      slot = {
+        client: entry.client,
+        bucket: entry.bucket,
+        label: entry.label,
+        tokens: 0,
+        costUsd: 0,
+        sessionIds: new Set()
+      }
+      target.clients.set(key, slot)
+    }
+    slot.tokens += entry.tokens
+    slot.costUsd += entry.costUsd
+    for (const sid of entry.sessionIds) slot.sessionIds.add(sid)
+  }
+}
 
 function finalizeProvenanceSummary(
   acc: ProvenanceAccumulator,
@@ -1401,9 +1432,20 @@ function aggregatePeriod(
     .filter((row) => !omitZeroAgents || row.tokens.total > 0)
     .sort((a, b) => b.tokens.total - a.tokens.total)
 
-  const byModel: ModelSummaryRow[] = Array.from(perModelMap.values())
-    .map((entry) => {
-      const sub = computeTurnSummary(entry.agent, entry.turns, pricing, entry.modelLabel)
+  const sortedModelEntries = Array.from(perModelMap.values())
+    .map((entry) => ({
+      entry,
+      sub: computeTurnSummary(entry.agent, entry.turns, pricing, entry.modelLabel)
+    }))
+    .filter((item) => item.sub.tokens.total > 0)
+    .sort(
+      (a, b) =>
+        b.sub.tokens.costUsd - a.sub.tokens.costUsd || b.sub.tokens.total - a.sub.tokens.total
+    )
+
+  const byModel: ModelSummaryRow[] = sortedModelEntries
+    .slice(0, MAX_MODEL_ROWS)
+    .map(({ entry, sub }) => {
       const sharePercent =
         totalTokens.total > 0 ? +((sub.tokens.total / totalTokens.total) * 100).toFixed(1) : 0
       return {
@@ -1418,10 +1460,60 @@ function aggregatePeriod(
           : {})
       }
     })
-    .filter((row) => row.tokens.total > 0)
-    .sort((a, b) => b.tokens.costUsd - a.tokens.costUsd || b.tokens.total - a.tokens.total)
 
-  const byProject: ProjectSummaryRow[] = Array.from(perProjectMap.entries())
+  if (sortedModelEntries.length > MAX_MODEL_ROWS) {
+    const remainder = sortedModelEntries.slice(MAX_MODEL_ROWS)
+    const otherTokens = emptyTokenBreakdown()
+    const otherProv = createProvenanceAccumulator()
+    let otherPeakTps = 0
+    let weightedTpsNum = 0
+    let weightedTpsDen = 0
+    for (const { entry, sub } of remainder) {
+      otherTokens.input += sub.tokens.input
+      otherTokens.output += sub.tokens.output
+      otherTokens.reasoning += sub.tokens.reasoning
+      otherTokens.cacheRead += sub.tokens.cacheRead
+      otherTokens.cacheWrite += sub.tokens.cacheWrite
+      otherTokens.total += sub.tokens.total
+      otherTokens.costUsd += sub.tokens.costUsd
+      if (sub.tps.peakTps > otherPeakTps) otherPeakTps = sub.tps.peakTps
+      const genOut = sub.tokens.output + sub.tokens.reasoning
+      if (sub.tps.avgTps > 0 && genOut > 0) {
+        weightedTpsNum += sub.tps.avgTps * genOut
+        weightedTpsDen += genOut
+      }
+      if (includeProvenance) mergeProvenanceAccumulators(otherProv, entry.prov)
+    }
+    otherTokens.costUsd = +otherTokens.costUsd.toFixed(6)
+    const otherAvgTps = weightedTpsDen > 0 ? +(weightedTpsNum / weightedTpsDen).toFixed(1) : 0
+    const sharePercent =
+      totalTokens.total > 0 ? +((otherTokens.total / totalTokens.total) * 100).toFixed(1) : 0
+    byModel.push({
+      modelLabel: `Other (+${remainder.length})`,
+      providerLabel: 'Other',
+      agent: remainder[0].entry.agent,
+      sharePercent,
+      tokens: otherTokens,
+      tps: {
+        liveTps: otherAvgTps,
+        avgTps: otherAvgTps,
+        peakTps: +otherPeakTps.toFixed(1)
+      },
+      ...(includeProvenance
+        ? { provenance: finalizeProvenanceSummary(otherProv, otherTokens.costUsd) }
+        : {})
+    })
+  }
+
+  const sortedProjectEntries = Array.from(perProjectMap.entries())
+    .filter(([, entry]) => entry.tokens.total > 0)
+    .sort(
+      ([, a], [, b]) =>
+        b.tokens.costUsd - a.tokens.costUsd || b.tokens.total - a.tokens.total
+    )
+
+  const byProject: ProjectSummaryRow[] = sortedProjectEntries
+    .slice(0, MAX_PROJECT_ROWS)
     .map(([projectKey, entry]) => {
       entry.tokens.costUsd = +entry.tokens.costUsd.toFixed(6)
       const sharePercent =
@@ -1437,8 +1529,37 @@ function aggregatePeriod(
           : {})
       }
     })
-    .filter((row) => row.tokens.total > 0)
-    .sort((a, b) => b.tokens.costUsd - a.tokens.costUsd || b.tokens.total - a.tokens.total)
+
+  if (sortedProjectEntries.length > MAX_PROJECT_ROWS) {
+    const remainder = sortedProjectEntries.slice(MAX_PROJECT_ROWS)
+    const otherTokens = emptyTokenBreakdown()
+    const otherSessionIds = new Set<string>()
+    const otherProv = createProvenanceAccumulator()
+    for (const [, entry] of remainder) {
+      otherTokens.input += entry.tokens.input
+      otherTokens.output += entry.tokens.output
+      otherTokens.reasoning += entry.tokens.reasoning
+      otherTokens.cacheRead += entry.tokens.cacheRead
+      otherTokens.cacheWrite += entry.tokens.cacheWrite
+      otherTokens.total += entry.tokens.total
+      otherTokens.costUsd += entry.tokens.costUsd
+      for (const sid of entry.sessionIds) otherSessionIds.add(sid)
+      if (includeProvenance) mergeProvenanceAccumulators(otherProv, entry.prov)
+    }
+    otherTokens.costUsd = +otherTokens.costUsd.toFixed(6)
+    const sharePercent =
+      totalTokens.total > 0 ? +((otherTokens.total / totalTokens.total) * 100).toFixed(1) : 0
+    byProject.push({
+      projectKey: '__other__',
+      label: `Other (+${remainder.length})`,
+      sharePercent,
+      tokens: otherTokens,
+      sessionCount: otherSessionIds.size,
+      ...(includeProvenance
+        ? { provenance: finalizeProvenanceSummary(otherProv, otherTokens.costUsd) }
+        : {})
+    })
+  }
 
   const deltaPercent =
     prevTotalTokens > 0
@@ -1454,7 +1575,7 @@ function aggregatePeriod(
     },
     previousTotalTokens: prevTotalTokens > 0 ? prevTotalTokens : null,
     deltaPercent,
-    buckets,
+    buckets: omitZeroAgents && totalTokens.total === 0 ? [] : buckets,
     byAgent,
     byModel,
     byProject,
@@ -1525,7 +1646,7 @@ export function buildDashboardSnapshot(
 
   const sessionsList: WorktreeSessionItem[] = [...worktreeUserSessions]
     .sort((a, b) => b.state.updatedAtMs - a.state.updatedAtMs)
-    .slice(0, 80)
+    .slice(0, MAX_SESSIONS_LIST)
     .map((s) => {
       const sKey = `${s.state.agent}:${s.state.sessionId}`
       const matchedPty = liveBySessionKey.get(sKey)

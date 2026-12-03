@@ -25,7 +25,21 @@ import {
 import { formatTokens, formatUsd, getMessages } from './panel/i18n'
 import type { SessionTranscriptState } from './parsers'
 import { PRICING_STORAGE_KEY, PricingEngine } from './pricing'
-import type { AgentKind, DashboardSnapshot, QuotasSnapshot, ScopeMode, ViewTab } from './protocol'
+import type {
+  AgentKind,
+  DashboardSnapshot,
+  LiveAgentCard,
+  ModelSummaryRow,
+  PeriodSummary,
+  ProjectSummaryRow,
+  ProvenanceClientBreakdownEntry,
+  ProvenanceSummary,
+  QuotasSnapshot,
+  ScopeMode,
+  ScopedPeriodsSnapshot,
+  TokenBreakdown,
+  ViewTab
+} from './protocol'
 import { QUOTAS_STORAGE_KEY, QuotaEngine } from './quotas'
 import {
   HISTORICAL_CACHE_STORAGE_KEY,
@@ -42,6 +56,297 @@ const HOT_PASS_WINDOW_MS = 24 * 3600_000
 const BACKFILL_PROGRESS_INTERVAL_MS = 1500
 const SCAN_YIELD_BUDGET_MS = 20
 const SCAN_SLICE_BYTES = 4 * 1024 * 1024
+/** Hard payload budget well below Orca's 256 KiB panel IPC limit. */
+export const MAX_PANEL_IPC_PAYLOAD_BYTES = 200 * 1024
+
+function sanitizeJsonNode(value: unknown): unknown {
+  if (value === null) return null
+  const t = typeof value
+  if (t === 'string' || t === 'boolean') return value
+  if (t === 'number') {
+    if (!Number.isFinite(value as number)) return 0
+    return Object.is(value, -0) ? 0 : value
+  }
+  if (t === 'bigint') {
+    const num = Number(value)
+    return Number.isFinite(num) ? num : 0
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => {
+      const it = typeof item
+      if (item === undefined || it === 'function' || it === 'symbol') return null
+      return sanitizeJsonNode(item)
+    })
+  }
+  if (t === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const vt = typeof v
+      if (v === undefined || vt === 'function' || vt === 'symbol') continue
+      out[k] = sanitizeJsonNode(v)
+    }
+    return out
+  }
+  return null
+}
+
+/**
+ * Recursively strips non-JSON object properties (`undefined`, functions, symbols) and
+ * normalizes non-finite numbers (`NaN`, `Infinity`, `-Infinity`) to `0` so Orca's strict
+ * IPC JSON validator never rejects a panel RPC reply or post payload.
+ */
+export function sanitizeJsonValue<T>(value: T): T {
+  return sanitizeJsonNode(value) as T
+}
+
+function jsonUtf8ByteLength(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value), 'utf8')
+}
+
+function sumTokensInto(target: TokenBreakdown, src: TokenBreakdown): void {
+  target.input += src.input
+  target.output += src.output
+  target.reasoning += src.reasoning
+  target.cacheRead += src.cacheRead
+  target.cacheWrite += src.cacheWrite
+  target.total += src.total
+  target.costUsd = +(target.costUsd + src.costUsd).toFixed(6)
+}
+
+function mergeProvenanceSummaries(
+  summaries: Array<ProvenanceSummary | undefined>
+): ProvenanceSummary | undefined {
+  const present = summaries.filter((p): p is ProvenanceSummary => Boolean(p))
+  if (present.length === 0) return undefined
+  const out: ProvenanceSummary = {
+    orca: { tokens: 0, costUsd: 0, sessionCount: 0 },
+    external: { tokens: 0, costUsd: 0, sessionCount: 0 },
+    cli: { tokens: 0, costUsd: 0, sessionCount: 0 },
+    clients: []
+  }
+  const clientMap = new Map<string, ProvenanceClientBreakdownEntry>()
+  for (const p of present) {
+    for (const bucket of ['orca', 'external', 'cli'] as const) {
+      out[bucket].tokens += p[bucket].tokens
+      out[bucket].costUsd = +(out[bucket].costUsd + p[bucket].costUsd).toFixed(6)
+      out[bucket].sessionCount += p[bucket].sessionCount
+    }
+    for (const c of p.clients ?? []) {
+      const key = `${c.client}:${c.label}`
+      const prev = clientMap.get(key)
+      if (prev) {
+        prev.tokens += c.tokens
+        prev.costUsd = +(prev.costUsd + c.costUsd).toFixed(6)
+        prev.sessionCount += c.sessionCount
+      } else {
+        clientMap.set(key, { ...c })
+      }
+    }
+  }
+  const sortedClients = Array.from(clientMap.values()).sort(
+    (a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens || a.label.localeCompare(b.label)
+  )
+  out.clients = sortedClients.slice(0, 4)
+  if (sortedClients.length > 4) {
+    const rest = sortedClients.slice(4)
+    out.clients.push({
+      client: 'external-other',
+      bucket: rest[0].bucket,
+      label: 'Other',
+      tokens: rest.reduce((s, r) => s + r.tokens, 0),
+      costUsd: +rest.reduce((s, r) => s + r.costUsd, 0).toFixed(6),
+      sessionCount: rest.reduce((s, r) => s + r.sessionCount, 0)
+    })
+  }
+  return out
+}
+
+function capProjectRowsForIpc(period: PeriodSummary, keep: number): void {
+  const rows = period.byProject
+  if (!rows || rows.length <= keep + 1) return
+  const head = rows.slice(0, keep)
+  const tail = rows.slice(keep)
+  const otherTokens: TokenBreakdown = {
+    input: 0,
+    output: 0,
+    reasoning: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    total: 0,
+    costUsd: 0
+  }
+  let sessionCount = 0
+  for (const r of tail) {
+    sumTokensInto(otherTokens, r.tokens)
+    sessionCount += r.sessionCount
+  }
+  const prov = mergeProvenanceSummaries(tail.map((r) => r.provenance))
+  const sharePercent =
+    period.tokens.total > 0 ? +((otherTokens.total / period.tokens.total) * 100).toFixed(1) : 0
+  const merged: ProjectSummaryRow = {
+    projectKey: '__other__',
+    label: `Other (+${tail.length})`,
+    sharePercent,
+    tokens: otherTokens,
+    sessionCount,
+    ...(prov ? { provenance: prov } : {})
+  }
+  period.byProject = [...head, merged]
+}
+
+function capModelRowsForIpc(period: PeriodSummary, keep: number): void {
+  const rows = period.byModel
+  if (!rows || rows.length <= keep + 1) return
+  const head = rows.slice(0, keep)
+  const tail = rows.slice(keep)
+  const otherTokens: TokenBreakdown = {
+    input: 0,
+    output: 0,
+    reasoning: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    total: 0,
+    costUsd: 0
+  }
+  let peakTps = 0
+  let weightedNum = 0
+  let weightedDen = 0
+  for (const r of tail) {
+    sumTokensInto(otherTokens, r.tokens)
+    if (r.tps.peakTps > peakTps) peakTps = r.tps.peakTps
+    const genOut = r.tokens.output + r.tokens.reasoning
+    if (r.tps.avgTps > 0 && genOut > 0) {
+      weightedNum += r.tps.avgTps * genOut
+      weightedDen += genOut
+    }
+  }
+  const avgTps = weightedDen > 0 ? +(weightedNum / weightedDen).toFixed(1) : 0
+  const prov = mergeProvenanceSummaries(tail.map((r) => r.provenance))
+  const sharePercent =
+    period.tokens.total > 0 ? +((otherTokens.total / period.tokens.total) * 100).toFixed(1) : 0
+  const merged: ModelSummaryRow = {
+    modelLabel: `Other (+${tail.length})`,
+    providerLabel: 'Other',
+    agent: tail[0].agent,
+    sharePercent,
+    tokens: otherTokens,
+    tps: { liveTps: avgTps, avgTps, peakTps: +peakTps.toFixed(1) },
+    ...(prov ? { provenance: prov } : {})
+  }
+  period.byModel = [...head, merged]
+}
+
+function collectScopedPeriods(scoped: ScopedPeriodsSnapshot): PeriodSummary[] {
+  return [
+    scoped.all.day,
+    scoped.all.week,
+    scoped.all.month,
+    scoped.worktree.day,
+    scoped.worktree.week,
+    scoped.worktree.month
+  ]
+}
+
+function trimDoneLiveCards(cards: LiveAgentCard[], maxDone: number): LiveAgentCard[] {
+  const active = cards.filter((c) => c.state !== 'done')
+  const done = cards.filter((c) => c.state === 'done').slice(0, maxDone)
+  return [...active, ...done]
+}
+
+/**
+ * Guarantees a DashboardSnapshot is strictly JSON-safe and fits within `maxBytes`
+ * (default 200 KiB, comfortably below Orca's 256 KiB panel IPC ceiling). Applies
+ * progressive, least-lossy trimming only when the serialized UTF-8 payload exceeds `maxBytes`.
+ */
+export function boundDashboardSnapshotForIpc(
+  snap: DashboardSnapshot,
+  maxBytes = MAX_PANEL_IPC_PAYLOAD_BYTES
+): DashboardSnapshot {
+  const clean = sanitizeJsonValue(snap)
+  if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
+
+  const allSourcePeriods = (): PeriodSummary[] =>
+    clean.periodsBySource
+      ? [
+          ...collectScopedPeriods(clean.periodsBySource.orca),
+          ...collectScopedPeriods(clean.periodsBySource.external)
+        ]
+      : []
+
+  const allPeriods = (): PeriodSummary[] => [
+    ...collectScopedPeriods(clean.periods),
+    ...allSourcePeriods()
+  ]
+
+  // Stage 1: tighten byProject to top 8 + Other, clear zero-rate 60s series on done live cards
+  for (const p of allPeriods()) capProjectRowsForIpc(p, 8)
+  for (const card of [...clean.live.agents, ...clean.live.subagents]) {
+    if (card.state === 'done') {
+      card.outSeries = []
+      card.inSeries = []
+    }
+  }
+  if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
+
+  // Stage 2: trim sessions to 25 and cap periodsBySource byProject to top 5 + Other
+  if (clean.sessions.length > 25) clean.sessions = clean.sessions.slice(0, 25)
+  for (const p of allSourcePeriods()) capProjectRowsForIpc(p, 5)
+  if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
+
+  // Stage 3: trim sessions to 15, tighten byProject (5) & byModel (12), cap done live cards
+  if (clean.sessions.length > 15) clean.sessions = clean.sessions.slice(0, 15)
+  for (const p of allPeriods()) {
+    capProjectRowsForIpc(p, 5)
+    capModelRowsForIpc(p, 12)
+  }
+  clean.live.agents = trimDoneLiveCards(clean.live.agents, 4)
+  clean.live.subagents = trimDoneLiveCards(clean.live.subagents, 4)
+  if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
+
+  // Stage 4: drop byProject inside periodsBySource (keeping byAgent/byModel/buckets/provenance)
+  for (const p of allSourcePeriods()) p.byProject = []
+  if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
+
+  // Stage 5: strip row provenance on byProject in periods, drop empty zero-token buckets, sessions -> 8
+  for (const p of collectScopedPeriods(clean.periods)) {
+    for (const row of p.byProject ?? []) delete row.provenance
+  }
+  for (const p of allPeriods()) {
+    if (p.tokens.total === 0) p.buckets = []
+  }
+  if (clean.sessions.length > 8) clean.sessions = clean.sessions.slice(0, 8)
+  if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
+
+  // Stage 6: cap byModel to 8 + Other, trim per-model clients list, sessions -> 5
+  for (const p of allPeriods()) {
+    capModelRowsForIpc(p, 8)
+    for (const row of p.byModel ?? []) {
+      if (row.provenance) row.provenance.clients = []
+    }
+  }
+  if (clean.sessions.length > 5) clean.sessions = clean.sessions.slice(0, 5)
+  if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
+
+  // Stage 7 (emergency floor): drop periodsBySource, worktree byProject, done subagents
+  delete clean.periodsBySource
+  for (const p of [clean.periods.worktree.day, clean.periods.worktree.week, clean.periods.worktree.month]) {
+    p.byProject = []
+  }
+  clean.live.subagents = trimDoneLiveCards(clean.live.subagents, 0)
+  if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
+
+  // Final hard floor if caller passed an unusually small budget or gigantic live/quota payload
+  for (const p of [clean.periods.worktree.day, clean.periods.worktree.week, clean.periods.worktree.month]) {
+    p.buckets = []
+  }
+  clean.sessions = []
+  if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
+  for (const p of [clean.periods.all.month, clean.periods.all.day, clean.periods.all.week]) {
+    p.byProject = []
+    p.buckets = []
+  }
+  return clean
+}
 
 export type WorktreePsRunner = (
   args: readonly string[],
@@ -784,8 +1089,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const snap = buildDashboardSnapshot(sessions, journal, pricing, runtime, now)
     snap.quotas = quotas.getSnapshot(sessions, pricing, now)
     snap.disabledAgents = [...disabledAgents]
-    latestSnapshot = snap
-    return snap
+    const bounded = boundDashboardSnapshotForIpc(snap)
+    latestSnapshot = bounded
+    return bounded
   }
 
   async function publishSnapshot(forceHistFlush: boolean): Promise<DashboardSnapshot> {
@@ -1041,7 +1347,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         runtime,
         now
       )
-      return { generatedAt: now, agent }
+      return sanitizeJsonValue({ generatedAt: now, agent })
     })
   )
 
@@ -1055,7 +1361,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         return { focused: false }
       }
       try {
-        return await orca.host.call('terminal.focus', { terminalId })
+        return sanitizeJsonValue(await orca.host.call('terminal.focus', { terminalId }))
       } catch {
         return { focused: false }
       }
@@ -1066,7 +1372,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     orca.panels.handle('pricing.refresh', async () => {
       await Promise.allSettled([syncPricingAndPersist(), refreshQuotasAndPersist(true)])
       await computeAndPublish(false, { hotOnly: phase2Running })
-      return pricing.getStatus()
+      return sanitizeJsonValue(pricing.getStatus())
     })
   )
 
@@ -1074,7 +1380,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     orca.panels.handle('quotas.refresh', async () => {
       await refreshQuotasAndPersist(true)
       const snap = await computeAndPublish(false, { hotOnly: phase2Running })
-      return snap.quotas ?? quotas.getSnapshot(lastScannedSessions, pricing, Date.now())
+      return sanitizeJsonValue(snap.quotas ?? quotas.getSnapshot(lastScannedSessions, pricing, Date.now()))
     })
   )
 
@@ -1112,14 +1418,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (localeToSend) {
         currentLocale = localeToSend
       }
+      const viewPayload = sanitizeJsonValue({
+        tab: activePanelTab,
+        scope: activePanelScope,
+        locale: localeToSend ?? null,
+        liveAgentKey: activeLiveAgentKey
+      })
       if (!stopped) {
         try {
-          orca.panels.post('view.changed', {
-            tab: activePanelTab,
-            scope: activePanelScope,
-            locale: localeToSend ?? null,
-            liveAgentKey: activeLiveAgentKey
-          })
+          orca.panels.post('view.changed', viewPayload)
         } catch {
           // Ignore if panel not open
         }
@@ -1132,12 +1439,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           if (!stopped) void computeAndPublish(false, { hotOnly: phase2Running })
         })
       }
-      return {
-        tab: activePanelTab,
-        scope: activePanelScope,
-        locale: localeToSend ?? null,
-        liveAgentKey: activeLiveAgentKey
-      }
+      return viewPayload
     })
   )
 

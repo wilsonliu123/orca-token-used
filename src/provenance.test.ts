@@ -25,6 +25,7 @@ import {
 } from './parsers'
 import { PricingEngine } from './pricing'
 import type { DashboardSnapshot, PeriodSummary, ProvenanceSummary } from './protocol'
+import { QuotaEngine } from './quotas'
 import {
   HISTORICAL_CACHE_STORAGE_KEY,
   LEGACY_HISTORICAL_CACHE_STORAGE_KEY,
@@ -1858,6 +1859,236 @@ describe('Usage Source Provenance Attribution (Option 2)', () => {
       const restored = restoreFocusAnchor(fakeRoot, anchor)
       assert.equal(restored, fakeBtn)
       assert.equal(focused, true)
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('IPC-1: QuotaEngine.loadFromCache and sanitizeJsonValue produce strict JSON-safe values without undefined/NaN/Infinity', () => {
+    function assertStrictJsonSafe(val: unknown, trail = '$'): void {
+      if (val === null || typeof val === 'string' || typeof val === 'boolean') return
+      if (typeof val === 'number') {
+        assert.ok(Number.isFinite(val), `Non-finite number at ${trail}: ${String(val)}`)
+        return
+      }
+      if (Array.isArray(val)) {
+        for (let i = 0; i < val.length; i++) {
+          assertStrictJsonSafe(val[i], `${trail}[${i}]`)
+        }
+        return
+      }
+      if (typeof val === 'object') {
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          assert.notEqual(v, undefined, `Explicit undefined property at ${trail}.${k}`)
+          assertStrictJsonSafe(v, `${trail}.${k}`)
+        }
+        return
+      }
+      assert.fail(`Non-JSON value (${typeof val}) at ${trail}`)
+    }
+
+    const now = Date.now()
+    const quotas = new QuotaEngine({ nowFn: () => now })
+    // Simulate persisted quotasCache.v1 where codex/claude omit officialQuotaAvailable
+    quotas.loadFromCache({
+      version: 1,
+      syncedAt: now - 5_000,
+      coveredProviders: ['codex', 'claude', 'antigravity'],
+      providers: [
+        {
+          provider: 'codex',
+          label: 'Codex',
+          status: 'ok',
+          error: null,
+          accountEmail: 'dev@example.com',
+          authKind: 'oauth',
+          session: { usedPercent: 12, remainingPercent: 88, resetsAt: null, resetInSec: 3600 },
+          weekly: null,
+          pools: [],
+          resetCredits: null,
+          accounts: [],
+          updatedAt: now - 5_000
+        },
+        {
+          provider: 'claude',
+          label: 'Claude',
+          status: 'ok',
+          error: null,
+          accountEmail: null,
+          authKind: null,
+          session: null,
+          weekly: null,
+          pools: [],
+          resetCredits: null,
+          accounts: [],
+          updatedAt: now - 5_000
+        },
+        {
+          provider: 'antigravity',
+          label: 'Antigravity',
+          status: 'ok',
+          error: null,
+          accountEmail: 'dev@example.com',
+          authKind: 'oauth',
+          session: null,
+          weekly: null,
+          pools: [],
+          resetCredits: null,
+          accounts: [],
+          updatedAt: now - 5_000,
+          officialQuotaAvailable: false
+        }
+      ]
+    })
+
+    const quotaSnap = quotas.getSnapshot([], new PricingEngine(), now)
+    assertStrictJsonSafe(quotaSnap, 'quotas')
+    assert.equal(Object.prototype.hasOwnProperty.call(quotaSnap.providers[0], 'officialQuotaAvailable'), false)
+    assert.equal(quotaSnap.providers.find((p) => p.provider === 'antigravity')?.officialQuotaAvailable, false)
+
+    // Verify sanitizeJsonValue strips undefined and normalizes NaN/Infinity/-Infinity/bigint
+    const sanitize = (workerModule as unknown as { sanitizeJsonValue?: <T>(v: T) => T }).sanitizeJsonValue
+    assert.equal(typeof sanitize, 'function', 'worker.ts must export sanitizeJsonValue')
+    const dirty = {
+      ok: true,
+      undefKey: undefined,
+      nanVal: Number.NaN,
+      infVal: Number.POSITIVE_INFINITY,
+      negInfVal: Number.NEGATIVE_INFINITY,
+      nested: { keep: 'yes', drop: undefined, arr: [1, undefined, Number.NaN, { a: undefined, b: 2 }] }
+    }
+    const clean = sanitize!(dirty) as Record<string, unknown>
+    assertStrictJsonSafe(clean, 'sanitized')
+    assert.equal(Object.prototype.hasOwnProperty.call(clean, 'undefKey'), false)
+    assert.equal(clean.nanVal, 0)
+    assert.equal(clean.infVal, 0)
+    assert.equal(clean.negInfVal, 0)
+    assert.deepEqual((clean.nested as Record<string, unknown>).arr, [1, null, 0, { b: 2 }])
+  })
+
+  test('IPC-2: large multi-agent multi-source DashboardSnapshot caps byProject with 100% conservation and stays strictly under 220 KiB (< 256 KiB IPC limit)', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-ipc-budget-'))
+    const homeDir = path.join(tmpRoot, 'home')
+    const orcaBase = path.join(homeDir, 'orca', 'workspaces')
+    fs.mkdirSync(orcaBase, { recursive: true })
+
+    try {
+      const now = Date.now()
+      const sessions: SessionTranscriptState[] = []
+      const agents: Array<'claude' | 'codex' | 'antigravity' | 'gemini'> = ['claude', 'codex', 'antigravity', 'gemini']
+      const extClients = ['VS Code', 'Cursor', 'Codex Desktop', 'Windsurf', 'Zed', 'Terminal']
+
+      // Build 180 distinct projects across day/week/month and mixed Orca + External + CLI sources
+      for (let i = 0; i < 180; i++) {
+        const agent = agents[i % agents.length]
+        const isOrca = i % 3 === 0
+        const isCli = i % 3 === 1
+        const projDir = isOrca
+          ? path.join(orcaBase, `project-${String(i).padStart(3, '0')}`, 'feat-branch')
+          : path.join(tmpRoot, 'external-repos', `external-project-${String(i).padStart(3, '0')}`)
+        const s = createEmptySessionState(
+          `sess-${String(i).padStart(3, '0')}`,
+          agent,
+          path.join(homeDir, `.${agent}`, 'sessions', `sess-${i}.jsonl`)
+        )
+        s.cwd = projDir
+        const ageMs = i < 40 ? 60_000 * (i + 1) : i < 100 ? 86_400_000 * ((i % 5) + 1) : 86_400_000 * ((i % 25) + 2)
+        s.updatedAtMs = now - ageMs
+        s.createdAtMs = now - ageMs - 10_000
+        if (isOrca) {
+          s.provenanceSignals = { originator: 'orca_desktop', source: 'vscode', sourceDirKind: 'codex-shared' }
+        } else if (isCli) {
+          s.provenanceSignals = { originator: 'codex_cli_rs', source: 'cli', sourceDirKind: 'codex-shared' }
+        } else {
+          s.provenanceSignals = {
+            originator: extClients[i % extClients.length],
+            source: 'vscode',
+            sourceDirKind: 'codex-shared'
+          }
+        }
+        const model = `model-${agent}-${i % 24}`
+        s.latestModel = model
+        s.turnsByKey.set('t1', {
+          turnKey: 't1',
+          timestampMs: now - ageMs,
+          input: 1000 + i * 10,
+          output: 400 + i * 5,
+          reasoning: 100,
+          cacheRead: 200,
+          cacheWrite: 50,
+          total: 1750 + i * 15,
+          durationSec: 2,
+          tps: 250,
+          model,
+          explicitCostUsd: +(0.01 * (i + 1)).toFixed(6)
+        })
+        sessions.push(s)
+      }
+
+      const rawSnap = buildDashboardSnapshot(
+        sessions,
+        emptyJournal(),
+        new PricingEngine(),
+        {
+          focusedId: null,
+          focusedName: null,
+          focusedBranch: null,
+          focusedPath: null,
+          knownWorkspaces: [],
+          liveAgents: [],
+          homeDir
+        },
+        now
+      )
+
+      // Period conservation holds even with 180 distinct projects (capped into top-N + Other)
+      assertPeriodConservation('ipc.all.month', rawSnap.periods.all.month)
+      assert.ok(
+        (rawSnap.periods.all.month.byProject?.length ?? 0) <= 13,
+        `Expected capped byProject (<= 13 rows), got ${rawSnap.periods.all.month.byProject?.length}`
+      )
+      const otherProj = rawSnap.periods.all.month.byProject?.find((r) => r.projectKey === '__other__')
+      assert.ok(otherProj, 'Expected merged __other__ project row when > 12 projects exist')
+
+      const boundFn = (
+        workerModule as unknown as {
+          boundDashboardSnapshotForIpc?: (snap: DashboardSnapshot, maxBytes?: number) => DashboardSnapshot
+        }
+      ).boundDashboardSnapshotForIpc
+      assert.equal(typeof boundFn, 'function', 'worker.ts must export boundDashboardSnapshotForIpc')
+
+      // Stress-test boundDashboardSnapshotForIpc with an oversized synthetic snapshot (> 256 KiB)
+      const bloatedSnap: DashboardSnapshot = JSON.parse(JSON.stringify(rawSnap))
+      // Inflate sessions and byProject to guarantee input > 280 KiB (non-vacuous RED-GREEN proof)
+      while (Buffer.byteLength(JSON.stringify(bloatedSnap), 'utf8') < 280 * 1024) {
+        bloatedSnap.sessions.push(...rawSnap.sessions.slice(0, 20))
+        bloatedSnap.periods.all.month.byProject?.push(...(rawSnap.periods.all.month.byProject ?? []))
+      }
+      const bloatedBytes = Buffer.byteLength(JSON.stringify(bloatedSnap), 'utf8')
+      assert.ok(bloatedBytes > 256 * 1024, `Precondition: bloated snapshot must exceed 256 KiB (got ${bloatedBytes})`)
+
+      const bounded = boundFn!(bloatedSnap)
+      const boundedBytes = Buffer.byteLength(JSON.stringify(bounded), 'utf8')
+      assert.ok(
+        boundedBytes < 220 * 1024,
+        `Expected bounded snapshot < 220 KiB (< 256 KiB IPC limit), got ${boundedBytes} B (${(boundedBytes / 1024).toFixed(1)} KiB)`
+      )
+
+      // Also verify the normal unfocused 180-project snapshot bounds cleanly while preserving All/Orca/External
+      const normalBounded = boundFn!(rawSnap)
+      const normalBytes = Buffer.byteLength(JSON.stringify(normalBounded), 'utf8')
+      assert.ok(
+        normalBytes < 220 * 1024,
+        `Expected 180-project snapshot < 220 KiB, got ${normalBytes} B (${(normalBytes / 1024).toFixed(1)} KiB)`
+      )
+      assert.equal(normalBounded.periods.all.month.tokens.total, rawSnap.periods.all.month.tokens.total)
+      assert.ok(normalBounded.periods.all.month.provenance, 'Expected period provenance preserved')
+      assert.ok(normalBounded.periodsBySource, 'Expected periodsBySource preserved for instant source switching')
+      assert.equal(
+        normalBounded.periodsBySource.orca.all.month.tokens.total +
+          normalBounded.periodsBySource.external.all.month.tokens.total,
+        rawSnap.periods.all.month.tokens.total
+      )
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }
