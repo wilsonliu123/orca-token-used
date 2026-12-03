@@ -2,19 +2,27 @@ import crypto from 'node:crypto'
 import fs, { type Dirent, type Stats } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { defaultOrcaAppDataDirs, type JournalIndex, readOrcaJournalIndex } from './journal'
+import {
+  defaultOrcaAppDataDirs,
+  inferAgentFromTerminalTitle,
+  type JournalIndex,
+  readOrcaJournalIndex
+} from './journal'
 import {
   applyAntigravityLines,
   applyClaudeLines,
   applyCodexLines,
+  cleanProvenanceToken,
   cleanSubagentLabel,
   createEmptySessionState,
   parseGeminiSessionJson,
   readCompleteJsonlChunk,
+  type SessionProvenanceSignals,
   type SessionTranscriptState,
-  type SpawnedSubagentMeta
+  type SpawnedSubagentMeta,
+  type TranscriptDirKind
 } from './parsers'
-import type { AgentKind } from './protocol'
+import type { AgentKind, OrcaLiveAgentInfo } from './protocol'
 
 export interface ScannerOptions {
   homeDir?: string
@@ -31,10 +39,13 @@ export interface DiscoveredFile {
   sizeBytes: number
 }
 
-export const HISTORICAL_CACHE_STORAGE_KEY = 'historicalSessions.v6'
+export const HISTORICAL_CACHE_STORAGE_KEY = 'historicalSessions.v7'
+export const LEGACY_HISTORICAL_CACHE_STORAGE_KEY = 'historicalSessions.v6'
 
 const MAX_HISTORICAL_CACHE_FILES = 2500
 const MAX_HISTORICAL_SKIP_FILES = 3000
+const MAX_OBSERVED_ORCA_KEYS = 500
+const MAX_OBSERVED_ORCA_BYTES = 32 * 1024
 export const MAX_HISTORICAL_CACHE_BYTES = 920 * 1024
 const RECENT_FULL_DETAIL_BUDGET_BYTES = 320 * 1024
 const MAX_SINGLE_FULL_ENTRY_BYTES = 64 * 1024
@@ -59,6 +70,13 @@ export interface CachedTurnSummary {
   cost?: number | null
   /** Aggregated turn count when compacted (>1) */
   n?: number
+}
+
+export interface CachedProvenanceSignals {
+  orig?: string
+  src?: string
+  ep?: string
+  om?: 1
 }
 
 export interface CachedFileSummary {
@@ -87,6 +105,8 @@ export interface CachedFileSummary {
   createdAtMs?: number
   updatedAtMs: number
   lastEventState?: 'working' | 'waiting' | 'done' | null
+  prov?: CachedProvenanceSignals
+  orcaObs?: 1
   turns: CachedTurnSummary[]
 }
 
@@ -96,6 +116,8 @@ export type CachedSkippedEntry = [number, number, AgentKind, 0 | 1]
 export interface HistoricalCachePayload {
   files: Record<string, CachedFileSummary>
   skipped?: Record<string, CachedSkippedEntry>
+  /** Session keys (`<agent>:<sessionId>`) observed running inside an Orca terminal. */
+  observedOrca?: string[]
 }
 
 export interface ScanAsyncOptions {
@@ -142,6 +164,154 @@ function resolveCanonicalPathCached(
 
 function isAgentKind(value: unknown): value is AgentKind {
   return value === 'claude' || value === 'codex' || value === 'antigravity' || value === 'gemini'
+}
+
+function mapScannerAgentKind(raw: string | null | undefined): AgentKind | null {
+  switch (raw?.trim().toLowerCase()) {
+    case 'claude': case 'claude-code': case 'claude code': return 'claude'
+    case 'codex': case 'openai-codex': case 'openai codex': return 'codex'
+    case 'antigravity': case 'agy': return 'antigravity'
+    case 'gemini': case 'gemini-cli': case 'gemini cli': return 'gemini'
+    default: return null
+  }
+}
+
+function normalizePathForPrefix(p: string): string {
+  const trimmed = p.trim().replace(/[\\/]+$/, '')
+  if (!trimmed) return ''
+  try {
+    return fs.realpathSync.native(trimmed).replace(/\\/g, '/')
+  } catch {
+    return path.resolve(trimmed).replace(/\\/g, '/')
+  }
+}
+
+function pathMatchesPrefix(target: string, prefix: string): boolean {
+  if (!target || !prefix) return false
+  const caseInsensitive =
+    process.platform === 'win32' ||
+    /^[a-z]:\//i.test(target) ||
+    /^[a-z]:\//i.test(prefix)
+  const t = caseInsensitive ? target.toLowerCase() : target
+  const p = caseInsensitive ? prefix.toLowerCase() : prefix
+  return t === p || t.startsWith(p + '/')
+}
+
+/**
+ * Classifies the transcript directory root without ever treating Codex shared/hardlinked
+ * directories (`codex-runtime-home`, `codex-accounts`) as Orca-owned.
+ */
+export function inferSourceDirKind(
+  agent: AgentKind,
+  filePath: string,
+  homeDir?: string,
+  orcaAppDirs?: readonly string[]
+): TranscriptDirKind {
+  if (agent === 'codex') return 'codex-shared'
+  if (agent === 'claude') return 'claude-home'
+  if (agent === 'gemini') return 'gemini-cli'
+  if (agent === 'antigravity') {
+    const rawFile = filePath.replace(/\\/g, '/').replace(/\/+$/, '')
+    const normFile = normalizePathForPrefix(filePath)
+    const fileCandidates = normFile && normFile !== rawFile ? [normFile, rawFile] : [rawFile]
+    const normFileLower = (normFile || rawFile).toLowerCase()
+    if (orcaAppDirs) {
+      for (const od of orcaAppDirs) {
+        const normOd = normalizePathForPrefix(od)
+        const rawOd = od.replace(/\\/g, '/').replace(/\/+$/, '')
+        for (const fc of fileCandidates) {
+          if ((normOd && pathMatchesPrefix(fc, normOd)) || (rawOd && pathMatchesPrefix(fc, rawOd))) {
+            return 'orca-managed'
+          }
+        }
+      }
+    }
+    if (
+      normFileLower.includes('/antigravity-chat/') ||
+      normFileLower.includes('/antigravity-accounts/')
+    ) {
+      return 'orca-managed'
+    }
+    if (homeDir) {
+      const normHome = normalizePathForPrefix(homeDir)
+      const rawHome = homeDir.replace(/\\/g, '/').replace(/\/+$/, '')
+      const homes = normHome && normHome !== rawHome ? [normHome, rawHome] : [rawHome]
+      for (const h of homes) {
+        if (!h) continue
+        for (const fc of fileCandidates) {
+          if (pathMatchesPrefix(fc, `${h}/.gemini/antigravity/brain`)) return 'agy-ide'
+          if (pathMatchesPrefix(fc, `${h}/.gemini/antigravity-cli/brain`)) return 'agy-cli'
+        }
+      }
+    }
+    if (normFileLower.includes('/.gemini/antigravity-cli/brain/')) return 'agy-cli'
+    if (normFileLower.includes('/.gemini/antigravity/brain/')) return 'agy-ide'
+  }
+  return 'unknown'
+}
+
+function serializeProvenanceSignals(
+  signals: SessionProvenanceSignals | undefined
+): CachedProvenanceSignals | undefined {
+  if (!signals) return undefined
+  const out: CachedProvenanceSignals = {}
+  const orig = cleanProvenanceToken(signals.originator)
+  const src = cleanProvenanceToken(signals.source)
+  const ep = cleanProvenanceToken(signals.entrypoint)
+  if (orig) out.orig = orig
+  if (src) out.src = src
+  if (ep) out.ep = ep
+  if (signals.orcaMarker) out.om = 1
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function hydrateProvenanceSignals(
+  raw: CachedProvenanceSignals | undefined,
+  agent: AgentKind,
+  filePath: string,
+  homeDir: string,
+  orcaAppDirs: readonly string[]
+): SessionProvenanceSignals {
+  const signals: SessionProvenanceSignals = {}
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const orig = cleanProvenanceToken(raw.orig)
+    const src = cleanProvenanceToken(raw.src)
+    const ep = cleanProvenanceToken(raw.ep)
+    if (orig) signals.originator = orig
+    if (src) signals.source = src
+    if (ep) signals.entrypoint = ep
+    if (raw.om === 1) signals.orcaMarker = true
+  }
+  signals.sourceDirKind = inferSourceDirKind(agent, filePath, homeDir, orcaAppDirs)
+  return signals
+}
+
+function hasExplicitExternalOriginSignal(st: SessionTranscriptState): boolean {
+  const sig = st.provenanceSignals
+  if (!sig) return false
+  if (st.agent === 'antigravity' && sig.sourceDirKind === 'agy-ide') return true
+  if (st.agent === 'codex') {
+    const orig = (sig.originator || '').trim().toLowerCase()
+    const src = (sig.source || '').trim().toLowerCase()
+    if (
+      orig &&
+      orig !== 'orca_desktop' &&
+      orig !== 'codex-tui' &&
+      orig !== 'codex_tui' &&
+      orig !== 'codex_exec' &&
+      orig !== 'codex-exec' &&
+      orig !== 'codex_cli_rs' &&
+      orig !== 'codex'
+    ) {
+      return true
+    }
+    if (orig !== 'orca_desktop' && src === 'vscode') return true
+  }
+  if (st.agent === 'claude') {
+    const ep = (sig.entrypoint || '').trim().toLowerCase()
+    if (ep && ep !== 'cli' && ep !== 'sdk-cli') return true
+  }
+  return false
 }
 
 function jsonUtf8Bytes(value: unknown): number {
@@ -316,6 +486,9 @@ function buildCachedFileSummary(
   if (st.subagentId) summary.subagentId = st.subagentId
   if (st.subagentName) summary.subagentName = st.subagentName
   if (st.subagentRole) summary.subagentRole = st.subagentRole
+  const serializedProv = serializeProvenanceSignals(st.provenanceSignals)
+  if (serializedProv) summary.prov = serializedProv
+  if (st.orcaObserved) summary.orcaObs = 1
   if (metaStamp !== undefined) {
     summary.subagentMetaMtimeMs = metaStamp ? metaStamp.mtimeMs : null
     summary.subagentMetaSize = metaStamp ? metaStamp.size : null
@@ -580,7 +753,12 @@ function ingestJsonlTranscript(
   disc: DiscoveredFile,
   existing: SessionTranscriptState | undefined,
   subagentMetaByFile?: Map<string, SubagentMetaStamp | null>,
-  maxBytesPerCall?: number
+  maxBytesPerCall?: number,
+  provenanceContext?: {
+    homeDir: string
+    orcaAppDirs: readonly string[]
+    observedOrcaKeys: ReadonlySet<string>
+  }
 ): { state: SessionTranscriptState; chunkMtimeMs: number; hasMore: boolean; changed: boolean } | null {
   const liveStat = safeStat(disc.filePath)
   if (!liveStat || !liveStat.isFile()) return null
@@ -588,11 +766,33 @@ function ingestJsonlTranscript(
   const prevOffset = existing?.offsetBytes ?? -1
   const prevSize = existing?.lastSizeBytes ?? -1
   const prevMtime = existing?.lastMtimeMs ?? -1
+  const prevOrcaObserved = Boolean(existing?.orcaObserved)
+
+  const applyDirAndObservation = (st: SessionTranscriptState): void => {
+    const dirKind = inferSourceDirKind(
+      st.agent,
+      st.filePath,
+      provenanceContext?.homeDir,
+      provenanceContext?.orcaAppDirs
+    )
+    if (!st.provenanceSignals) {
+      st.provenanceSignals = { sourceDirKind: dirKind }
+    } else if (!st.provenanceSignals.sourceDirKind) {
+      st.provenanceSignals.sourceDirKind = dirKind
+    }
+    if (
+      prevOrcaObserved ||
+      provenanceContext?.observedOrcaKeys.has(`${st.agent}:${st.sessionId}`)
+    ) {
+      st.orcaObserved = true
+    }
+  }
 
   const resetState = (): SessionTranscriptState => {
     const fresh = createEmptySessionState(disc.sessionIdHint, disc.agent, disc.filePath)
     subagentMetaByFile?.delete(disc.filePath)
     applyClaudeSubagentFileHints(fresh, subagentMetaByFile)
+    applyDirAndObservation(fresh)
     statesByFile.set(disc.filePath, fresh)
     return fresh
   }
@@ -636,6 +836,7 @@ function ingestJsonlTranscript(
     disc.mtimeMs = chunk.mtimeMs
     if (state.updatedAtMs === 0) state.updatedAtMs = chunk.mtimeMs
     if (state.createdAtMs === 0) state.createdAtMs = chunk.mtimeMs
+    applyDirAndObservation(state)
     const changed =
       !existing ||
       compactedChanged ||
@@ -746,11 +947,105 @@ export class TranscriptScanner {
   private geminiProjectMap = new Map<string, string>()
   private dirtyHistoricalCache = false
   private disabledAgents = new Set<AgentKind>()
+  private observedOrcaSessionKeys = new Set<string>()
 
   constructor(options: ScannerOptions = {}) {
     this.homeDir = options.homeDir ?? (process.env.TOKEN_PULSE_HOME_DIR || os.homedir())
     this.orcaAppDirs = options.orcaAppDirs ?? defaultOrcaAppDataDirs(this.homeDir)
     this.lookbackDays = options.lookbackDays ?? 65
+  }
+
+  getHomeDir(): string {
+    return this.homeDir
+  }
+
+  getOrcaAppDirs(): readonly string[] {
+    return this.orcaAppDirs
+  }
+
+  private getProvenanceContext() {
+    return {
+      homeDir: this.homeDir,
+      orcaAppDirs: this.orcaAppDirs,
+      observedOrcaKeys: this.observedOrcaSessionKeys
+    }
+  }
+
+  private rememberObservedOrcaKey(key: string): boolean {
+    if (this.observedOrcaSessionKeys.has(key)) {
+      // Refresh recency for LRU ordering without re-dirtying cache
+      this.observedOrcaSessionKeys.delete(key)
+      this.observedOrcaSessionKeys.add(key)
+      return false
+    }
+    if (this.observedOrcaSessionKeys.size >= MAX_OBSERVED_ORCA_KEYS) {
+      const oldest = this.observedOrcaSessionKeys.values().next().value
+      if (oldest !== undefined) this.observedOrcaSessionKeys.delete(oldest)
+    }
+    this.observedOrcaSessionKeys.add(key)
+    return true
+  }
+
+  /**
+   * Records runtime Orca terminal observations from `agents.list` (non-null `terminalId`)
+   * in memory and marks the historical cache dirty so sessions remain `'orca'` after the
+   * terminal closes and the plugin reloads.
+   */
+  recordObservedOrcaAgents(liveAgents: readonly OrcaLiveAgentInfo[], now = Date.now()): boolean {
+    let changed = false
+    for (const la of liveAgents) {
+      if (!la.terminalId || !la.terminalId.trim()) continue
+      const kind = la.agent ? mapScannerAgentKind(la.agent) : inferAgentFromTerminalTitle(la.title)
+      if (!kind || this.disabledAgents.has(kind)) continue
+
+      const sid = typeof la.sessionId === 'string' ? la.sessionId.trim() : ''
+      if (sid) {
+        const key = `${kind}:${sid}`
+        if (this.rememberObservedOrcaKey(key)) changed = true
+        for (const st of this.statesByFile.values()) {
+          if (st.agent === kind && st.sessionId === sid && !st.orcaObserved) {
+            st.orcaObserved = true
+            changed = true
+          }
+        }
+        continue
+      }
+
+      // Workspace + agent fallback only for active (non-done) terminals that have not reported a sessionId yet.
+      if (la.state !== 'done' && la.workspacePath) {
+        const normWs = normalizePathForPrefix(la.workspacePath)
+        if (!normWs) continue
+        const candidates: SessionTranscriptState[] = []
+        for (const st of this.statesByFile.values()) {
+          if (st.agent !== kind || st.isSubagent || st.isInternalHelper) continue
+          if (hasExplicitExternalOriginSignal(st)) continue
+          if (!st.cwd) continue
+          const normCwd = normalizePathForPrefix(st.cwd)
+          if (!pathMatchesPrefix(normCwd, normWs)) continue
+          const touchMs = Math.max(st.updatedAtMs, st.lastMtimeMs)
+          const hasStartedAt = typeof la.stateStartedAt === 'number' && la.stateStartedAt > 0
+          const matchesWindow = hasStartedAt
+            ? touchMs >= la.stateStartedAt - 60_000 && now - touchMs <= 15 * 60_000
+            : now - touchMs <= 15 * 60_000
+          if (matchesWindow) {
+            candidates.push(st)
+          }
+        }
+        if (candidates.length === 1) {
+          const hit = candidates[0]
+          const key = `${hit.agent}:${hit.sessionId}`
+          if (this.rememberObservedOrcaKey(key)) changed = true
+          if (!hit.orcaObserved) {
+            hit.orcaObserved = true
+            changed = true
+          }
+        }
+      }
+    }
+    if (changed) {
+      this.dirtyHistoricalCache = true
+    }
+    return changed
   }
 
   setKnownWorkspacePaths(paths: Iterable<string>): void {
@@ -765,10 +1060,18 @@ export class TranscriptScanner {
     const payload = raw as {
       files?: Record<string, CachedFileSummary>
       skipped?: Record<string, CachedSkippedEntry>
+      observedOrca?: unknown
     }
     const items = payload.files
     const skippedItems = payload.skipped
-    if ((!items || typeof items !== 'object') && (!skippedItems || typeof skippedItems !== 'object')) return
+    const observedOrcaItems = Array.isArray(payload.observedOrca) ? payload.observedOrca : null
+    if (
+      (!items || typeof items !== 'object') &&
+      (!skippedItems || typeof skippedItems !== 'object') &&
+      !observedOrcaItems
+    ) {
+      return
+    }
 
     const cutoffMs = Date.now() - this.lookbackDays * 86_400_000
     const dirRealpathCache = new Map<string, string | null>()
@@ -824,6 +1127,16 @@ export class TranscriptScanner {
           typeof item.subagentId === 'string' && item.subagentId.trim() ? item.subagentId.trim() : null
         st.subagentName = cleanSubagentLabel(item.subagentName)
         st.subagentRole = cleanSubagentLabel(item.subagentRole)
+        st.provenanceSignals = hydrateProvenanceSignals(
+          item.prov,
+          item.agent,
+          filePath,
+          this.homeDir,
+          this.orcaAppDirs
+        )
+        if (item.orcaObs === 1) {
+          st.orcaObserved = true
+        }
         if (st.agent === 'claude' && st.isSubagent) {
           if (item.subagentMetaMtimeMs === null) {
             this.subagentMetaByFile.set(filePath, null)
@@ -941,6 +1254,34 @@ export class TranscriptScanner {
         })
       }
     }
+
+    // Hydrate `observedOrca` LAST (iterating oldest-to-newest from the newest-first array)
+    // so archived files never evict today's unarchived terminal observations and LRU order is preserved.
+    if (observedOrcaItems) {
+      const hydratedObserved = new Set<string>()
+      for (let i = observedOrcaItems.length - 1; i >= 0; i--) {
+        const rawKey = observedOrcaItems[i]
+        if (typeof rawKey !== 'string') continue
+        const trimmed = rawKey.trim()
+        const colonIdx = trimmed.indexOf(':')
+        if (colonIdx <= 0 || colonIdx >= trimmed.length - 1) continue
+        const agentPrefix = trimmed.slice(0, colonIdx)
+        if (!isAgentKind(agentPrefix)) continue
+        if (this.disabledAgents.has(agentPrefix)) {
+          this.dirtyHistoricalCache = true
+          continue
+        }
+        this.rememberObservedOrcaKey(trimmed)
+        hydratedObserved.add(trimmed)
+      }
+      if (hydratedObserved.size > 0) {
+        for (const st of this.statesByFile.values()) {
+          if (!st.orcaObserved && hydratedObserved.has(`${st.agent}:${st.sessionId}`)) {
+            st.orcaObserved = true
+          }
+        }
+      }
+    }
   }
 
   hasDirtyHistoricalCache(): boolean {
@@ -979,6 +1320,31 @@ export class TranscriptScanner {
     let addedFiles = 0
     let nonSubagentMetaCount = 0
 
+    // Reserve `observedOrca` FIRST (newest-first, bounded to <=32 KiB) so today's terminal observations
+    // are never starved by historical files or skip markers under the 920 KiB total cache cap.
+    let reservedObservedList: string[] = []
+    if (this.observedOrcaSessionKeys.size > 0) {
+      const obsWrapperBytes = 18 // ,"observedOrca":[]
+      let obsBytes = 0
+      const newestFirst = Array.from(this.observedOrcaSessionKeys).reverse()
+      for (const key of newestFirst) {
+        const colonIdx = key.indexOf(':')
+        const agentPrefix = colonIdx > 0 ? key.slice(0, colonIdx) : ''
+        if (!isAgentKind(agentPrefix) || this.disabledAgents.has(agentPrefix)) continue
+        const entryBytes = (reservedObservedList.length === 0 ? obsWrapperBytes : 1) + jsonUtf8Bytes(key)
+        if (
+          obsBytes + entryBytes > MAX_OBSERVED_ORCA_BYTES ||
+          usedBytes + obsBytes + entryBytes > MAX_HISTORICAL_CACHE_BYTES
+        ) {
+          break
+        }
+        obsBytes += entryBytes
+        reservedObservedList.push(key)
+      }
+      usedBytes += obsBytes
+    }
+
+    const archivedObservedKeys = new Set<string>()
     for (const [filePath, st] of candidates) {
       const wantsFullDetail = st.lastMtimeMs >= fullTurnCutoffMs
       const keepSessionMeta =
@@ -1036,11 +1402,16 @@ export class TranscriptScanner {
       }
       usedBytes += entryBytes
       files[filePath] = summary
+      if (summary.orcaObs === 1) {
+        archivedObservedKeys.add(`${st.agent}:${st.sessionId}`)
+      }
       addedFiles++
       if (!st.isSubagent && keepSessionMeta) {
         nonSubagentMetaCount++
       }
     }
+
+    const outPayload: HistoricalCachePayload = { files }
 
     const skipEntries = Array.from(this.skippedFiles.entries())
       .filter(
@@ -1076,11 +1447,19 @@ export class TranscriptScanner {
         addedSkips++
       }
       if (addedSkips > 0) {
-        return { files, skipped }
+        outPayload.skipped = skipped
       }
     }
 
-    return { files }
+    if (reservedObservedList.length > 0) {
+      // Drop keys already persisted via `orcaObs: 1` in `files` to avoid duplication
+      const dedupedObserved = reservedObservedList.filter((key) => !archivedObservedKeys.has(key))
+      if (dedupedObserved.length > 0) {
+        outPayload.observedOrca = dedupedObserved
+      }
+    }
+
+    return outPayload
   }
 
   getJournalIndex(): JournalIndex {
@@ -1218,6 +1597,14 @@ export class TranscriptScanner {
       this.skippedFiles.delete(filePath)
       this.dirtyHistoricalCache = true
     }
+    for (const key of Array.from(this.observedOrcaSessionKeys)) {
+      const colonIdx = key.indexOf(':')
+      const agentPrefix = colonIdx > 0 ? key.slice(0, colonIdx) : ''
+      if (isAgentKind(agentPrefix) && next.has(agentPrefix)) {
+        this.observedOrcaSessionKeys.delete(key)
+        this.dirtyHistoricalCache = true
+      }
+    }
     this.lastJournalRefreshMs = 0
     // Force a fresh discovery so re-enabled agents are picked up immediately, while keeping
     // `hasCompletedDiscovery` monotonic so pollHotFiles never falls back to a blocking sync scan.
@@ -1291,12 +1678,21 @@ export class TranscriptScanner {
 
   private ingestGeminiJsonFile(disc: DiscoveredFile, todayStartMs: number): void {
     try {
+      const existing = this.statesByFile.get(disc.filePath)
       const raw = fs.readFileSync(disc.filePath, 'utf8')
       const parsed = parseGeminiSessionJson(disc.filePath, raw, this.geminiProjectMap)
       if (parsed) {
         parsed.offsetBytes = disc.sizeBytes
         parsed.lastSizeBytes = disc.sizeBytes
         parsed.lastMtimeMs = disc.mtimeMs
+        const dirKind = inferSourceDirKind('gemini', disc.filePath, this.homeDir, this.orcaAppDirs)
+        parsed.provenanceSignals = {
+          ...(parsed.provenanceSignals ?? {}),
+          sourceDirKind: dirKind
+        }
+        if (existing?.orcaObserved || this.observedOrcaSessionKeys.has(`gemini:${parsed.sessionId}`)) {
+          parsed.orcaObserved = true
+        }
         this.statesByFile.set(disc.filePath, parsed)
         this.recordArchivedOutcome(disc.filePath, parsed, disc.mtimeMs, todayStartMs, false)
       }
@@ -1392,7 +1788,9 @@ export class TranscriptScanner {
         this.statesByFile,
         disc,
         existing,
-        this.subagentMetaByFile
+        this.subagentMetaByFile,
+        undefined,
+        this.getProvenanceContext()
       )
       if (ingested) {
         this.recordArchivedOutcome(
@@ -1471,7 +1869,9 @@ export class TranscriptScanner {
         this.statesByFile,
         disc,
         existing,
-        this.subagentMetaByFile
+        this.subagentMetaByFile,
+        undefined,
+        this.getProvenanceContext()
       )
       if (ingested) {
         this.recordArchivedOutcome(
@@ -1613,7 +2013,8 @@ export class TranscriptScanner {
               disc,
               existing,
               this.subagentMetaByFile,
-              maxBytesPerSlice
+              maxBytesPerSlice,
+              this.getProvenanceContext()
             )
             if (!ingested) break
             this.recordArchivedOutcome(

@@ -937,8 +937,11 @@ export class QuotaEngine {
         resetCredits: parseResetCredits(rec.resetCredits),
         accounts,
         updatedAt: asFiniteNumber(rec.updatedAt),
-        officialQuotaAvailable:
-          rec.officialQuotaAvailable === false ? false : rec.officialQuotaAvailable === true ? true : undefined,
+        ...(rec.officialQuotaAvailable === false
+          ? { officialQuotaAvailable: false }
+          : rec.officialQuotaAvailable === true
+            ? { officialQuotaAvailable: true }
+            : {}),
         local: {
           window5h: emptyLocalQuotaUsageWindow(),
           window7d: emptyLocalQuotaUsageWindow()
