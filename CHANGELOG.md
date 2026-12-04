@@ -2,6 +2,15 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.2.12] - 2026-12-04
+
+### Changed
+
+- **Memoized & pre-sorted model pricing lookup**: Added a pre-sorted model-ID index (`sortedKnownIds`) and a bounded 512-entry `resolvedRateCache` in `PricingEngine.resolveRate()` (rebuilt and cleared on `constructor`, `loadFromCache`, and `syncOnline`), eliminating repeated per-turn key sorting that stalled the worker event loop on large local histories while preserving 100% bit-identical rates and costs (#27).
+- **Instant in-memory sidebar snapshot & non-blocking refresh**: Switched initial sidebar mount to `forceScan: false` (preserving `forceScan: true` on the manual Refresh button) and updated `dashboard.get` to return the IPC-bounded `latestSnapshot` immediately while triggering non-blocking background refresh on staleness or focused-workspace changes without cancelling cold-start Phase 1/2, paired with a monotonic `acceptSnapshot` guard against out-of-order pushes (#27).
+- **O(1) active-parent subagent lookup & exact period pre-filtering**: Replaced O(N²) `hasActiveChildSubagent` scans with a precomputed O(1) active-parent index and added exact `maxTurnTimestampMs` pre-filtering for `day` and `week` windows in `src/aggregator.ts` (#27).
+- **Non-blocking publish tail I/O & panel duplicate-render guard**: Made `publishSnapshot` status-bar updates and historical-cache flushes non-blocking (preserving clean shutdown durability in `deactivate()`) and added a full UI-signature duplicate-render guard in `src/panel/app.ts` to skip redundant DOM rebuilds for identical snapshots (#27).
+
 ## [0.2.11] - 2026-12-04
 
 ### Fixed
