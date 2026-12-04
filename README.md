@@ -26,7 +26,7 @@ The plugin uses Orca's `trusted-worker` profile. Orca will show the requested ac
 - Orca agent and terminal titles from the host API, with click-to-focus navigation for linked terminals.
 - Current model labels and provider-aware USD estimates, with one-click pricing sync in the footer.
 - 5-hour and weekly (7-day) quota gauges across Codex, Antigravity (Gemini and Claude/GPT model pools, or a `Local only` card with 5h/7d sparkbars, 7d model mix breakdown, and cache hit rate charts when official pools are unavailable), and Claude, paired with local rolling 5h/7d token and USD usage.
-- Non-blocking two-phase background startup scan with time-sliced `.jsonl` reading and an expanded budgeted history cache (up to 2,500 files within `<1 MiB` of plugin storage, plus helper/0-turn skip markers) so large transcript histories load progressively without stalling activation or live telemetry.
+- Instant in-memory snapshot rendering on sidebar open (with non-blocking background staleness/focus refresh and full-scan manual Refresh), backed by memoized model pricing, a non-blocking two-phase background startup scan with time-sliced `.jsonl` reading, and a budgeted history cache (up to 2,500 files within `<1 MiB` of plugin storage, plus helper/0-turn skip markers) so large transcript histories load without stalling activation or live telemetry.
 - Status-bar summary with quota waterlines in the tooltip and configurable warning/danger tone thresholds for daily spend and quota usage.
 - Online pricing refresh from OpenRouter and models.dev, with offline built-in rates.
 - Localized panel UI in Traditional Chinese, Simplified Chinese, English, Japanese, Korean, and Czech.
