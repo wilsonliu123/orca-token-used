@@ -2562,9 +2562,74 @@ export function resolveLiveEscapeAction(params: {
   return 'none'
 }
 
+export interface PanelRenderSignatureInput {
+  snap: DashboardSnapshot | null
+  tab: ViewTab
+  scope: ScopeMode
+  locale: string
+  lastPeriodTab: 'day' | 'week' | 'month'
+  statsBreakdown: StatsBreakdownMode
+  sourceFilter: SourceFilterMode
+  selectedLiveAgentKey: string | null
+  liveDetailAgentKey: string | null
+  liveDetailGeneratedAt: number
+  liveBotFilter: LiveBotFilter
+  pinnedTipSessionKey: string | null
+  isRefreshing: boolean
+  isRefreshingQuotas: boolean
+  isSyncingPricing: boolean
+  quotasError: string | null
+  collapsedGroups: CollapsedGroups
+  themeRevision: number
+  quotasRevision: number
+}
+
+export function computePanelRenderSignature(input: PanelRenderSignatureInput): string {
+  const q = input.snap?.quotas
+  const quotasSig = q
+    ? `${q.source}|${q.syncedAt ?? ''}|${q.refreshing ? 1 : 0}|${q.lastError ?? ''}`
+    : ''
+  const p = input.snap?.pricing
+  const pricingSig = p
+    ? `${p.source}|${p.syncedAt ?? ''}|${p.modelCount}|${p.lastError ?? ''}`
+    : ''
+  const botFilterSig =
+    input.liveBotFilter.kind === 'bot'
+      ? `bot:${input.liveBotFilter.botName}`
+      : input.liveBotFilter.kind
+  const collapsedSig = Object.keys(input.collapsedGroups)
+    .sort()
+    .map((k) => `${k}=${input.collapsedGroups[k] ? 1 : 0}`)
+    .join(',')
+  return JSON.stringify([
+    input.snap?.generatedAt ?? null,
+    input.snap?.workspace?.id ?? null,
+    quotasSig,
+    pricingSig,
+    input.tab,
+    input.scope,
+    input.locale,
+    input.lastPeriodTab,
+    input.statsBreakdown,
+    input.sourceFilter,
+    input.selectedLiveAgentKey,
+    input.liveDetailAgentKey,
+    input.liveDetailGeneratedAt,
+    botFilterSig,
+    input.pinnedTipSessionKey,
+    input.isRefreshing,
+    input.isRefreshingQuotas,
+    input.isSyncingPricing,
+    input.quotasError,
+    collapsedSig,
+    input.themeRevision,
+    input.quotasRevision
+  ])
+}
+
 let activeDocumentKeydownHandler: ((ev: KeyboardEvent) => void) | null = null
 
-function initBrowserPanel(): void {
+export function initBrowserPanel(): void {
   if (typeof document === 'undefined' || typeof window === 'undefined') return
   const appRoot = document.getElementById('app')
   if (!appRoot) return
@@ -2635,6 +2700,15 @@ function initBrowserPanel(): void {
   let isRefreshingQuotas = false
   let isSyncingPricing = false
   let quotasError: string | null = null
+  let lastRenderSignature: string | null = null
+  let themeRevision = 0
+  let quotasRevision = 0
+
+  function acceptSnapshot(nextSnap: DashboardSnapshot): boolean {
+    if (snapshot && nextSnap.generatedAt < snapshot.generatedAt) return false
+    snapshot = nextSnap
+    return true
+  }
 
   function resolveEffectiveLocale(): string {
     return typeof window.orca?.locale === 'string' && window.orca.locale
@@ -3108,6 +3182,32 @@ function initBrowserPanel(): void {
       ingestStreamAgent(activeExpandedAgent, snapshot?.generatedAt)
     }
 
+    const nextRenderSignature = computePanelRenderSignature({
+      snap: snapshot,
+      tab: currentTab,
+      scope: currentScope,
+      locale,
+      lastPeriodTab,
+      statsBreakdown,
+      sourceFilter: currentSourceFilter,
+      selectedLiveAgentKey,
+      liveDetailAgentKey: activeExpandedAgent?.sessionKey ?? null,
+      liveDetailGeneratedAt,
+      liveBotFilter: activeBotFilter,
+      pinnedTipSessionKey,
+      isRefreshing,
+      isRefreshingQuotas,
+      isSyncingPricing,
+      quotasError,
+      collapsedGroups,
+      themeRevision,
+      quotasRevision
+    })
+    if (nextRenderSignature === lastRenderSignature) {
+      return
+    }
+    lastRenderSignature = nextRenderSignature
+
     appRoot!.innerHTML = renderDashboardShellHtml({
       snap: snapshot,
       tab: currentTab,
@@ -3380,12 +3480,15 @@ function initBrowserPanel(): void {
         const freshQuotas = await window.orca.plugin.request('quotas.refresh', {})
         if (snapshot) {
           snapshot = { ...snapshot, quotas: freshQuotas }
+          quotasRevision++
         } else {
           const nextSnap = await window.orca.plugin.request('dashboard.get', {
             forceScan: false,
             locale: resolveEffectiveLocale()
           })
-          snapshot = { ...nextSnap, quotas: freshQuotas }
+          acceptSnapshot(nextSnap)
+          snapshot = { ...(snapshot ?? nextSnap), quotas: freshQuotas }
+          quotasRevision++
         }
       } catch (err) {
         quotasError = err instanceof Error ? err.message : String(err)
@@ -3416,11 +3519,12 @@ function initBrowserPanel(): void {
             window.orca.plugin.request('quotas.refresh', {})
           ])
           if (snapRes.status === 'fulfilled') {
-            snapshot = snapRes.value
+            acceptSnapshot(snapRes.value)
           }
           if (quotasRes.status === 'fulfilled') {
             if (snapshot) {
               snapshot = { ...snapshot, quotas: quotasRes.value }
+              quotasRevision++
             }
           } else {
             quotasError =
@@ -3433,11 +3537,11 @@ function initBrowserPanel(): void {
             console.error('Failed to refresh dashboard:', snapRes.reason)
           }
         } else {
-          snapshot = await window.orca.plugin.request('dashboard.get', {
+          const nextSnap = await window.orca.plugin.request('dashboard.get', {
             forceScan: true,
             locale: resolveEffectiveLocale()
           })
-          if (selectedLiveAgentKey && snapshot) {
+          if (acceptSnapshot(nextSnap) && selectedLiveAgentKey && snapshot) {
             const hit = findLiveAgent(snapshot, selectedLiveAgentKey)
             if (hit) liveDetailAgent = hit
           }
@@ -3460,10 +3564,11 @@ function initBrowserPanel(): void {
       renderApp()
       try {
         await window.orca.plugin.request('pricing.refresh', {})
-        snapshot = await window.orca.plugin.request('dashboard.get', {
+        const nextSnap = await window.orca.plugin.request('dashboard.get', {
           forceScan: false,
           locale: resolveEffectiveLocale()
         })
+        acceptSnapshot(nextSnap)
       } catch (err) {
         console.error('Failed to sync live pricing:', err)
       } finally {
@@ -3628,7 +3733,7 @@ function initBrowserPanel(): void {
       void window.orca.plugin
         .request('dashboard.get', { forceScan: false, locale: nextLocale })
         .then((nextSnap) => {
-          snapshot = nextSnap
+          if (!acceptSnapshot(nextSnap)) return
           renderApp()
         })
         .catch(() => {
@@ -3640,11 +3745,12 @@ function initBrowserPanel(): void {
     }, 1000)
 
     window.orca.on('theme', () => {
+      themeRevision++
       renderApp()
     })
 
     window.orca.plugin.on('dashboard.updated', (nextSnap) => {
-      snapshot = nextSnap
+      if (!acceptSnapshot(nextSnap)) return
       if (dropDisabledLiveDetail()) {
         renderApp()
         return
@@ -3716,11 +3822,11 @@ function initBrowserPanel(): void {
 
     void window.orca.plugin
       .request('dashboard.get', {
-        forceScan: true,
+        forceScan: false,
         locale: resolveEffectiveLocale()
       })
       .then((snap) => {
-        snapshot = snap
+        if (!acceptSnapshot(snap)) return
         if (selectedLiveAgentKey) {
           liveDetailAgent = findLiveAgent(snap, selectedLiveAgentKey) ?? liveDetailAgent
           dropDisabledLiveDetail()

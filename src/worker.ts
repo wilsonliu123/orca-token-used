@@ -1000,7 +1000,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const write = histPersistChain.then(async () => {
       if (stopped && !allowWhenStopped) return
       const now = Date.now()
-      if (!force && now - lastHistPersistMs < 30_000) return
+      if (!force && (phase2Running || now - lastHistPersistMs < 30_000)) return
       if (!scanner.hasDirtyHistoricalCache()) return
       const dirtyHist = scanner.consumeHistoricalCacheSnapshot(now)
       if (!dirtyHist) return
@@ -1129,6 +1129,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return bounded
   }
 
+  function scheduleStatusBarUpdate(snap: DashboardSnapshot): void {
+    setImmediate(() => {
+      if (stopped) return
+      void updateStatusBar(snap).catch(() => {
+        // Ignore status bar update failure
+      })
+    })
+  }
+
   async function publishSnapshot(forceHistFlush: boolean): Promise<DashboardSnapshot> {
     const snap = buildSnapshotFromCurrentState()
     if (stopped) return snap
@@ -1137,9 +1146,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     } catch {
       // Ignore if no panels are open
     }
-    await updateStatusBar(snap)
+    scheduleStatusBarUpdate(snap)
     if (!stopped) {
-      await flushHistoricalCache(forceHistFlush)
+      void flushHistoricalCache(forceHistFlush).catch(() => {
+        // Ignore background historical cache flush failure
+      })
     }
     return snap
   }
@@ -1336,13 +1347,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   disposables.push(
     orca.panels.handle('dashboard.get', async (input) => {
       if (stopped) return latestSnapshot ?? buildSnapshotFromCurrentState()
-      if (typeof input?.locale === 'string' && input.locale.trim() && input.locale !== currentLocale) {
-        currentLocale = input.locale.trim()
+      const requestedLocale = typeof input?.locale === 'string' ? input.locale.trim() : ''
+      if (requestedLocale && requestedLocale !== currentLocale) {
+        currentLocale = requestedLocale
         if (!stopped) {
-          try {
-            await orca.storage.set(LOCALE_STORAGE_KEY, currentLocale)
-          } catch {
-            // Ignore storage error
+          const localeToSave = currentLocale
+          setImmediate(() => {
+            if (stopped) return
+            void orca.storage.set(LOCALE_STORAGE_KEY, localeToSave).catch(() => {
+              // Ignore storage error
+            })
+          })
+          if (latestSnapshot) {
+            scheduleStatusBarUpdate(latestSnapshot)
           }
         }
       }
@@ -1350,11 +1367,34 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (input?.forceScan) {
         return await computeAndPublish(true)
       }
+      if (latestSnapshot !== null) {
+        const snapshotAgeMs = Date.now() - latestSnapshot.generatedAt
+        const isStale = snapshotAgeMs >= Math.max(1000, livePollSeconds * 1000)
+        const focusChanged = latestSnapshot.workspace.id !== runtime.focusedId
+        if (!refreshInFlight && phase1Done) {
+          if (focusChanged) {
+            setImmediate(() => {
+              if (stopped || refreshInFlight) return
+              void computeAndPublish(false, phase2Running ? { hotOnly: true } : undefined).catch(() => {
+                // Ignore background workspace-context refresh error
+              })
+            })
+          } else if (!phase2Running && isStale) {
+            setImmediate(() => {
+              if (stopped || refreshInFlight) return
+              void computeAndPublish(false).catch(() => {
+                // Ignore background refresh error
+              })
+            })
+          }
+        }
+        return latestSnapshot
+      }
       if (!phase1Done && phase1Promise) {
         await phase1Promise
       }
       if (stopped) return latestSnapshot ?? buildSnapshotFromCurrentState()
-      if (phase2Running && latestSnapshot) {
+      if (latestSnapshot !== null) {
         return latestSnapshot
       }
       return await computeAndPublish(false)
@@ -1632,10 +1672,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
 
   // Build an immediate in-memory snapshot from hydrated caches (<5ms) so activate() never blocks
-  try {
-    buildSnapshotFromCurrentState()
-  } catch (err) {
-    orca.log(`initial cached snapshot build failed: ${err instanceof Error ? err.message : String(err)}`)
+  // and panel opens return cached history/quotas instantaneously before Phase 1 completes.
+  // On a blank first boot (no hydrated history or quota cache), keep latestSnapshot = null so
+  // dashboard.get awaits Phase 1's hot pass instead of flashing an empty placeholder.
+  const hasHydratedCache =
+    scanner.getSessions().length > 0 || quotas.getSnapshot([], pricing).source === 'cache'
+  if (hasHydratedCache) {
+    try {
+      buildSnapshotFromCurrentState()
+    } catch (err) {
+      orca.log(`initial cached snapshot build failed: ${err instanceof Error ? err.message : String(err)}`)
+    }
   }
 
   activeCleanup = async () => {

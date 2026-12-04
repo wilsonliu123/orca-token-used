@@ -723,6 +723,7 @@ interface EnrichedSession {
   tokens: TokenBreakdown
   tps: TpsStats
   sparkline: number[]
+  maxTurnTimestampMs: number
 }
 
 export function mapOrcaAgentKind(raw: string | null | undefined): AgentKind | null {
@@ -746,17 +747,27 @@ function computeTurnSummary(
   turns: Iterable<ParsedTurnUsage>,
   pricing: PricingEngine,
   fallbackModel: string | null
-): { tokens: TokenBreakdown; tps: TpsStats; sparkline: number[]; topModel: string } {
+): {
+  tokens: TokenBreakdown
+  tps: TpsStats
+  sparkline: number[]
+  topModel: string
+  maxTurnTimestampMs: number
+} {
   const tokens = emptyTokenBreakdown()
   let weightedGenTokens = 0
   let weightedDurSec = 0
   let peakTps = 0
   let latestTps = 0
   let latestTs = 0
+  let maxTurnTimestampMs = -Infinity
   const sparkPoints: Array<{ ts: number; tps: number }> = []
   const modelCounts = new Map<string, number>()
 
   for (const t of turns) {
+    if (Number.isFinite(t.timestampMs) && t.timestampMs > maxTurnTimestampMs) {
+      maxTurnTimestampMs = t.timestampMs
+    }
     tokens.input += t.input
     tokens.output += t.output
     tokens.reasoning += t.reasoning
@@ -818,7 +829,8 @@ function computeTurnSummary(
       peakTps: +peakTps.toFixed(1)
     },
     sparkline,
-    topModel
+    topModel,
+    maxTurnTimestampMs
   }
 }
 
@@ -1118,7 +1130,8 @@ function enrichSessions(
       providerLabel,
       tokens: summary.tokens,
       tps: summary.tps,
-      sparkline: summary.sparkline
+      sparkline: summary.sparkline,
+      maxTurnTimestampMs: summary.maxTurnTimestampMs
     })
   }
 
@@ -1253,7 +1266,8 @@ function aggregatePeriod(
   pricing: PricingEngine,
   agents: readonly AgentKind[] = ALL_AGENTS,
   omitZeroAgents = false,
-  includeProvenance = true
+  includeProvenance = true,
+  precomputedFallbackModel?: Readonly<Record<AgentKind, string>>
 ): PeriodSummary {
   if (buckets.length === 0) {
     return {
@@ -1294,7 +1308,9 @@ function aggregatePeriod(
     antigravity: [],
     gemini: []
   }
-  const perAgentFallbackModel: Record<AgentKind, string> = { ...DEFAULT_MODEL_DISPLAY }
+  const perAgentFallbackModel: Record<AgentKind, string> = precomputedFallbackModel
+    ? { ...precomputedFallbackModel }
+    : { ...DEFAULT_MODEL_DISPLAY }
   const perModelMap = new Map<
     string,
     { agent: AgentKind; modelLabel: string; turns: ParsedTurnUsage[]; prov: ProvenanceAccumulator }
@@ -1307,7 +1323,7 @@ function aggregatePeriod(
   for (const session of enriched) {
     const agent = session.state.agent
     const sessionKey = `${agent}:${session.state.sessionId}`
-    if (session.modelLabel) {
+    if (!precomputedFallbackModel && session.modelLabel) {
       perAgentFallbackModel[agent] = session.modelLabel
     }
     const projectLabel =
@@ -1644,6 +1660,8 @@ export function buildDashboardSnapshot(
     : runtime.focusedId ? [] : enrichedAll
   const worktreeUserSessions = worktreeAllSessions.filter((s) => !s.isSubagent)
 
+  const activeParents = buildActiveParentIndex(enrichedAll, now)
+
   const sessionsList: WorktreeSessionItem[] = [...worktreeUserSessions]
     .sort((a, b) => b.state.updatedAtMs - a.state.updatedAtMs)
     .slice(0, MAX_SESSIONS_LIST)
@@ -1658,7 +1676,7 @@ export function buildDashboardSnapshot(
       )
       if (
         runState === 'done' &&
-        hasActiveChildSubagent(s.state.agent, s.state.sessionId, enrichedAll, now)
+        hasActiveChildInIndex(activeParents, s.state.agent, s.state.sessionId)
       ) {
         runState = 'waiting'
       }
@@ -1696,7 +1714,9 @@ export function buildDashboardSnapshot(
     runtime: { ...runtime, liveAgents: mainAgents },
     effectivePathNorm,
     now,
-    allSessions: enrichedAll
+    allSessions: enrichedAll,
+    activeParents,
+    indexedWorkspaces
   })
   const recentCutoffMs = now - LIVE_RECENT_MS
   const allSubagentCards = buildLiveAgentCards({
@@ -1709,7 +1729,9 @@ export function buildDashboardSnapshot(
     runtime: { ...runtime, liveAgents: childAgents },
     effectivePathNorm,
     now,
-    allSessions: enrichedAll
+    allSessions: enrichedAll,
+    activeParents,
+    indexedWorkspaces
   })
 
   // Keep the recent lists compact, but always show each producer and its parent chain.
@@ -1772,38 +1794,68 @@ export function buildDashboardSnapshot(
     const monthBuckets = buildMultiDayBuckets(now, 30)
 
     const weekStart = weekBuckets[0].startMs
+    const prevWeekStart = weekStart - 7 * 86_400_000
     const monthStart = monthBuckets[0].startMs
+    const prevMonthStart = monthStart - 30 * 86_400_000
+
+    const dayLowerBound = Math.min(yesterdayStart, dayBuckets[0].startMs)
+    const weekLowerBound = Math.min(prevWeekStart, weekStart)
+    const monthLowerBound = Math.min(prevMonthStart, monthStart)
+
+    const scopeFallbackModel: Record<AgentKind, string> = { ...DEFAULT_MODEL_DISPLAY }
+    const daySessions: EnrichedSession[] = []
+    const weekSessions: EnrichedSession[] = []
+    const monthSessions: EnrichedSession[] = []
+
+    for (const s of scopeSessions) {
+      if (s.modelLabel) {
+        scopeFallbackModel[s.state.agent] = s.modelLabel
+      }
+      const maxTs = s.maxTurnTimestampMs
+      if (maxTs >= monthLowerBound) {
+        monthSessions.push(s)
+        if (maxTs >= weekLowerBound) {
+          weekSessions.push(s)
+          if (maxTs >= dayLowerBound) {
+            daySessions.push(s)
+          }
+        }
+      }
+    }
 
     return {
       day: aggregatePeriod(
-        scopeSessions,
+        daySessions,
         dayBuckets,
         yesterdayStart,
         todayStart,
         pricing,
         enabledAgents,
         omitZeroAgents,
-        includeProvenance
+        includeProvenance,
+        scopeFallbackModel
       ),
       week: aggregatePeriod(
-        scopeSessions,
+        weekSessions,
         weekBuckets,
-        weekStart - 7 * 86_400_000,
+        prevWeekStart,
         weekStart,
         pricing,
         enabledAgents,
         omitZeroAgents,
-        includeProvenance
+        includeProvenance,
+        scopeFallbackModel
       ),
       month: aggregatePeriod(
-        scopeSessions,
+        monthSessions,
         monthBuckets,
-        monthStart - 30 * 86_400_000,
+        prevMonthStart,
         monthStart,
         pricing,
         enabledAgents,
         omitZeroAgents,
-        includeProvenance
+        includeProvenance,
+        scopeFallbackModel
       )
     }
   }
@@ -1959,42 +2011,41 @@ export function resolveSessionRunState(
   return 'done'
 }
 
-function hasActiveChildSubagent(
-  parentAgent: AgentKind,
-  parentSessionId: string,
-  allSessions: Iterable<EnrichedSession> | undefined,
-  now: number,
-  cards?: LiveAgentCard[]
-): boolean {
-  const pKey = `${parentAgent}:${parentSessionId}`
-  if (allSessions) {
-    for (const sub of allSessions) {
-      if (!sub.isSubagent) continue
-      const rawParent = sub.state.parentSessionId?.trim() ?? ''
-      if (!rawParent) continue
-      const matches =
-        rawParent === parentSessionId ||
-        rawParent === pKey ||
-        parentSessionKey(sub.state.agent, sub.state.parentSessionId) === pKey
-      if (!matches) continue
+interface ActiveParentIndex {
+  qualifiedKeys: Set<string>
+  rawIds: Set<string>
+}
 
-      const subState = resolveSessionRunState(sub.state, null, now)
-      if (subState === 'working' || subState === 'waiting') {
-        return true
-      }
-    }
+function buildActiveParentIndex(
+  allSessions: Iterable<EnrichedSession> | undefined,
+  now: number
+): ActiveParentIndex {
+  const qualifiedKeys = new Set<string>()
+  const rawIds = new Set<string>()
+  if (!allSessions) return { qualifiedKeys, rawIds }
+  for (const sub of allSessions) {
+    if (!sub.isSubagent) continue
+    const rawParent = sub.state.parentSessionId?.trim() ?? ''
+    if (!rawParent) continue
+    const subState = resolveSessionRunState(sub.state, null, now)
+    if (subState !== 'working' && subState !== 'waiting') continue
+    rawIds.add(rawParent)
+    qualifiedKeys.add(rawParent)
+    const normParent = parentSessionKey(sub.state.agent, rawParent)
+    if (normParent) qualifiedKeys.add(normParent)
   }
-  if (cards) {
-    for (const c of cards) {
-      const matches =
-        c.parentSessionKey === pKey ||
-        c.parentSessionKey === parentSessionId
-      if (matches && (c.state === 'working' || c.state === 'waiting')) {
-        return true
-      }
-    }
-  }
-  return false
+  return { qualifiedKeys, rawIds }
+}
+
+function hasActiveChildInIndex(
+  activeParents: ActiveParentIndex,
+  parentAgent: AgentKind,
+  parentSessionId: string
+): boolean {
+  return (
+    activeParents.qualifiedKeys.has(`${parentAgent}:${parentSessionId}`) ||
+    activeParents.rawIds.has(parentSessionId)
+  )
 }
 
 function sessionMetadata(journal: JournalIndex, state: SessionTranscriptState) {
@@ -2231,6 +2282,8 @@ function buildLiveAgentCards(params: {
   effectivePathNorm: string | null
   now: number
   allSessions?: EnrichedSession[]
+  activeParents?: ActiveParentIndex
+  indexedWorkspaces?: IndexedWorkspace[]
 }): LiveAgentCard[] {
   const {
     userSessions,
@@ -2238,22 +2291,29 @@ function buildLiveAgentCards(params: {
     runtime,
     effectivePathNorm,
     now,
-    allSessions
+    allSessions,
+    activeParents,
+    indexedWorkspaces: preIndexedWorkspaces
   } = params
   const recentLiveCutoffMs = now - LIVE_RECENT_MS
-  const sortedByRecent = [...userSessions].sort(
-    (a, b) => b.state.updatedAtMs - a.state.updatedAtMs
-  )
   const claimedSessionKeys = new Set<string>()
   const cards: LiveAgentCard[] = []
 
-  const indexedWorkspaces = indexKnownWorkspaces(runtime.knownWorkspaces ?? [])
+  const activeParentIndex = activeParents ?? buildActiveParentIndex(allSessions, now)
+  const indexedWorkspaces = preIndexedWorkspaces ?? indexKnownWorkspaces(runtime.knownWorkspaces ?? [])
   const homeNorm = normalizeFsPath(os.homedir())
-  const sessionsByKey = new Map<string, EnrichedSession>(sortedByRecent.map((session) =>
-    [`${session.state.agent}:${session.state.sessionId}`, session] as const
-  ))
-  const sessionBotLookup = buildSessionBotLookup(allSessions ?? userSessions, runtime.liveAgents)
   const liveByKey = indexLiveAgents(runtime.liveAgents)
+  const sessionsByKey = new Map<string, EnrichedSession>()
+  if (liveByKey.size > 0) {
+    for (const session of userSessions) {
+      const key = `${session.state.agent}:${session.state.sessionId}`
+      if (liveByKey.has(key)) sessionsByKey.set(key, session)
+    }
+  }
+  const hasBotMap = Boolean(runtime.botByWorkspacePath && runtime.botByWorkspacePath.size > 0)
+  const sessionBotLookup = hasBotMap
+    ? buildSessionBotLookup(allSessions ?? userSessions, runtime.liveAgents)
+    : new Map<string, SessionBotLookupNode>()
 
   for (const la of runtime.liveAgents) {
     const mappedKind = liveAgentKind(la)
@@ -2284,11 +2344,10 @@ function buildLiveAgentCards(params: {
       )
       const isWorking = resolvedState === 'working'
       if (
-        hasActiveChildSubagent(
+        hasActiveChildInIndex(
+          activeParentIndex,
           matchedSession.state.agent,
-          matchedSession.state.sessionId,
-          allSessions,
-          now
+          matchedSession.state.sessionId
         )
       ) {
         resolvedState = 'waiting'
@@ -2384,20 +2443,32 @@ function buildLiveAgentCards(params: {
     }
   }
 
-  for (const s of sortedByRecent) {
+  const recentCandidates: Array<{
+    session: EnrichedSession
+    sKey: string
+    hasActiveChild: boolean
+    activeBgTasks: BackgroundTaskInfo[]
+  }> = []
+  for (const s of userSessions) {
     const sKey = `${s.state.agent}:${s.state.sessionId}`
     if (claimedSessionKeys.has(sKey)) continue
     if (s.tokens.total <= 0) continue
-    const hasActiveChild = hasActiveChildSubagent(
+    const hasActiveChild = hasActiveChildInIndex(
+      activeParentIndex,
       s.state.agent,
-      s.state.sessionId,
-      allSessions,
-      now
+      s.state.sessionId
     )
-    const activeBgTasks = getActiveBackgroundTasks(s.state, null, now)
-    const isRecentlyActive =
-      hasActiveChild || activeBgTasks.length > 0 || s.state.updatedAtMs >= recentLiveCutoffMs
-    if (!isRecentlyActive) continue
+    const isRecent = s.state.updatedAtMs >= recentLiveCutoffMs
+    const hasRawBgTasks = Boolean(s.state.activeBackgroundTasks && s.state.activeBackgroundTasks.size > 0)
+    if (!isRecent && !hasActiveChild && !hasRawBgTasks) continue
+    const activeBgTasks = hasRawBgTasks ? getActiveBackgroundTasks(s.state, null, now) : []
+    if (!hasActiveChild && activeBgTasks.length === 0 && !isRecent) continue
+    recentCandidates.push({ session: s, sKey, hasActiveChild, activeBgTasks })
+  }
+  recentCandidates.sort((a, b) => b.session.state.updatedAtMs - a.session.state.updatedAtMs)
+
+  for (const { session: s, sKey, hasActiveChild, activeBgTasks } of recentCandidates) {
+    if (claimedSessionKeys.has(sKey)) continue
 
     claimedSessionKeys.add(sKey)
     let state = resolveSessionRunState(s.state, null, now)
@@ -2527,13 +2598,16 @@ export function pollSingleLiveAgent(
     }
   )
   const focusedPathNorm = normalizeFsPath(runtime.focusedPath)
+  const activeParents = buildActiveParentIndex(enrichedAll, now)
   const liveCards = buildLiveAgentCards({
     userSessions: enrichedAll,
     journal,
     runtime,
     effectivePathNorm: focusedPathNorm,
     now,
-    allSessions: enrichedAll
+    allSessions: enrichedAll,
+    activeParents,
+    indexedWorkspaces
   })
 
   const terminalLookupId = sessionKey.startsWith('terminal:')
@@ -2557,11 +2631,10 @@ export function pollSingleLiveAgent(
   const activeBgTasks = getActiveBackgroundTasks(fallback.state, null, now)
   const isWorking = state === 'working'
   if (
-    hasActiveChildSubagent(
+    hasActiveChildInIndex(
+      activeParents,
       fallback.state.agent,
-      fallback.state.sessionId,
-      enrichedAll,
-      now
+      fallback.state.sessionId
     )
   ) {
     state = 'waiting'
