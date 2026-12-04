@@ -1011,6 +1011,13 @@ function mergeReusedCachedProvider(
   }
 }
 
+function coerceTransientLoadingToUnavailable(p: QuotaProviderSnapshot): QuotaProviderSnapshot {
+  if (p.status === 'loading' && !p.session && !p.weekly && p.pools.length === 0 && !p.error) {
+    return { ...p, status: 'unavailable' }
+  }
+  return p
+}
+
 function sanitizeCachedAccounts(raw: unknown): QuotaAccountSummary[] {
   if (!Array.isArray(raw)) return []
   const out: QuotaAccountSummary[] = []
@@ -1051,9 +1058,11 @@ export class QuotaEngine {
   private inFlight: Promise<QuotasSnapshot> | null = null
   private activeControllers = new Set<AbortController>()
   private warmupPending = new Set<QuotaProviderKind>()
-  private warmupAttempt = 0
-  private nextWarmupAt: number | null = null
+  private warmupAttemptByProvider = new Map<QuotaProviderKind, number>()
+  private warmupNextAtByProvider = new Map<QuotaProviderKind, number>()
+  private warmupAccountKeyByProvider = new Map<QuotaProviderKind, string>()
   private warmupExhaustedKeyByProvider = new Map<QuotaProviderKind, string>()
+  private pendingForceWarmupReset = false
 
   constructor(options?: {
     ttlMs?: number
@@ -1084,6 +1093,27 @@ export class QuotaEngine {
     this.activeControllers.clear()
     this.inFlight = null
     this.refreshing = false
+    this.pendingForceWarmupReset = false
+  }
+
+  private clearProviderWarmupState(provider: QuotaProviderKind, clearExhausted = false): void {
+    this.warmupPending.delete(provider)
+    this.warmupAttemptByProvider.delete(provider)
+    this.warmupNextAtByProvider.delete(provider)
+    this.warmupAccountKeyByProvider.delete(provider)
+    if (clearExhausted) {
+      this.warmupExhaustedKeyByProvider.delete(provider)
+    }
+  }
+
+  private getEarliestWarmupAt(): number | null {
+    let earliest: number | null = null
+    for (const nextAt of this.warmupNextAtByProvider.values()) {
+      if (earliest === null || nextAt < earliest) {
+        earliest = nextAt
+      }
+    }
+    return earliest
   }
 
   loadFromCache(cached: unknown): void {
@@ -1154,11 +1184,7 @@ export class QuotaEngine {
       syncedAt: this.syncedAt,
       coveredProviders: [...this.coveredProviders].filter((p) => !this.warmupPending.has(p)),
       providers: this.officialProviders.map((p) => ({
-        ...p,
-        status:
-          p.status === 'loading' && !p.session && !p.weekly && p.pools.length === 0 && !p.error
-            ? 'unavailable'
-            : p.status,
+        ...coerceTransientLoadingToUnavailable(p),
         local: {
           window5h: emptyLocalQuotaUsageWindow(),
           window7d: emptyLocalQuotaUsageWindow()
@@ -1168,13 +1194,15 @@ export class QuotaEngine {
   }
 
   getNextWarmupDelayMs(now = this.nowFn()): number | null {
-    return this.nextWarmupAt !== null ? Math.max(0, this.nextWarmupAt - now) : null
+    const earliest = this.getEarliestWarmupAt()
+    return earliest !== null ? Math.max(0, earliest - now) : null
   }
 
   needsRefresh(now = this.nowFn()): boolean {
     if (!this.syncedAt || !this.officialProviders) return true
     if (this.activeProviders().some((p) => !this.coveredProviders.has(p))) return true
-    if (this.warmupPending.size > 0 && this.nextWarmupAt !== null && now >= this.nextWarmupAt) {
+    const earliest = this.getEarliestWarmupAt()
+    if (this.warmupPending.size > 0 && earliest !== null && now >= earliest) {
       return true
     }
     return now - this.syncedAt >= this.ttlMs
@@ -1193,6 +1221,9 @@ export class QuotaEngine {
     }
     if (!force && !this.needsRefresh(checkNow)) {
       return this.getSnapshot(sessions, pricing, checkNow)
+    }
+    if (force) {
+      this.pendingForceWarmupReset = true
     }
     if (this.inFlight) {
       return this.inFlight
@@ -1213,29 +1244,20 @@ export class QuotaEngine {
           const rawResult = asRecord(asRecord(raw)?.result) ?? {}
           const prevByKind = new Map((this.officialProviders ?? []).map((p) => [p.provider, p]))
 
-          if (force) {
+          const shouldResetWarmup = force || this.pendingForceWarmupReset
+          this.pendingForceWarmupReset = false
+          if (shouldResetWarmup) {
             this.warmupExhaustedKeyByProvider.clear()
-            this.warmupAttempt = 0
+            this.warmupAttemptByProvider.clear()
+            this.warmupNextAtByProvider.clear()
+            this.warmupAccountKeyByProvider.clear()
           }
 
-          let anyAccountKeyChanged = false
-          for (const parsed of providers) {
-            const accountKey = getAccountIdentityKey(parsed)
-            const exhaustedKey = this.warmupExhaustedKeyByProvider.get(parsed.provider)
-            if (exhaustedKey !== undefined && exhaustedKey !== accountKey) {
-              this.warmupExhaustedKeyByProvider.delete(parsed.provider)
-              anyAccountKeyChanged = true
-            }
-          }
-          if (anyAccountKeyChanged) {
-            this.warmupAttempt = 0
-          }
-
-          const retriesRemaining = this.warmupAttempt < this.warmupRetryDelaysMs.length
           const nextPending = new Set<QuotaProviderKind>()
           const reconciled: QuotaProviderSnapshot[] = []
 
           for (const parsed of providers) {
+            const provider = parsed.provider
             const accountKey = getAccountIdentityKey(parsed)
             const hasRealOutcome =
               Boolean(parsed.session || parsed.weekly || parsed.pools.length > 0) ||
@@ -1244,36 +1266,68 @@ export class QuotaEngine {
               (parsed.updatedAt !== null && parsed.updatedAt > 0 && parsed.status !== 'loading')
 
             if (hasRealOutcome) {
-              this.warmupPending.delete(parsed.provider)
-              this.warmupExhaustedKeyByProvider.delete(parsed.provider)
+              this.clearProviderWarmupState(provider, true)
               reconciled.push(parsed)
               continue
             }
 
             if (!isProviderPendingWarmup(rawResult, parsed)) {
-              this.warmupPending.delete(parsed.provider)
+              this.clearProviderWarmupState(provider, true)
               reconciled.push(parsed)
               continue
             }
 
-            const alreadyExhausted = this.warmupExhaustedKeyByProvider.get(parsed.provider) === accountKey
-            if (alreadyExhausted || !retriesRemaining) {
-              this.warmupExhaustedKeyByProvider.set(parsed.provider, accountKey)
-              this.warmupPending.delete(parsed.provider)
-              reconciled.push(
-                parsed.status === 'loading' &&
-                  !parsed.session &&
-                  !parsed.weekly &&
-                  parsed.pools.length === 0 &&
-                  !parsed.error
-                  ? { ...parsed, status: 'unavailable' }
-                  : parsed
-              )
+            const prevWarmupKey = this.warmupAccountKeyByProvider.get(provider)
+            const prevExhaustedKey = this.warmupExhaustedKeyByProvider.get(provider)
+            const accountKeyChanged =
+              (prevWarmupKey !== undefined && prevWarmupKey !== accountKey) ||
+              (prevExhaustedKey !== undefined && prevExhaustedKey !== accountKey)
+            if (accountKeyChanged) {
+              this.clearProviderWarmupState(provider, true)
+            }
+
+            const alreadyExhausted = this.warmupExhaustedKeyByProvider.get(provider) === accountKey
+            if (alreadyExhausted) {
+              this.clearProviderWarmupState(provider, false)
+              reconciled.push(coerceTransientLoadingToUnavailable(parsed))
               continue
             }
 
-            nextPending.add(parsed.provider)
-            const prev = prevByKind.get(parsed.provider)
+            const wasPending = this.warmupPending.has(provider)
+            const prevNextAt = this.warmupNextAtByProvider.get(provider)
+            const isEarlyNonDueRefresh =
+              !shouldResetWarmup &&
+              !accountKeyChanged &&
+              wasPending &&
+              prevNextAt !== undefined &&
+              completedAt < prevNextAt
+
+            if (isEarlyNonDueRefresh) {
+              nextPending.add(provider)
+              this.warmupAccountKeyByProvider.set(provider, accountKey)
+              const prev = prevByKind.get(provider)
+              if (canReuseCachedProviderOnWarmup(prev, parsed, completedAt)) {
+                reconciled.push(mergeReusedCachedProvider(prev, parsed))
+              } else {
+                reconciled.push({ ...parsed, status: 'loading' })
+              }
+              continue
+            }
+
+            const attempt = this.warmupAttemptByProvider.get(provider) ?? 0
+            if (attempt >= this.warmupRetryDelaysMs.length) {
+              this.clearProviderWarmupState(provider, false)
+              this.warmupExhaustedKeyByProvider.set(provider, accountKey)
+              reconciled.push(coerceTransientLoadingToUnavailable(parsed))
+              continue
+            }
+
+            nextPending.add(provider)
+            this.warmupAccountKeyByProvider.set(provider, accountKey)
+            this.warmupAttemptByProvider.set(provider, attempt + 1)
+            this.warmupNextAtByProvider.set(provider, completedAt + this.warmupRetryDelaysMs[attempt])
+
+            const prev = prevByKind.get(provider)
             if (canReuseCachedProviderOnWarmup(prev, parsed, completedAt)) {
               reconciled.push(mergeReusedCachedProvider(prev, parsed))
             } else {
@@ -1282,15 +1336,6 @@ export class QuotaEngine {
           }
 
           this.warmupPending = nextPending
-          if (nextPending.size > 0) {
-            const delayMs = this.warmupRetryDelaysMs[this.warmupAttempt]
-            this.warmupAttempt += 1
-            this.nextWarmupAt = completedAt + delayMs
-          } else {
-            this.warmupAttempt = 0
-            this.nextWarmupAt = null
-          }
-
           this.officialProviders = reconciled
           this.coveredProviders = new Set(this.activeProviders())
           this.syncedAt = completedAt
@@ -1302,22 +1347,26 @@ export class QuotaEngine {
           this.lastError = err instanceof Error ? err.message : String(err)
           this.source = this.officialProviders ? 'cache' : 'error'
           if (this.warmupPending.size > 0) {
-            if (this.warmupAttempt < this.warmupRetryDelaysMs.length) {
-              const errNow = now ?? this.nowFn()
-              const delayMs = this.warmupRetryDelaysMs[this.warmupAttempt]
-              this.warmupAttempt += 1
-              this.nextWarmupAt = errNow + delayMs
-            } else {
-              this.warmupPending.clear()
-              this.warmupAttempt = 0
-              this.nextWarmupAt = null
-              if (this.officialProviders) {
-                this.officialProviders = this.officialProviders.map((p) =>
-                  p.status === 'loading' && !p.session && !p.weekly && p.pools.length === 0 && !p.error
-                    ? { ...p, status: 'unavailable' }
-                    : p
-                )
+            const errNow = now ?? this.nowFn()
+            const exhaustedOnError = new Set<QuotaProviderKind>()
+            for (const provider of [...this.warmupPending]) {
+              const prevNextAt = this.warmupNextAtByProvider.get(provider)
+              if (prevNextAt !== undefined && errNow < prevNextAt) {
+                continue
               }
+              const attempt = this.warmupAttemptByProvider.get(provider) ?? 0
+              if (attempt < this.warmupRetryDelaysMs.length) {
+                this.warmupAttemptByProvider.set(provider, attempt + 1)
+                this.warmupNextAtByProvider.set(provider, errNow + this.warmupRetryDelaysMs[attempt])
+              } else {
+                this.clearProviderWarmupState(provider, false)
+                exhaustedOnError.add(provider)
+              }
+            }
+            if (exhaustedOnError.size > 0 && this.officialProviders) {
+              this.officialProviders = this.officialProviders.map((p) =>
+                exhaustedOnError.has(p.provider) ? coerceTransientLoadingToUnavailable(p) : p
+              )
             }
           }
         }
@@ -1347,12 +1396,7 @@ export class QuotaEngine {
     // Forget what was fetched for providers that are now off (so it is not cached either).
     for (const p of next) {
       this.coveredProviders.delete(p)
-      this.warmupPending.delete(p)
-      this.warmupExhaustedKeyByProvider.delete(p)
-    }
-    if (this.warmupPending.size === 0) {
-      this.nextWarmupAt = null
-      this.warmupAttempt = 0
+      this.clearProviderWarmupState(p, true)
     }
     if (this.officialProviders) {
       const remaining = this.officialProviders.filter((p) => !next.has(p.provider))

@@ -2307,4 +2307,237 @@ describe('Cold-start quota warm-up resilience & bounded backoff (Antigravity, Co
       fs.rmSync(tmpHome, { recursive: true, force: true })
     }
   })
+
+  test('9. I-1: per-provider warm-up budgets stay independent across staggered providers, early refresh(false), and mid-warmup account switches', async () => {
+    const t0 = 1_800_000_000_000
+
+    // Subcase A: Antigravity exhausts retries while Codex is ok; then Claude is enabled and enters warm-up -> Claude gets its own full 3-retry budget
+    {
+      let claudeReady = false
+      const engine = new QuotaEngine({
+        ttlMs: 5 * 60_000,
+        warmupRetryDelaysMs: [12_000, 18_000, 25_000],
+        execCli: async () =>
+          makeColdStartPayload({
+            baseTimeMs: t0,
+            codexReady: true,
+            antigravityReady: false,
+            antigravityUpdatedAt: 0,
+            agyInstalled: true,
+            claudeReady,
+            claudeError: null,
+            claudeUpdatedAt: 0,
+            claudeAccounts: [{ id: 'cl-1', email: 'claude@example.com', authKind: 'oauth' }],
+            claudeActiveId: 'cl-1'
+          })
+      })
+      engine.setDisabledProviders(['claude'])
+
+      // Exhaust Antigravity over 1 initial + 3 retries
+      await engine.refresh(false, t0)
+      await engine.refresh(false, t0 + 12_000)
+      await engine.refresh(false, t0 + 30_000)
+      const agExhausted = await engine.refresh(false, t0 + 55_000)
+      assert.equal(agExhausted.providers.find((p) => p.provider === 'antigravity')?.status, 'unavailable')
+      assert.equal(engine.getNextWarmupDelayMs(t0 + 55_000), null)
+
+      // Now enable Claude at t0 + 60s -> Claude MUST get its own full 12s -> 18s -> 25s retry budget
+      engine.setDisabledProviders([])
+      const tc0 = t0 + 60_000
+      assert.equal(engine.needsRefresh(tc0), true)
+      const c0 = await engine.refresh(false, tc0)
+      assert.equal(c0.providers.find((p) => p.provider === 'antigravity')?.status, 'unavailable')
+      assert.equal(c0.providers.find((p) => p.provider === 'claude')?.status, 'loading')
+      assert.equal(engine.getNextWarmupDelayMs(tc0), 12_000)
+
+      const c1 = await engine.refresh(false, tc0 + 12_000)
+      assert.equal(c1.providers.find((p) => p.provider === 'claude')?.status, 'loading')
+      assert.equal(engine.getNextWarmupDelayMs(tc0 + 12_000), 18_000)
+
+      const c2 = await engine.refresh(false, tc0 + 30_000)
+      assert.equal(c2.providers.find((p) => p.provider === 'claude')?.status, 'loading')
+      assert.equal(engine.getNextWarmupDelayMs(tc0 + 30_000), 25_000)
+
+      // Recover Claude on its 3rd retry
+      claudeReady = true
+      const c3 = await engine.refresh(false, tc0 + 55_000)
+      assert.equal(c3.providers.find((p) => p.provider === 'claude')?.status, 'ok')
+      assert.equal(engine.getNextWarmupDelayMs(tc0 + 55_000), null)
+    }
+
+    // Subcase B: While Antigravity is waiting for +12s, enabling Claude triggers refresh(false) at +2s -> Antigravity MUST NOT burn an attempt early
+    {
+      const engine = new QuotaEngine({
+        ttlMs: 5 * 60_000,
+        warmupRetryDelaysMs: [12_000, 18_000, 25_000],
+        execCli: async () =>
+          makeColdStartPayload({
+            baseTimeMs: t0,
+            codexReady: true,
+            antigravityReady: false,
+            antigravityUpdatedAt: 0,
+            agyInstalled: true,
+            claudeReady: true,
+            claudeAccounts: [{ id: 'cl-1', email: 'claude@example.com', authKind: 'oauth' }],
+            claudeActiveId: 'cl-1'
+          })
+      })
+      engine.setDisabledProviders(['claude'])
+
+      // t0: Antigravity enters warmup -> attempt 1, scheduled for t0 + 12_000
+      await engine.refresh(false, t0)
+      assert.equal(engine.getNextWarmupDelayMs(t0), 12_000)
+
+      // t0 + 2_000: enabling Claude triggers an early background refresh(false) while Antigravity is NOT due yet
+      engine.setDisabledProviders([])
+      await engine.refresh(false, t0 + 2_000)
+      // Antigravity MUST still be scheduled for t0 + 12_000 (10_000ms remaining, NOT burned to 18_000ms!)
+      assert.equal(engine.getNextWarmupDelayMs(t0 + 2_000), 10_000)
+
+      // At t0 + 12_000: retry #1 advances to 18_000 (proving the +2s refresh did NOT consume attempt #1)
+      await engine.refresh(false, t0 + 12_000)
+      assert.equal(engine.getNextWarmupDelayMs(t0 + 12_000), 18_000)
+
+      // At t0 + 30_000: retry #2 advances to 25_000
+      await engine.refresh(false, t0 + 30_000)
+      assert.equal(engine.getNextWarmupDelayMs(t0 + 30_000), 25_000)
+
+      // At t0 + 55_000: retry #3 exhausts cleanly
+      const finalSnap = await engine.refresh(false, t0 + 55_000)
+      assert.equal(finalSnap.providers.find((p) => p.provider === 'antigravity')?.status, 'unavailable')
+      assert.equal(engine.getNextWarmupDelayMs(t0 + 55_000), null)
+    }
+
+    // Subcase C: Switching Antigravity account mid-warmup (after 2 attempts) resets Antigravity to a full fresh retry budget
+    {
+      let activeId = 'ag-1'
+      let activeEmail = 'victor@example.com'
+      const engine = new QuotaEngine({
+        ttlMs: 5 * 60_000,
+        warmupRetryDelaysMs: [12_000, 18_000, 25_000],
+        execCli: async () =>
+          makeColdStartPayload({
+            baseTimeMs: t0,
+            codexReady: true,
+            antigravityReady: false,
+            antigravityUpdatedAt: 0,
+            agyInstalled: true,
+            antigravityAccounts: [{ id: activeId, email: activeEmail, authMethod: 'consumer' }],
+            antigravityActiveId: activeId
+          })
+      })
+
+      await engine.refresh(false, t0) // attempt 1 -> +12s
+      assert.equal(engine.getNextWarmupDelayMs(t0), 12_000)
+      await engine.refresh(false, t0 + 12_000) // attempt 2 -> +18s
+      assert.equal(engine.getNextWarmupDelayMs(t0 + 12_000), 18_000)
+
+      // Switch to ag-2 on retry #2 at t0 + 30s -> MUST reset to full fresh retry budget (12s -> 18s -> 25s -> exhaust)
+      activeId = 'ag-2'
+      activeEmail = 'other@example.com'
+      const sw0 = await engine.refresh(false, t0 + 30_000)
+      assert.equal(sw0.providers.find((p) => p.provider === 'antigravity')?.status, 'loading')
+      assert.equal(engine.getNextWarmupDelayMs(t0 + 30_000), 12_000)
+
+      const sw1 = await engine.refresh(false, t0 + 42_000)
+      assert.equal(sw1.providers.find((p) => p.provider === 'antigravity')?.status, 'loading')
+      assert.equal(engine.getNextWarmupDelayMs(t0 + 42_000), 18_000)
+
+      const sw2 = await engine.refresh(false, t0 + 60_000)
+      assert.equal(sw2.providers.find((p) => p.provider === 'antigravity')?.status, 'loading')
+      assert.equal(engine.getNextWarmupDelayMs(t0 + 60_000), 25_000)
+
+      const sw3 = await engine.refresh(false, t0 + 85_000)
+      assert.equal(sw3.providers.find((p) => p.provider === 'antigravity')?.status, 'unavailable')
+      assert.equal(engine.getNextWarmupDelayMs(t0 + 85_000), null)
+    }
+
+    // Subcase D: Simultaneous Antigravity exhaustion + Claude entry on the same poll, and per-provider catch backoff isolation
+    {
+      let throwNext = false
+      const engine = new QuotaEngine({
+        ttlMs: 5 * 60_000,
+        warmupRetryDelaysMs: [12_000, 18_000],
+        execCli: async () => {
+          if (throwNext) throw new Error('Transient CLI error')
+          return makeColdStartPayload({
+            baseTimeMs: t0,
+            codexReady: true,
+            antigravityReady: false,
+            antigravityUpdatedAt: 0,
+            agyInstalled: true,
+            claudeReady: false,
+            claudeError: null,
+            claudeUpdatedAt: 0,
+            claudeAccounts: [{ id: 'cl-1', email: 'claude@example.com', authKind: 'oauth' }],
+            claudeActiveId: 'cl-1'
+          })
+        }
+      })
+      engine.setDisabledProviders(['claude'])
+      await engine.refresh(false, t0) // AG attempt 1 -> +12s
+      await engine.refresh(false, t0 + 12_000) // AG attempt 2 -> +18s (t0 + 30s)
+
+      // Enable Claude right as Antigravity hits its final poll at t0 + 30s
+      engine.setDisabledProviders([])
+      const sim = await engine.refresh(false, t0 + 30_000)
+      // Antigravity exhausts cleanly while Claude starts fresh at attempt 1 (+12s = t0 + 42s)
+      assert.equal(sim.providers.find((p) => p.provider === 'antigravity')?.status, 'unavailable')
+      assert.equal(sim.providers.find((p) => p.provider === 'claude')?.status, 'loading')
+      assert.equal(engine.getNextWarmupDelayMs(t0 + 30_000), 12_000)
+
+      // Early CLI failure at t0 + 35s (before Claude's t0 + 42s due time) must NOT burn Claude's attempt!
+      throwNext = true
+      await engine.refresh(true, t0 + 35_000)
+      assert.equal(engine.getNextWarmupDelayMs(t0 + 35_000), 7_000)
+    }
+  })
+
+  test('10. I-2: coalesced concurrent refresh(true) preserves warm-up reset onto an in-flight background refresh(false)', async () => {
+    const t0 = 1_800_000_000_000
+    let calls = 0
+    let releaseDeferred: (() => void) | null = null
+
+    const engine = new QuotaEngine({
+      ttlMs: 5 * 60_000,
+      warmupRetryDelaysMs: [12_000],
+      execCli: async () => {
+        calls++
+        if (calls === 3) {
+          await new Promise<void>((resolve) => {
+            releaseDeferred = resolve
+          })
+        }
+        return makeColdStartPayload({
+          baseTimeMs: t0,
+          codexReady: true,
+          antigravityReady: false,
+          antigravityUpdatedAt: 0,
+          agyInstalled: true
+        })
+      }
+    })
+
+    // Exhaust Antigravity (call 1 initial -> +12s, call 2 retry -> exhausted)
+    await engine.refresh(false, t0)
+    assert.equal(engine.getNextWarmupDelayMs(t0), 12_000)
+    const exhausted = await engine.refresh(false, t0 + 12_000)
+    assert.equal(exhausted.providers.find((p) => p.provider === 'antigravity')?.status, 'unavailable')
+    assert.equal(engine.getNextWarmupDelayMs(t0 + 12_000), null)
+
+    // After 5m TTL, background refresh(false) starts and stays in-flight (call 3)
+    const tTtl = t0 + 12_000 + 5 * 60_000
+    const bgPromise = engine.refresh(false, tTtl)
+    // User triggers manual refresh(true) while call 3 is still in-flight -> coalesces onto bgPromise
+    const manualPromise = engine.refresh(true, tTtl + 100)
+    assert.equal(calls, 3, 'Concurrent refresh(true) should coalesce onto inFlight CLI execution')
+    assert.ok(releaseDeferred)
+    releaseDeferred!()
+
+    const [bgSnap, manualSnap] = await Promise.all([bgPromise, manualPromise])
+    // Coalesced refresh(true) MUST have reset warmupExhaustedKeyByProvider and started a fresh warm-up retry!
+    assert.equal(bgSnap.providers.find((p) => p.provider === 'antigravity')?.status, 'loading')
+    assert.equal(manualSnap.providers.find((p) => p.provider === 'antigravity')?.status, 'loading')
+    assert.equal(engine.getNextWarmupDelayMs(tTtl), 12_000)
+  })
 })
