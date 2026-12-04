@@ -200,7 +200,10 @@ export function parseOpenRouterPayload(payload: unknown): Record<string, ModelRa
 }
 
 export class PricingEngine {
+  private static readonly MAX_RESOLVED_RATE_CACHE = 512
   private rates: Record<string, ModelRatePerMillion> = { ...BUILTIN_MODEL_RATES }
+  private sortedKnownIds: string[] = []
+  private resolvedRateCache = new Map<string, ModelRatePerMillion>()
   private source: PricingStatus['source'] = 'builtin'
   private syncedAt: number | null = null
   private lastError: string | null = null
@@ -210,6 +213,12 @@ export class PricingEngine {
 
   constructor(fetchImpl: typeof fetch = globalThis.fetch) {
     this.fetchImpl = fetchImpl
+    this.rebuildRateIndex()
+  }
+
+  private rebuildRateIndex(): void {
+    this.sortedKnownIds = Object.keys(this.rates).sort((a, b) => b.length - a.length)
+    this.resolvedRateCache.clear()
   }
 
   abortInFlight(): void {
@@ -246,6 +255,7 @@ export class PricingEngine {
     if (validCount > 0) {
       this.applyCliAliasPropagation(merged)
       this.rates = merged
+      this.rebuildRateIndex()
       this.syncedAt = typeof obj.syncedAt === 'number' ? obj.syncedAt : null
       this.source = 'cache'
     }
@@ -316,6 +326,7 @@ export class PricingEngine {
 
     if (fetchedAny) {
       this.rates = merged
+      this.rebuildRateIndex()
       this.syncedAt = Date.now()
       this.source = 'online'
       this.lastError = null
@@ -375,13 +386,28 @@ export class PricingEngine {
   }
 
   resolveRate(agent: AgentKind, rawModel?: string | null): ModelRatePerMillion {
+    const cacheKey = `${agent}\0${rawModel ?? ''}`
+    const cached = this.resolvedRateCache.get(cacheKey)
+    if (cached) return cached
+
+    const resolved = this.resolveRateUncached(agent, rawModel)
+    if (this.resolvedRateCache.size >= PricingEngine.MAX_RESOLVED_RATE_CACHE) {
+      const oldestKey = this.resolvedRateCache.keys().next().value
+      if (oldestKey !== undefined) this.resolvedRateCache.delete(oldestKey)
+    }
+    this.resolvedRateCache.set(cacheKey, resolved)
+    return resolved
+  }
+
+  private resolveRateUncached(agent: AgentKind, rawModel?: string | null): ModelRatePerMillion {
     const norm = normalizeModelId(rawModel)
     if (norm) {
-      if (this.rates[norm]) return this.rates[norm]
+      if (Object.prototype.hasOwnProperty.call(this.rates, norm) && this.rates[norm]) {
+        return this.rates[norm]
+      }
 
       // Longest-prefix hyphen-boundary match so "gpt-5-mini-preview" matches "gpt-5-mini" before "gpt-5"
-      const sortedKnownIds = Object.keys(this.rates).sort((a, b) => b.length - a.length)
-      for (const knownId of sortedKnownIds) {
+      for (const knownId of this.sortedKnownIds) {
         if (norm.startsWith(`${knownId}-`) || knownId.startsWith(`${norm}-`)) {
           return this.rates[knownId]
         }
