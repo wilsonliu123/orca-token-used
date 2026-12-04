@@ -1071,4 +1071,158 @@ describe('P0-2 & P2: Frontend bootstrap forceScan: false, manual forceScan: true
       }
     }
   })
+
+  test('I-1: stale out-of-order dashboard.get (T1 < T2) and stale dashboard.updated never overwrite or re-render a newer pushed snapshot (T2)', async () => {
+    const prevWindow = (globalThis as Record<string, unknown>).window
+    const prevDocument = (globalThis as Record<string, unknown>).document
+    const prevLocalStorage = (globalThis as Record<string, unknown>).localStorage
+    const prevNavigator = (globalThis as Record<string, unknown>).navigator
+
+    let innerHtmlWrites = 0
+    let currentHtml = ''
+    const appListeners = new Map<string, Array<(ev: unknown) => void>>()
+    const winListeners = new Map<string, Array<(ev: unknown) => void>>()
+    const docListeners = new Map<string, Array<(ev: unknown) => void>>()
+
+    const mockAppRoot = {
+      get innerHTML() {
+        return currentHtml
+      },
+      set innerHTML(val: string) {
+        innerHtmlWrites++
+        currentHtml = val
+      },
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = appListeners.get(type) ?? []
+        list.push(fn)
+        appListeners.set(type, list)
+      },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      contains: () => false
+    }
+
+    const pluginListeners = new Map<string, Array<(payload: unknown) => void>>()
+    const snapT1 = makeSampleSnapshot(1_800_000_010_000)
+    snapT1.workspace.name = 'stale-worktree-T1'
+    snapT1.pricing.modelCount = 11
+
+    const snapT2 = makeSampleSnapshot(1_800_000_020_000)
+    snapT2.workspace.name = 'fresh-worktree-T2'
+    snapT2.pricing.modelCount = 99
+
+    let resolveInitialGet!: (snap: DashboardSnapshot) => void
+    const initialGetPromise = new Promise<DashboardSnapshot>((resolve) => {
+      resolveInitialGet = resolve
+    })
+
+    const mockWindow = {
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = winListeners.get(type) ?? []
+        list.push(fn)
+        winListeners.set(type, list)
+      },
+      orca: {
+        locale: 'en',
+        on() {},
+        plugin: {
+          on(event: string, fn: (payload: unknown) => void) {
+            const list = pluginListeners.get(event) ?? []
+            list.push(fn)
+            pluginListeners.set(event, list)
+          },
+          request(method: string) {
+            if (method === 'dashboard.get') return initialGetPromise
+            return Promise.resolve(JSON.parse(JSON.stringify(snapT2)))
+          }
+        }
+      }
+    }
+
+    const mockDocument = {
+      hidden: false,
+      activeElement: null,
+      documentElement: { lang: 'en' },
+      getElementById: (id: string) => (id === 'app' ? mockAppRoot : null),
+      querySelector: () => null,
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = docListeners.get(type) ?? []
+        list.push(fn)
+        docListeners.set(type, list)
+      },
+      removeEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = docListeners.get(type) ?? []
+        docListeners.set(
+          type,
+          list.filter((x) => x !== fn)
+        )
+      }
+    }
+
+    const memStorage = new Map<string, string>()
+    const mockLocalStorage = {
+      getItem: (k: string) => memStorage.get(k) ?? null,
+      setItem: (k: string, v: string) => memStorage.set(k, v)
+    }
+
+    try {
+      ;(globalThis as Record<string, unknown>).window = mockWindow
+      ;(globalThis as Record<string, unknown>).document = mockDocument
+      ;(globalThis as Record<string, unknown>).localStorage = mockLocalStorage
+      Object.defineProperty(globalThis, 'navigator', {
+        value: { language: 'en' },
+        configurable: true,
+        writable: true
+      })
+
+      initBrowserPanel()
+      assert.equal(innerHtmlWrites, 1)
+
+      // Newer snapshot T2 arrives first via dashboard.updated push
+      for (const fn of pluginListeners.get('dashboard.updated') ?? []) {
+        fn(JSON.parse(JSON.stringify(snapT2)))
+      }
+      assert.equal(innerHtmlWrites, 2)
+      assert.ok(currentHtml.includes('99'), 'Fresh T2 snapshot must be rendered')
+
+      // Stale initial dashboard.get({ forceScan: false }) resolves later with T1 < T2
+      // -> MUST NOT overwrite snapshot or re-render T1!
+      resolveInitialGet(JSON.parse(JSON.stringify(snapT1)))
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(innerHtmlWrites, 2, 'Stale dashboard.get (T1 < T2) must not trigger a re-render')
+      assert.ok(currentHtml.includes('99'), 'Panel must keep T2 rendered content')
+      assert.equal(currentHtml.includes('11 models'), false, 'Stale T1 data must not overwrite T2')
+
+      // Out-of-order stale dashboard.updated (T1 < T2) must also be ignored
+      for (const fn of pluginListeners.get('dashboard.updated') ?? []) {
+        fn(JSON.parse(JSON.stringify(snapT1)))
+      }
+      assert.equal(innerHtmlWrites, 2, 'Stale dashboard.updated (T1 < T2) must not trigger a re-render')
+
+      // Switching tabs afterwards must still render from T2 (proving internal `snapshot` was not overwritten by T1)
+      const clickHandlers = appListeners.get('click') ?? []
+      for (const fn of clickHandlers) {
+        await fn({
+          target: {
+            closest: (sel: string) => (sel === '[data-tab]' ? { dataset: { tab: 'sessions' } } : null)
+          }
+        })
+      }
+      assert.equal(innerHtmlWrites, 3)
+      assert.ok(currentHtml.includes('fresh-worktree-T2'), 'Subsequent renders must still read T2 snapshot')
+      assert.equal(currentHtml.includes('stale-worktree-T1'), false, 'Stale T1 snapshot must never have overwritten state')
+    } finally {
+      for (const fn of winListeners.get('pagehide') ?? []) fn({})
+      ;(globalThis as Record<string, unknown>).window = prevWindow
+      ;(globalThis as Record<string, unknown>).document = prevDocument
+      ;(globalThis as Record<string, unknown>).localStorage = prevLocalStorage
+      if (prevNavigator !== undefined) {
+        Object.defineProperty(globalThis, 'navigator', {
+          value: prevNavigator,
+          configurable: true,
+          writable: true
+        })
+      }
+    }
+  })
 })

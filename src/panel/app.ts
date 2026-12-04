@@ -2704,6 +2704,12 @@ export function initBrowserPanel(): void {
   let themeRevision = 0
   let quotasRevision = 0
 
+  function acceptSnapshot(nextSnap: DashboardSnapshot): boolean {
+    if (snapshot && nextSnap.generatedAt < snapshot.generatedAt) return false
+    snapshot = nextSnap
+    return true
+  }
+
   function resolveEffectiveLocale(): string {
     return typeof window.orca?.locale === 'string' && window.orca.locale
       ? window.orca.locale
@@ -3480,7 +3486,8 @@ export function initBrowserPanel(): void {
             forceScan: false,
             locale: resolveEffectiveLocale()
           })
-          snapshot = { ...nextSnap, quotas: freshQuotas }
+          acceptSnapshot(nextSnap)
+          snapshot = { ...(snapshot ?? nextSnap), quotas: freshQuotas }
           quotasRevision++
         }
       } catch (err) {
@@ -3512,7 +3519,7 @@ export function initBrowserPanel(): void {
             window.orca.plugin.request('quotas.refresh', {})
           ])
           if (snapRes.status === 'fulfilled') {
-            snapshot = snapRes.value
+            acceptSnapshot(snapRes.value)
           }
           if (quotasRes.status === 'fulfilled') {
             if (snapshot) {
@@ -3530,11 +3537,11 @@ export function initBrowserPanel(): void {
             console.error('Failed to refresh dashboard:', snapRes.reason)
           }
         } else {
-          snapshot = await window.orca.plugin.request('dashboard.get', {
+          const nextSnap = await window.orca.plugin.request('dashboard.get', {
             forceScan: true,
             locale: resolveEffectiveLocale()
           })
-          if (selectedLiveAgentKey && snapshot) {
+          if (acceptSnapshot(nextSnap) && selectedLiveAgentKey && snapshot) {
             const hit = findLiveAgent(snapshot, selectedLiveAgentKey)
             if (hit) liveDetailAgent = hit
           }
@@ -3557,10 +3564,11 @@ export function initBrowserPanel(): void {
       renderApp()
       try {
         await window.orca.plugin.request('pricing.refresh', {})
-        snapshot = await window.orca.plugin.request('dashboard.get', {
+        const nextSnap = await window.orca.plugin.request('dashboard.get', {
           forceScan: false,
           locale: resolveEffectiveLocale()
         })
+        acceptSnapshot(nextSnap)
       } catch (err) {
         console.error('Failed to sync live pricing:', err)
       } finally {
@@ -3725,7 +3733,7 @@ export function initBrowserPanel(): void {
       void window.orca.plugin
         .request('dashboard.get', { forceScan: false, locale: nextLocale })
         .then((nextSnap) => {
-          snapshot = nextSnap
+          if (!acceptSnapshot(nextSnap)) return
           renderApp()
         })
         .catch(() => {
@@ -3742,7 +3750,7 @@ export function initBrowserPanel(): void {
     })
 
     window.orca.plugin.on('dashboard.updated', (nextSnap) => {
-      snapshot = nextSnap
+      if (!acceptSnapshot(nextSnap)) return
       if (dropDisabledLiveDetail()) {
         renderApp()
         return
@@ -3818,7 +3826,7 @@ export function initBrowserPanel(): void {
         locale: resolveEffectiveLocale()
       })
       .then((snap) => {
-        snapshot = snap
+        if (!acceptSnapshot(snap)) return
         if (selectedLiveAgentKey) {
           liveDetailAgent = findLiveAgent(snap, selectedLiveAgentKey) ?? liveDetailAgent
           dropDisabledLiveDetail()
