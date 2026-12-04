@@ -40,7 +40,7 @@ import type {
   TokenBreakdown,
   ViewTab
 } from './protocol'
-import { QUOTAS_STORAGE_KEY, QuotaEngine } from './quotas'
+import { type ExecQuotaCli, QUOTAS_STORAGE_KEY, QuotaEngine } from './quotas'
 import {
   HISTORICAL_CACHE_STORAGE_KEY,
   LEGACY_HISTORICAL_CACHE_STORAGE_KEY,
@@ -360,6 +360,17 @@ export function setWorktreePsRunnerForTests(runner: WorktreePsRunner | null): vo
   customWorktreePsRunner = runner
 }
 
+export type QuotaEngineOptionsForTests = {
+  execCli?: ExecQuotaCli
+  warmupRetryDelaysMs?: readonly number[]
+}
+
+let customQuotaEngineOptionsForTests: QuotaEngineOptionsForTests | null = null
+
+export function setQuotaEngineOptionsForTests(options: QuotaEngineOptionsForTests | null): void {
+  customQuotaEngineOptionsForTests = options
+}
+
 let activeCleanup: (() => Promise<void>) | null = null
 
 export function createConcurrencyLimiter(maxConcurrency: number): <T>(
@@ -433,7 +444,7 @@ const AGENT_ENABLE_SETTING: ReadonlyArray<readonly [AgentKind, string]> = [
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const disposables: Disposable[] = []
   const pricing = new PricingEngine()
-  const quotas = new QuotaEngine()
+  const quotas = new QuotaEngine(customQuotaEngineOptionsForTests ?? undefined)
   const scanner = new TranscriptScanner()
 
   let pricingSyncHours = 6
@@ -444,6 +455,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let pricingTimer: ReturnType<typeof setInterval> | null = null
   let quotaTimer: ReturnType<typeof setInterval> | null = null
+  let quotaWarmupTimer: ReturnType<typeof setTimeout> | null = null
   let statusDebounceTimer: ReturnType<typeof setTimeout> | null = null
   let stopped = false
   let refreshInFlight: Promise<DashboardSnapshot> | null = null
@@ -945,11 +957,34 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return write
   }
 
+  function clearQuotaWarmupTimer(): void {
+    if (quotaWarmupTimer) {
+      clearTimeout(quotaWarmupTimer)
+      quotaWarmupTimer = null
+    }
+  }
+
+  function syncQuotaWarmupTimer(): void {
+    clearQuotaWarmupTimer()
+    if (stopped) return
+    const delayMs = quotas.getNextWarmupDelayMs()
+    if (delayMs === null) return
+    quotaWarmupTimer = setTimeout(() => {
+      quotaWarmupTimer = null
+      if (stopped) return
+      void refreshQuotasAndPersist(false).then(() => {
+        if (!stopped && phase1Done) void computeAndPublish(false, { hotOnly: phase2Running })
+      })
+    }, delayMs)
+  }
+
   let quotaRefreshPromise: Promise<QuotasSnapshot> | null = null
   function refreshQuotasAndPersist(force = false): Promise<QuotasSnapshot> {
+    clearQuotaWarmupTimer()
     const run = (async () => {
-      const snap = await quotas.refresh(force, Date.now(), lastScannedSessions, pricing)
+      const snap = await quotas.refresh(force, undefined, lastScannedSessions, pricing)
       if (!stopped && snap.source === 'live') await persistQuotaCache()
+      if (!stopped) syncQuotaWarmupTimer()
       return snap
     })()
     quotaRefreshPromise = run
@@ -1577,6 +1612,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       void persistQuotaCache()
       if ([...disabledAgents].some((a) => !wasDisabled.has(a))) void flushHistoricalCache(true)
       scheduleTimers()
+      syncQuotaWarmupTimer()
       if (reenabled) {
         historyRequest?.abort()
         historyRequest = null
@@ -1628,6 +1664,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       clearInterval(quotaTimer)
       quotaTimer = null
     }
+    clearQuotaWarmupTimer()
     if (statusDebounceTimer) {
       clearTimeout(statusDebounceTimer)
       statusDebounceTimer = null
@@ -1647,6 +1684,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         botOwnershipInFlight
       ].filter((p): p is Promise<unknown> => p !== null)
     )
+    clearQuotaWarmupTimer()
     if (statusDebounceTimer) {
       clearTimeout(statusDebounceTimer)
       statusDebounceTimer = null

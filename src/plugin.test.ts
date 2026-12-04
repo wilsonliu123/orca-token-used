@@ -7822,3 +7822,96 @@ describe('Live Race Orcabot Attribution & Style A1 v2 Regressions', () => {
     assert.equal(leftTabSpot, null)
   })
 })
+
+describe('Quotas cold-start UI rendering parity (loading vs Local only)', () => {
+  test('Antigravity renders loading instead of Local only during cold-start warm-up and settles to Local only after exhaustion', async () => {
+    const t0 = 1_800_000_000_000
+    const pricing = new PricingEngine()
+    const baseSnap = buildDashboardSnapshot(
+      [],
+      createTestJournalIndex(),
+      pricing,
+      {
+        focusedId: null,
+        focusedProject: null,
+        focusedName: null,
+        focusedBranch: null,
+        focusedPath: null,
+        knownWorkspaces: [],
+        liveAgents: []
+      },
+      t0
+    )
+
+    const { QuotaEngine } = await import('./quotas')
+    const engine = new QuotaEngine({
+      warmupRetryDelaysMs: [100],
+      execCli: async () => ({
+        ok: true,
+        result: {
+          antigravity: {
+            accounts: [{ id: 'ag-1', email: 'victor@example.com', authMethod: 'consumer' }],
+            activeAccountId: 'ag-1',
+            agyInstalled: true,
+            chatAgySignedOut: false
+          },
+          codex: { accounts: [], activeAccountId: null, systemDefault: { hasAuth: false } },
+          claude: { accounts: [], activeAccountId: null },
+          rateLimits: {
+            antigravity: {
+              provider: 'antigravity',
+              status: 'unavailable',
+              error: null,
+              updatedAt: 0,
+              session: null,
+              weekly: null,
+              buckets: []
+            },
+            codex: {
+              provider: 'codex',
+              status: 'unavailable',
+              error: null,
+              updatedAt: t0,
+              session: null,
+              weekly: null
+            },
+            claude: {
+              provider: 'claude',
+              status: 'unavailable',
+              error: 'No subscription plan',
+              updatedAt: t0,
+              session: null,
+              weekly: null
+            }
+          }
+        }
+      })
+    })
+
+    const msg = getMessages('en')
+
+    // Cold-start first fetch -> Antigravity is in loading state, MUST NOT render Local only badge
+    const warmupQuotas = await engine.refresh(false, t0)
+    const warmupHtml = renderDashboardShellHtml({
+      snap: { ...baseSnap, quotas: warmupQuotas },
+      tab: 'quotas',
+      scope: 'all',
+      locale: 'en',
+      nowMs: t0
+    })
+    assert.equal(warmupQuotas.providers.find((p) => p.provider === 'antigravity')?.status, 'loading')
+    assert.equal(warmupHtml.includes(msg.quotaLocalOnlyLabel), false)
+
+    // After retry exhaustion -> Antigravity settles into Local only cleanly
+    const exhaustedQuotas = await engine.refresh(false, t0 + 100)
+    const exhaustedHtml = renderDashboardShellHtml({
+      snap: { ...baseSnap, quotas: exhaustedQuotas },
+      tab: 'quotas',
+      scope: 'all',
+      locale: 'en',
+      nowMs: t0 + 100
+    })
+    assert.equal(exhaustedQuotas.providers.find((p) => p.provider === 'antigravity')?.status, 'unavailable')
+    assert.equal(exhaustedHtml.includes(msg.quotaLocalOnlyLabel), true)
+  })
+})
