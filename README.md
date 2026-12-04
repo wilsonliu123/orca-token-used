@@ -84,7 +84,9 @@ worktree attribution via `orca worktree ps` with a 60-second cache. Custom Codex
 homes are discovered through `CODEX_HOME` and `CLAUDE_CONFIG_DIR` when those
 variables are available to the plugin worker.
 To read quota windows and pool usage, Token Pulse also runs
-`orca account list --json` with a five-minute cache. On Windows, it uses Orca's
+`orca account list --json` with a five-minute cache (plus up to three bounded
+warm-up retries at 12s, 18s, and 25s right after Orca starts when a provider's
+initial quota snapshot is still warming up). On Windows, it uses Orca's
 bundled CLI unless `ORCA_BIN` is set. If the worker has neither `APPDATA` nor
 `ORCA_USER_DATA_PATH`, the CLI uses the user's default roaming app data folder.
 
