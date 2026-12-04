@@ -2,6 +2,13 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.2.11] - 2026-12-04
+
+### Fixed
+
+- **Cold-start quota warm-up resilience across Antigravity, Codex, and Claude**: Guarded unready startup quota responses (`updatedAt: 0`, `fetching`, `idle`, or `null` right after Orca starts/restarts) per provider so valid same-account cached official gauges are preserved instead of flashing `Local only` for 5 minutes, while switched accounts or expired cached windows show `loading` instead of stale or cross-account data (#25).
+- **Per-provider bounded warm-up retries & clean lifecycle**: Added per-provider bounded short backoff retries (`12s` -> `18s` -> `25s`), an anti-flicker exhaustion lock (`warmupExhaustedKeyByProvider`), coalesced manual `refresh(true)` warm-up resets (`pendingForceWarmupReset`), disk cache hygiene (never persisting stuck `loading` or overwriting valid official gauges), and a single clean `quotaWarmupTimer` lifecycle in `worker.ts` (#25).
+
 ## [0.2.10] - 2026-12-03
 
 ### Added
