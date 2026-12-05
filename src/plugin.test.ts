@@ -24,6 +24,7 @@ import {
   computeCacheHitPercent,
   escapeHtml,
   formatProjectWorktreeLabel,
+  initBrowserPanel,
   patchLiveDetailBotSlot,
   reconcileSpotlightAfterRender,
   renderDashboardShellHtml,
@@ -7913,5 +7914,504 @@ describe('Quotas cold-start UI rendering parity (loading vs Local only)', () => 
     })
     assert.equal(exhaustedQuotas.providers.find((p) => p.provider === 'antigravity')?.status, 'unavailable')
     assert.equal(exhaustedHtml.includes(msg.quotaLocalOnlyLabel), true)
+  })
+})
+
+describe('Live focus hijack (TP-1), window.blur cleanup, and drag-selection guard (TP-2)', () => {
+  interface MockPanelEl {
+    dataset: Record<string, string>
+    classes: Set<string>
+    classList: {
+      add: (...tokens: string[]) => void
+      remove: (...tokens: string[]) => void
+      toggle: (token: string, force?: boolean) => boolean
+      contains: (token: string) => boolean
+    }
+    focusCalls: Array<unknown>
+    closest: (selector: string) => MockPanelEl | null
+    focus: (options?: unknown) => void
+    blur: () => void
+  }
+
+  function makeMockPanelEl(attrs: Record<string, string>): MockPanelEl {
+    const classes = new Set<string>()
+    const el: MockPanelEl = {
+      dataset: { ...attrs },
+      classes,
+      classList: {
+        add: (...tokens: string[]) => {
+          for (const t of tokens) classes.add(t)
+        },
+        remove: (...tokens: string[]) => {
+          for (const t of tokens) classes.delete(t)
+        },
+        toggle: (token: string, force?: boolean) => {
+          const next = force === undefined ? !classes.has(token) : Boolean(force)
+          if (next) classes.add(token)
+          else classes.delete(token)
+          return next
+        },
+        contains: (token: string) => classes.has(token)
+      },
+      focusCalls: [],
+      closest(selector: string) {
+        const parts = selector.split(',').map((s) => s.trim())
+        for (const sel of parts) {
+          if (sel === '[data-bot-filter-kind]' && 'botFilterKind' in el.dataset) return el
+          if (sel === '[data-race-agent-key]' && 'raceAgentKey' in el.dataset) return el
+          if (sel === '[data-live-agent-key]' && 'liveAgentKey' in el.dataset) return el
+          if (sel === '[data-source-filter]' && 'sourceFilter' in el.dataset) return el
+          if (sel === '[data-tab]' && 'tab' in el.dataset) return el
+        }
+        return null
+      },
+      focus(options?: unknown) {
+        el.focusCalls.push(options)
+      },
+      blur() {}
+    }
+    return el
+  }
+
+  function makeLiveSnapshot(generatedAt: number): DashboardSnapshot {
+    const snap = createQuotaTestSnapshot(undefined, generatedAt)
+    snap.live.agents = [
+      {
+        id: 'claude:live-1',
+        sessionKey: 'claude:live-1',
+        title: 'Primary live session',
+        agent: 'claude',
+        state: 'working',
+        terminalId: 'term-101',
+        providerLabel: 'Anthropic',
+        modelLabel: 'claude-sonnet-4-6',
+        projectName: 'orca-token-used',
+        workspaceName: 'fix-live-focus-hijack',
+        workspacePath: '/tmp/orca-token-used/fix-live-focus-hijack',
+        botName: 'WorkerBot',
+        updatedAt: generatedAt,
+        liveOutRate: 42,
+        liveInRate: 12,
+        tokens: { input: 500, output: 200, reasoning: 0, cacheRead: 100, cacheWrite: 0, total: 800, costUsd: 0.02 },
+        tps: { avgTps: 25, peakTps: 60, liveTps: 42 },
+        sparkline: [0, 42],
+        outSeries: [0, 42],
+        inSeries: [0, 12]
+      },
+      {
+        id: 'claude:live-2',
+        sessionKey: 'claude:live-2',
+        title: 'Secondary live session',
+        agent: 'claude',
+        state: 'working',
+        terminalId: 'term-202',
+        providerLabel: 'Anthropic',
+        modelLabel: 'claude-sonnet-4-6',
+        projectName: 'orca-token-used',
+        workspaceName: 'main',
+        workspacePath: '/tmp/orca-token-used/main',
+        botName: null,
+        updatedAt: generatedAt,
+        liveOutRate: 18,
+        liveInRate: 5,
+        tokens: { input: 300, output: 100, reasoning: 0, cacheRead: 50, cacheWrite: 0, total: 450, costUsd: 0.01 },
+        tps: { avgTps: 15, peakTps: 30, liveTps: 18 },
+        sparkline: [0, 18],
+        outSeries: [0, 18],
+        inSeries: [0, 5]
+      }
+    ]
+    snap.live.subagents = []
+    return snap
+  }
+
+  function mountMockPanelHarness() {
+    const prevWindow = (globalThis as Record<string, unknown>).window
+    const prevDocument = (globalThis as Record<string, unknown>).document
+    const prevLocalStorage = (globalThis as Record<string, unknown>).localStorage
+    const prevNavigator = (globalThis as Record<string, unknown>).navigator
+    const prevRaf = (globalThis as Record<string, unknown>).requestAnimationFrame
+    const prevCancelRaf = (globalThis as Record<string, unknown>).cancelAnimationFrame
+
+    let currentHtml = ''
+    const appListeners = new Map<string, Array<(ev: unknown) => void>>()
+    const winListeners = new Map<string, Array<(ev: unknown) => void>>()
+    const docListeners = new Map<string, Array<(ev: unknown) => void>>()
+    const pluginListeners = new Map<string, Array<(payload: unknown) => void>>()
+    const requests: Array<{ method: string; params: unknown }> = []
+
+    const card1 = makeMockPanelEl({
+      liveAgentKey: 'claude:live-1',
+      squadKey: 'claude:live-1',
+      botKind: 'bot',
+      bot: 'WorkerBot'
+    })
+    const card2 = makeMockPanelEl({
+      liveAgentKey: 'claude:live-2',
+      squadKey: 'claude:live-2',
+      botKind: 'manual'
+    })
+    const runner1 = makeMockPanelEl({
+      raceAgentKey: 'claude:live-1',
+      botKind: 'bot',
+      bot: 'WorkerBot'
+    })
+    const runner2 = makeMockPanelEl({
+      raceAgentKey: 'claude:live-2',
+      botKind: 'manual'
+    })
+    const botChip = makeMockPanelEl({
+      botFilterKind: 'bot',
+      botFilter: 'WorkerBot'
+    })
+    const allNodes = [card1, card2, runner1, runner2, botChip]
+
+    let focusedDoc = true
+    let selectionText = ''
+    let pointTarget: MockPanelEl | null = null
+    let activeEl: MockPanelEl | null = null
+    const initialSnap = makeLiveSnapshot(1_800_000_000_000)
+
+    const mockAppRoot = {
+      get innerHTML() {
+        return currentHtml
+      },
+      set innerHTML(val: string) {
+        currentHtml = val
+      },
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = appListeners.get(type) ?? []
+        list.push(fn)
+        appListeners.set(type, list)
+      },
+      querySelector: () => null,
+      querySelectorAll(sel: string) {
+        if (sel === '[data-live-agent-key]') return [card1, card2]
+        if (sel === '[data-race-agent-key]') return [runner1, runner2]
+        if (sel === '[data-bot-filter-kind]') return [botChip]
+        return []
+      },
+      contains: (node: unknown) => allNodes.includes(node as MockPanelEl)
+    }
+
+    const mockWindow = {
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = winListeners.get(type) ?? []
+        list.push(fn)
+        winListeners.set(type, list)
+      },
+      removeEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = winListeners.get(type) ?? []
+        winListeners.set(
+          type,
+          list.filter((x) => x !== fn)
+        )
+      },
+      getSelection: () => ({ toString: () => selectionText }),
+      orca: {
+        locale: 'en',
+        on() {},
+        plugin: {
+          on(event: string, fn: (payload: unknown) => void) {
+            const list = pluginListeners.get(event) ?? []
+            list.push(fn)
+            pluginListeners.set(event, list)
+          },
+          request(method: string, params: unknown) {
+            requests.push({ method, params })
+            if (method === 'dashboard.get') {
+              return Promise.resolve(JSON.parse(JSON.stringify(initialSnap)))
+            }
+            if (method === 'agent.livePoll') {
+              return Promise.resolve({ agent: initialSnap.live.agents[0], generatedAt: initialSnap.generatedAt })
+            }
+            return Promise.resolve({ ok: true })
+          }
+        }
+      }
+    }
+
+    const mockDocument = {
+      hidden: false,
+      get activeElement() {
+        return activeEl
+      },
+      hasFocus: () => focusedDoc,
+      elementFromPoint: () => pointTarget,
+      documentElement: { lang: 'en' },
+      getElementById: (id: string) => (id === 'app' ? mockAppRoot : null),
+      querySelector: () => null,
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = docListeners.get(type) ?? []
+        list.push(fn)
+        docListeners.set(type, list)
+      },
+      removeEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = docListeners.get(type) ?? []
+        docListeners.set(
+          type,
+          list.filter((x) => x !== fn)
+        )
+      }
+    }
+
+    const memStorage = new Map<string, string>()
+    const mockLocalStorage = {
+      getItem: (k: string) => memStorage.get(k) ?? null,
+      setItem: (k: string, v: string) => memStorage.set(k, v)
+    }
+
+    ;(globalThis as Record<string, unknown>).window = mockWindow
+    ;(globalThis as Record<string, unknown>).document = mockDocument
+    ;(globalThis as Record<string, unknown>).localStorage = mockLocalStorage
+    ;(globalThis as Record<string, unknown>).requestAnimationFrame = () => 1
+    ;(globalThis as Record<string, unknown>).cancelAnimationFrame = () => {}
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { language: 'en' },
+      configurable: true,
+      writable: true
+    })
+
+    const cleanup = () => {
+      for (const fn of [...(winListeners.get('pagehide') ?? [])]) fn({})
+      ;(globalThis as Record<string, unknown>).window = prevWindow
+      ;(globalThis as Record<string, unknown>).document = prevDocument
+      ;(globalThis as Record<string, unknown>).localStorage = prevLocalStorage
+      ;(globalThis as Record<string, unknown>).requestAnimationFrame = prevRaf
+      ;(globalThis as Record<string, unknown>).cancelAnimationFrame = prevCancelRaf
+      if (prevNavigator !== undefined) {
+        Object.defineProperty(globalThis, 'navigator', {
+          value: prevNavigator,
+          configurable: true,
+          writable: true
+        })
+      }
+    }
+
+    return {
+      card1,
+      card2,
+      runner1,
+      runner2,
+      botChip,
+      appListeners,
+      winListeners,
+      pluginListeners,
+      requests,
+      getHtml: () => currentHtml,
+      setHasFocus: (v: boolean) => {
+        focusedDoc = v
+      },
+      setActiveElement: (el: MockPanelEl | null) => {
+        activeEl = el
+      },
+      setSelectionText: (text: string) => {
+        selectionText = text
+      },
+      setPointTarget: (el: MockPanelEl | null) => {
+        pointTarget = el
+      },
+      pushSnapshot: (generatedAt: number) => {
+        const snap = makeLiveSnapshot(generatedAt)
+        for (const fn of pluginListeners.get('dashboard.updated') ?? []) {
+          fn(JSON.parse(JSON.stringify(snap)))
+        }
+      },
+      cleanup
+    }
+  }
+
+  test('Positive: hasFocus === true restores focus once on matching re-rendered element and preserves spotlight', () => {
+    const oldCard = makeMockPanelEl({ liveAgentKey: 'claude:live-1', squadKey: 'claude:live-1' })
+    const newCard = makeMockPanelEl({ liveAgentKey: 'claude:live-1', squadKey: 'claude:live-1' })
+    const mockRoot = {
+      contains: (node: unknown) => node === oldCard || node === newCard,
+      querySelectorAll: (sel: string) => (sel === '[data-live-agent-key]' ? [newCard] : [])
+    } as unknown as HTMLElement
+
+    const anchor = captureFocusAnchor(mockRoot, oldCard as unknown as Element, true)
+    assert.deepEqual(anchor, { kind: 'card', sessionKey: 'claude:live-1' })
+
+    const restored = restoreFocusAnchor(mockRoot, anchor)
+    assert.equal(restored, newCard as unknown as HTMLElement)
+    assert.equal(newCard.focusCalls.length, 1)
+    assert.deepEqual(newCard.focusCalls[0], { preventScroll: true })
+
+    const spot = reconcileSpotlightAfterRender({
+      root: mockRoot,
+      currentTab: 'live',
+      selectedLiveAgentKey: null,
+      restoredFocusEl: restored,
+      lastPointerPos: null,
+      elementFromPoint: null
+    })
+    assert.deepEqual(spot, { kind: 'session', sessionKey: 'claude:live-1' })
+  })
+
+  test('Positive: clicking Live card with empty text selection calls session.focus and expands detail view', async () => {
+    const h = mountMockPanelHarness()
+    try {
+      initBrowserPanel()
+      h.pushSnapshot(1_800_000_002_000)
+      h.setSelectionText('   ')
+
+      for (const fn of h.appListeners.get('click') ?? []) {
+        await fn({ target: h.card1 })
+      }
+
+      const focusReqs = h.requests.filter((r) => r.method === 'session.focus')
+      assert.equal(focusReqs.length, 1, 'Empty/whitespace selection click must invoke session.focus')
+      assert.deepEqual(focusReqs[0].params, { terminalId: 'term-101' })
+      assert.ok(
+        h.getHtml().includes('id="tp-live-detail-root"'),
+        'Clicking a Live card with empty selection must expand the live detail view'
+      )
+      assert.ok(
+        h.requests.some((r) => r.method === 'agent.livePoll'),
+        'Selecting a Live agent must trigger agent.livePoll'
+      )
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  test('Negative (TP-1): hasFocus === false suppresses captureFocusAnchor, prevents .focus() hijack across repeated renders, and avoids ghost spotlight revival', () => {
+    const cardEl = makeMockPanelEl({ liveAgentKey: 'claude:live-1', squadKey: 'claude:live-1' })
+    const runnerEl = makeMockPanelEl({ raceAgentKey: 'claude:live-1' })
+    const chipEl = makeMockPanelEl({ botFilterKind: 'bot', botFilter: 'WorkerBot' })
+    const mockRoot = {
+      contains: (node: unknown) => node === cardEl || node === runnerEl || node === chipEl,
+      querySelectorAll: (sel: string) => {
+        if (sel === '[data-live-agent-key]') return [cardEl]
+        if (sel === '[data-race-agent-key]') return [runnerEl]
+        if (sel === '[data-bot-filter-kind]') return [chipEl]
+        return []
+      }
+    } as unknown as HTMLElement
+
+    // Unit-level verification across all 3 interactive anchor types
+    for (const activeEl of [cardEl, runnerEl, chipEl]) {
+      const anchor = captureFocusAnchor(mockRoot, activeEl as unknown as Element, false)
+      assert.equal(anchor, null, 'captureFocusAnchor must return null when document.hasFocus() is false')
+      const restored = restoreFocusAnchor(mockRoot, anchor)
+      assert.equal(restored, null)
+      const spot = reconcileSpotlightAfterRender({
+        root: mockRoot,
+        currentTab: 'live',
+        selectedLiveAgentKey: null,
+        restoredFocusEl: restored,
+        lastPointerPos: null,
+        elementFromPoint: null
+      })
+      assert.equal(spot, null, 'reconcileSpotlightAfterRender must not revive ghost spotlight without focus or pointer')
+    }
+    assert.equal(cardEl.focusCalls.length, 0)
+    assert.equal(runnerEl.focusCalls.length, 0)
+    assert.equal(chipEl.focusCalls.length, 0)
+
+    // Runtime verification across repeated 2s dashboard.updated refreshes while focus is outside plugin frame
+    const h = mountMockPanelHarness()
+    try {
+      initBrowserPanel()
+      h.pushSnapshot(1_800_000_002_000)
+      h.setHasFocus(false)
+
+      for (const [idx, staleActive] of [h.card1, h.runner1, h.botChip].entries()) {
+        h.setActiveElement(staleActive)
+        h.pushSnapshot(1_800_000_004_000 + idx * 2000)
+        h.pushSnapshot(1_800_000_005_000 + idx * 2000)
+      }
+
+      assert.equal(h.card1.focusCalls.length, 0, 'Repeated renders with hasFocus() === false must never call card.focus()')
+      assert.equal(h.runner1.focusCalls.length, 0, 'Repeated renders with hasFocus() === false must never call runner.focus()')
+      assert.equal(h.botChip.focusCalls.length, 0, 'Repeated renders with hasFocus() === false must never call chip.focus()')
+      assert.equal(h.card1.classList.contains('tp-spotlight-match'), false)
+      assert.equal(h.card2.classList.contains('tp-spotlight-dim'), false)
+      assert.equal(h.runner1.classList.contains('tp-spotlight-match'), false)
+      assert.equal(h.runner2.classList.contains('tp-spotlight-dim'), false)
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  test('Negative (window.blur): clears hoveredSpotlight & lastPointerPos, removes spotlight DOM classes, and remounting does not leak blur listeners', () => {
+    const h = mountMockPanelHarness()
+    try {
+      initBrowserPanel()
+      h.pushSnapshot(1_800_000_002_000)
+      assert.equal((h.winListeners.get('blur') ?? []).length, 1, 'Mount must register exactly one window blur listener')
+
+      // Simulate active pointer hover over card1
+      h.setPointTarget(h.card1)
+      for (const fn of h.appListeners.get('pointermove') ?? []) fn({ clientX: 48, clientY: 96 })
+      for (const fn of h.appListeners.get('mouseover') ?? []) fn({ target: h.card1 })
+      assert.equal(h.card1.classList.contains('tp-spotlight-match'), true)
+      assert.equal(h.card2.classList.contains('tp-spotlight-dim'), true)
+      assert.equal(h.runner1.classList.contains('tp-spotlight-match'), true)
+      assert.equal(h.runner2.classList.contains('tp-spotlight-dim'), true)
+
+      // Dispatch window blur -> immediately removes spotlight DOM classes and clears lastPointerPos
+      for (const fn of [...(h.winListeners.get('blur') ?? [])]) fn({})
+      assert.equal(h.card1.classList.contains('tp-spotlight-match'), false)
+      assert.equal(h.card2.classList.contains('tp-spotlight-dim'), false)
+      assert.equal(h.runner1.classList.contains('tp-spotlight-match'), false)
+      assert.equal(h.runner2.classList.contains('tp-spotlight-dim'), false)
+
+      // Subsequent 2s dashboard.updated must NOT revive spotlight even though elementFromPoint still returns card1
+      h.setHasFocus(false)
+      h.setActiveElement(h.card1)
+      h.pushSnapshot(1_800_000_004_000)
+      assert.equal(
+        h.card1.classList.contains('tp-spotlight-match'),
+        false,
+        'lastPointerPos must be cleared on window.blur so subsequent renders cannot revive spotlight'
+      )
+      assert.equal(h.card2.classList.contains('tp-spotlight-dim'), false)
+      assert.equal(h.card1.focusCalls.length, 0)
+
+      // Remounting must replace previous singleton blur listener without leaking duplicates
+      initBrowserPanel()
+      assert.equal(
+        (h.winListeners.get('blur') ?? []).length,
+        1,
+        'Remounting initBrowserPanel must remove prior blur listener and keep singleton count === 1'
+      )
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  test('Negative (TP-2): non-empty window text selection blocks session.focus and detail view navigation on Live card and race runner click', async () => {
+    const h = mountMockPanelHarness()
+    try {
+      initBrowserPanel()
+      h.pushSnapshot(1_800_000_002_000)
+      const htmlBeforeClick = h.getHtml()
+      assert.equal(htmlBeforeClick.includes('id="tp-live-detail-root"'), false)
+
+      h.setSelectionText('Primary live session')
+      for (const fn of h.appListeners.get('click') ?? []) {
+        await fn({ target: h.card1 })
+        await fn({ target: h.runner1 })
+      }
+
+      assert.equal(
+        h.requests.filter((r) => r.method === 'session.focus').length,
+        0,
+        'Drag-selection click must NOT invoke session.focus'
+      )
+      assert.equal(
+        h.requests.filter((r) => r.method === 'agent.livePoll').length,
+        0,
+        'Drag-selection click must NOT select the agent or start livePoll'
+      )
+      assert.equal(
+        h.getHtml().includes('id="tp-live-detail-root"'),
+        false,
+        'selectedLiveAgentKey must remain unchanged when text selection is non-empty'
+      )
+    } finally {
+      h.cleanup()
+    }
   })
 })
