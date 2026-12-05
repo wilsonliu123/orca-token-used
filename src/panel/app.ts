@@ -2439,8 +2439,10 @@ export function resolveSpotlightTarget(
 
 export function captureFocusAnchor(
   root: HTMLElement,
-  activeElement: Element | null
+  activeElement: Element | null,
+  hasFocus = true
 ): FocusAnchor | null {
+  if (!hasFocus) return null
   if (!activeElement || !root.contains(activeElement)) return null
   const el = activeElement as HTMLElement
   if (typeof el.closest !== 'function') return null
@@ -2628,6 +2630,7 @@ export function computePanelRenderSignature(input: PanelRenderSignatureInput): s
 }
 
 let activeDocumentKeydownHandler: ((ev: KeyboardEvent) => void) | null = null
+let activeWindowBlurHandler: (() => void) | null = null
 
 export function initBrowserPanel(): void {
   if (typeof document === 'undefined' || typeof window === 'undefined') return
@@ -3161,7 +3164,11 @@ export function initBrowserPanel(): void {
     document.documentElement.lang = locale
     syncActiveBotFilter()
 
-    const focusAnchor = captureFocusAnchor(appRoot!, document.activeElement)
+    const focusAnchor = captureFocusAnchor(
+      appRoot!,
+      document.activeElement,
+      typeof document.hasFocus === 'function' ? document.hasFocus() : true
+    )
     const pinnedTipSessionKey =
       currentTab === 'live' && !selectedLiveAgentKey && hoveredSpotlight?.kind === 'session'
         ? hoveredSpotlight.sessionKey
@@ -3392,6 +3399,11 @@ export function initBrowserPanel(): void {
 
     const liveCard = target.closest<HTMLElement>('[data-live-agent-key], [data-race-agent-key]')
     if (liveCard && currentTab === 'live') {
+      const selectedText =
+        typeof window !== 'undefined' && typeof window.getSelection === 'function'
+          ? (window.getSelection()?.toString().trim() ?? '')
+          : ''
+      if (selectedText.length > 0) return
       const key = (liveCard.dataset.liveAgentKey ?? liveCard.dataset.raceAgentKey ?? '').trim()
       if (key) {
         const agent = snapshot ? findLiveAgent(snapshot, key) : null
@@ -3676,6 +3688,20 @@ export function initBrowserPanel(): void {
   activeDocumentKeydownHandler = handleDocumentKeydown
   document.addEventListener('keydown', handleDocumentKeydown)
 
+  const handleWindowBlur = (): void => {
+    lastPointerPos = null
+    if (hoveredSpotlight !== null) {
+      hoveredSpotlight = null
+      applySpotlightDom()
+    }
+  }
+
+  if (activeWindowBlurHandler && typeof window.removeEventListener === 'function') {
+    window.removeEventListener('blur', activeWindowBlurHandler)
+  }
+  activeWindowBlurHandler = handleWindowBlur
+  window.addEventListener('blur', handleWindowBlur)
+
   appRoot.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter' || ev.key === ' ') {
       const target = ev.target as HTMLElement | null
@@ -3712,6 +3738,12 @@ export function initBrowserPanel(): void {
     if (activeDocumentKeydownHandler === handleDocumentKeydown) {
       document.removeEventListener('keydown', handleDocumentKeydown)
       activeDocumentKeydownHandler = null
+    }
+    if (activeWindowBlurHandler === handleWindowBlur) {
+      if (typeof window.removeEventListener === 'function') {
+        window.removeEventListener('blur', handleWindowBlur)
+      }
+      activeWindowBlurHandler = null
     }
     stopStreamRaf()
   })
