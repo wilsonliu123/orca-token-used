@@ -2,6 +2,14 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.2.13] - 2026-12-05
+
+### Fixed
+
+- **Cross-frame focus hijack & ghost spotlight revival on Live auto-refresh**: Gated `captureFocusAnchor` / `renderApp` with `document.hasFocus()` and added a singleton `window` `'blur'` listener (cleaned up on remount and `pagehide`) in `src/panel/app.ts` so unfocused background 2s refreshes no longer yank focus out of Orca's main UI or revive stale spotlight highlights (#29).
+- **Drag-selection click guard on Live cards & Race runners**: Ignored clicks on Live session cards and Race runners when `window.getSelection()` contains non-empty text so highlighting/copying card text never accidentally triggers `session.focus` / `terminal.focus` or detail navigation (#29).
+- **Regression test coverage**: Added 5 positive and negative regression tests in `src/plugin.test.ts` covering `hasFocus` focus-restore gating, `window.blur` cleanup and remount deduplication, and the drag-selection click guard (#29).
+
 ## [0.2.12] - 2026-12-04
 
 ### Changed
