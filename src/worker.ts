@@ -25,20 +25,25 @@ import {
 import { formatTokens, formatUsd, getMessages } from './panel/i18n'
 import type { SessionTranscriptState } from './parsers'
 import { PRICING_STORAGE_KEY, PricingEngine } from './pricing'
-import type {
-  AgentKind,
-  DashboardSnapshot,
-  LiveAgentCard,
-  ModelSummaryRow,
-  PeriodSummary,
-  ProjectSummaryRow,
-  ProvenanceClientBreakdownEntry,
-  ProvenanceSummary,
-  QuotasSnapshot,
-  ScopeMode,
-  ScopedPeriodsSnapshot,
-  TokenBreakdown,
-  ViewTab
+import {
+  type AgentKind,
+  type BotSummaryRow,
+  classifyQuotaSeverity,
+  type DashboardSnapshot,
+  type LiveAgentCard,
+  type ModelSummaryRow,
+  type PeriodSummary,
+  type ProjectSummaryRow,
+  type ProvenanceClientBreakdownEntry,
+  type ProvenanceSummary,
+  type QuotaProviderSnapshot,
+  type QuotaSeverity,
+  type QuotasSnapshot,
+  type ScopeMode,
+  type ScopedPeriodsSnapshot,
+  type TokenBreakdown,
+  type ViewTab,
+  type WorktreeSessionItem
 } from './protocol'
 import { type ExecQuotaCli, QUOTAS_STORAGE_KEY, QuotaEngine } from './quotas'
 import {
@@ -194,6 +199,67 @@ function capProjectRowsForIpc(period: PeriodSummary, keep: number): void {
   period.byProject = [...head, merged]
 }
 
+function capBotRowsForIpc(period: PeriodSummary, keep: number): void {
+  const rows = period.byBot
+  if (!rows || rows.length <= keep + 1) return
+  const head = rows.slice(0, keep)
+  const tail = rows.slice(keep)
+  const otherTokens: TokenBreakdown = {
+    input: 0,
+    output: 0,
+    reasoning: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    total: 0,
+    costUsd: 0
+  }
+  let sessionCount = 0
+  for (const r of tail) {
+    sumTokensInto(otherTokens, r.tokens)
+    sessionCount += r.sessionCount
+  }
+  const prov = mergeProvenanceSummaries(tail.map((r) => r.provenance))
+  const sharePercent =
+    period.tokens.total > 0 ? +((otherTokens.total / period.tokens.total) * 100).toFixed(1) : 0
+  const merged: BotSummaryRow = {
+    botKey: '__other__',
+    label: `Other (+${tail.length})`,
+    isManual: false,
+    sharePercent,
+    tokens: otherTokens,
+    sessionCount,
+    ...(prov ? { provenance: prov } : {})
+  }
+  period.byBot = [...head, merged]
+}
+
+function trimSessionsAllForIpc(
+  items: WorktreeSessionItem[] | undefined,
+  newestKeep: number,
+  costKeep: number
+): WorktreeSessionItem[] | undefined {
+  if (!items) return undefined
+  if (newestKeep <= 0 && costKeep <= 0) return []
+  if (items.length <= newestKeep + costKeep) return items
+  const newest = [...items]
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, newestKeep)
+  const topCost = [...items]
+    .sort(
+      (a, b) =>
+        b.tokens.costUsd - a.tokens.costUsd ||
+        b.tokens.total - a.tokens.total ||
+        b.updatedAt - a.updatedAt
+    )
+    .slice(0, costKeep)
+  const deduped = new Map<string, WorktreeSessionItem>()
+  for (const item of [...newest, ...topCost]) {
+    const key = `${item.agent}:${item.sessionId}`
+    if (!deduped.has(key)) deduped.set(key, item)
+  }
+  return Array.from(deduped.values()).sort((a, b) => b.updatedAt - a.updatedAt)
+}
+
 function capModelRowsForIpc(period: PeriodSummary, keep: number): void {
   const rows = period.byModel
   if (!rows || rows.length <= keep + 1) return
@@ -263,7 +329,6 @@ export function boundDashboardSnapshotForIpc(
   maxBytes = MAX_PANEL_IPC_PAYLOAD_BYTES
 ): DashboardSnapshot {
   const clean = sanitizeJsonValue(snap)
-  if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
   const allSourcePeriods = (): PeriodSummary[] =>
     clean.periodsBySource
@@ -278,46 +343,66 @@ export function boundDashboardSnapshotForIpc(
     ...allSourcePeriods()
   ]
 
-  // Stage 1: tighten byProject to top 8 + Other, clear zero-rate 60s series on done live cards
-  for (const p of allPeriods()) capProjectRowsForIpc(p, 8)
+  // Always enforce baseline cap on byBot (top 20 + conserved Other)
+  for (const p of allPeriods()) capBotRowsForIpc(p, 20)
+  if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
+
+  // Stage 1: tighten byProject & byBot to top 8 + Other, clear zero-rate 60s series on done live cards, trim sessionsAll
+  for (const p of allPeriods()) {
+    capProjectRowsForIpc(p, 8)
+    capBotRowsForIpc(p, 8)
+  }
   for (const card of [...clean.live.agents, ...clean.live.subagents]) {
     if (card.state === 'done') {
       card.outSeries = []
       card.inSeries = []
     }
   }
+  clean.sessionsAll = trimSessionsAllForIpc(clean.sessionsAll, 25, 25)
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
-  // Stage 2: trim sessions to 25 and cap periodsBySource byProject to top 5 + Other
+  // Stage 2: trim sessions to 25, sessionsAll to 20+20, cap periodsBySource byProject & byBot to top 5 + Other
   if (clean.sessions.length > 25) clean.sessions = clean.sessions.slice(0, 25)
-  for (const p of allSourcePeriods()) capProjectRowsForIpc(p, 5)
+  clean.sessionsAll = trimSessionsAllForIpc(clean.sessionsAll, 20, 20)
+  for (const p of allSourcePeriods()) {
+    capProjectRowsForIpc(p, 5)
+    capBotRowsForIpc(p, 5)
+  }
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
-  // Stage 3: trim sessions to 15, tighten byProject (5) & byModel (12), cap done live cards
+  // Stage 3: trim sessions to 15, sessionsAll to 12+12, tighten byProject (5), byBot (5) & byModel (12), cap done live cards
   if (clean.sessions.length > 15) clean.sessions = clean.sessions.slice(0, 15)
+  clean.sessionsAll = trimSessionsAllForIpc(clean.sessionsAll, 12, 12)
   for (const p of allPeriods()) {
     capProjectRowsForIpc(p, 5)
+    capBotRowsForIpc(p, 5)
     capModelRowsForIpc(p, 12)
   }
   clean.live.agents = trimDoneLiveCards(clean.live.agents, 4)
   clean.live.subagents = trimDoneLiveCards(clean.live.subagents, 4)
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
-  // Stage 4: drop byProject inside periodsBySource (keeping byAgent/byModel/buckets/provenance)
-  for (const p of allSourcePeriods()) p.byProject = []
+  // Stage 4: drop byProject & byBot inside periodsBySource, trim sessionsAll to 8+8
+  for (const p of allSourcePeriods()) {
+    p.byProject = []
+    p.byBot = []
+  }
+  clean.sessionsAll = trimSessionsAllForIpc(clean.sessionsAll, 8, 8)
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
-  // Stage 5: strip row provenance on byProject in periods, drop empty zero-token buckets, sessions -> 8
+  // Stage 5: strip row provenance on byProject & byBot in periods, drop empty zero-token buckets, sessions -> 8, sessionsAll -> 6+6
   for (const p of collectScopedPeriods(clean.periods)) {
     for (const row of p.byProject ?? []) delete row.provenance
+    for (const row of p.byBot ?? []) delete row.provenance
   }
   for (const p of allPeriods()) {
     if (p.tokens.total === 0) p.buckets = []
   }
   if (clean.sessions.length > 8) clean.sessions = clean.sessions.slice(0, 8)
+  clean.sessionsAll = trimSessionsAllForIpc(clean.sessionsAll, 6, 6)
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
-  // Stage 6: cap byModel to 8 + Other, trim per-model clients list, sessions -> 5
+  // Stage 6: cap byModel to 8 + Other, trim per-model clients list, sessions -> 5, sessionsAll -> 4+4
   for (const p of allPeriods()) {
     capModelRowsForIpc(p, 8)
     for (const row of p.byModel ?? []) {
@@ -325,14 +410,17 @@ export function boundDashboardSnapshotForIpc(
     }
   }
   if (clean.sessions.length > 5) clean.sessions = clean.sessions.slice(0, 5)
+  clean.sessionsAll = trimSessionsAllForIpc(clean.sessionsAll, 4, 4)
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
-  // Stage 7 (emergency floor): drop periodsBySource, worktree byProject, done subagents
+  // Stage 7 (emergency floor): drop periodsBySource, worktree byProject & byBot, done subagents, sessionsAll -> 3+3
   delete clean.periodsBySource
   for (const p of [clean.periods.worktree.day, clean.periods.worktree.week, clean.periods.worktree.month]) {
     p.byProject = []
+    p.byBot = []
   }
   clean.live.subagents = trimDoneLiveCards(clean.live.subagents, 0)
+  clean.sessionsAll = trimSessionsAllForIpc(clean.sessionsAll, 3, 3)
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
   // Final hard floor if caller passed an unusually small budget or gigantic live/quota payload
@@ -340,12 +428,82 @@ export function boundDashboardSnapshotForIpc(
     p.buckets = []
   }
   clean.sessions = []
+  if (clean.sessionsAll) clean.sessionsAll = []
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
   for (const p of [clean.periods.all.month, clean.periods.all.day, clean.periods.all.week]) {
     p.byProject = []
+    p.byBot = []
     p.buckets = []
   }
   return clean
+}
+
+function shortQuotaProviderLabel(provider: QuotaProviderSnapshot): string {
+  if (provider.provider === 'codex') return 'Codex'
+  if (provider.provider === 'claude') return 'Claude'
+  if (provider.provider === 'antigravity') return 'Antigravity'
+  return provider.label || provider.provider
+}
+
+export function summarizeQuotasForStatus(quotasSnap: QuotasSnapshot | undefined): {
+  maxPercent: number
+  maxProviderLabel: string | null
+  summaryParts: string[]
+} {
+  const summaryParts: string[] = []
+  let maxPercent = 0
+  let maxProviderLabel: string | null = null
+  if (!quotasSnap) return { maxPercent, maxProviderLabel, summaryParts }
+
+  for (const provider of quotasSnap.providers) {
+    if (provider.status !== 'ok') continue
+    const shortLabel = shortQuotaProviderLabel(provider)
+    const inspectWindow = (
+      poolLabel: string,
+      winLabel: '5h' | '7d',
+      win: { usedPercent: number } | null | undefined
+    ): void => {
+      if (!win || !Number.isFinite(win.usedPercent)) return
+      const pct = Math.max(0, Math.min(100, Math.round(win.usedPercent)))
+      if (pct > maxPercent || (pct === maxPercent && maxProviderLabel === null)) {
+        maxPercent = pct
+        maxProviderLabel = shortLabel
+      }
+      const tag = poolLabel ? `${provider.label} ${poolLabel} ${winLabel}` : `${provider.label} ${winLabel}`
+      if (pct >= 50) summaryParts.push(`${tag}: ${pct}%`)
+    }
+
+    if (provider.pools && provider.pools.length > 0) {
+      for (const pool of provider.pools) {
+        inspectWindow(pool.label, '5h', pool.session)
+        inspectWindow(pool.label, '7d', pool.weekly)
+      }
+    } else {
+      inspectWindow('', '5h', provider.session)
+      inspectWindow('', '7d', provider.weekly)
+    }
+  }
+
+  return { maxPercent, maxProviderLabel, summaryParts: summaryParts.slice(0, 4) }
+}
+
+export function evaluateStatusBarQuotaAlert(
+  quotasSnap: QuotasSnapshot | undefined,
+  quotaAlertPercent: number
+): {
+  maxPercent: number
+  maxProviderLabel: string | null
+  summaryParts: string[]
+  severity: QuotaSeverity
+  suffix: string
+} {
+  const summary = summarizeQuotasForStatus(quotasSnap)
+  const severity = classifyQuotaSeverity(summary.maxPercent, quotaAlertPercent)
+  const suffix =
+    severity !== 'normal' && summary.maxProviderLabel
+      ? ` · ${summary.maxProviderLabel} ${summary.maxPercent}%`
+      : ''
+  return { ...summary, severity, suffix }
 }
 
 export type WorktreePsRunner = (
@@ -1025,45 +1183,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return write
   }
 
-  function summarizeQuotasForStatus(quotasSnap: QuotasSnapshot | undefined): {
-    maxPercent: number
-    summaryParts: string[]
-  } {
-    const summaryParts: string[] = []
-    let maxPercent = 0
-    if (!quotasSnap) return { maxPercent, summaryParts }
-
-    for (const provider of quotasSnap.providers) {
-      if (provider.status !== 'ok') continue
-      const inspectWindow = (
-        poolLabel: string,
-        winLabel: '5h' | '7d',
-        win: { usedPercent: number } | null | undefined
-      ): void => {
-        if (!win || !Number.isFinite(win.usedPercent)) return
-        const pct = Math.max(0, Math.min(100, Math.round(win.usedPercent)))
-        if (pct > maxPercent) maxPercent = pct
-        const tag = poolLabel ? `${provider.label} ${poolLabel} ${winLabel}` : `${provider.label} ${winLabel}`
-        if (pct >= 50) summaryParts.push(`${tag}: ${pct}%`)
-      }
-
-      if (provider.pools && provider.pools.length > 0) {
-        for (const pool of provider.pools) {
-          inspectWindow(pool.label, '5h', pool.session)
-          inspectWindow(pool.label, '7d', pool.weekly)
-        }
-      } else {
-        inspectWindow('', '5h', provider.session)
-        inspectWindow('', '7d', provider.weekly)
-      }
-    }
-
-    return { maxPercent, summaryParts: summaryParts.slice(0, 4) }
-  }
-
   async function updateStatusBar(snap: DashboardSnapshot): Promise<void> {
     if (stopped || !orca.host.has('statusBar.update')) return
-    const quotaInfo = summarizeQuotasForStatus(snap.quotas)
+    const quotaAlert = evaluateStatusBarQuotaAlert(snap.quotas, quotaAlertPercent)
     const msg = getMessages(currentLocale)
     const dayTokens = snap.periods.all.day.tokens
     const anyWorking = snap.live.tps.liveTps > 0 || snap.live.agents.some((a) => a.state === 'working')
@@ -1071,7 +1193,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const tokStr = formatTokens(dayTokens.total)
     const costStr = formatUsd(dayTokens.costUsd)
     const tpsPart = tpsVal > 0 ? `${tpsVal.toFixed(1)} tok/s · ` : ''
-    const text = `${tpsPart}${tokStr} (${costStr})`
+    const text = `${tpsPart}${tokStr} (${costStr})${quotaAlert.suffix}`
 
     const activeModels = snap.live.agents
       .slice(0, 3)
@@ -1079,16 +1201,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       .join(' | ')
     const tooltipLines = [`${msg.appTitle} — ${msg.tabs.day}: ${tokStr} tok · ${costStr}`]
     if (activeModels) tooltipLines.push(activeModels)
-    if (quotaInfo.summaryParts.length > 0) tooltipLines.push(`${msg.navShort.quotas}: ${quotaInfo.summaryParts.join(' · ')}`)
+    if (quotaAlert.summaryParts.length > 0) {
+      tooltipLines.push(`${msg.navShort.quotas}: ${quotaAlert.summaryParts.join(' · ')}`)
+    }
     const tooltip = tooltipLines.join('\n')
 
     const budgetExceeded = dailyBudgetUsd > 0 && dayTokens.costUsd >= dailyBudgetUsd
-    const quotaDanger = quotaInfo.maxPercent >= 95
-    const quotaWarn = quotaAlertPercent > 0 && quotaInfo.maxPercent >= quotaAlertPercent
     const tone: 'neutral' | 'accent' | 'warning' | 'danger' =
-      budgetExceeded || quotaDanger
+      budgetExceeded || quotaAlert.severity === 'crit'
         ? 'danger'
-        : quotaWarn
+        : quotaAlert.severity === 'warn'
           ? 'warning'
           : anyWorking
             ? 'accent'
@@ -1122,7 +1244,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     lastScannedSessions = sessions
     const journal = getSessionIndex()
     const snap = buildDashboardSnapshot(sessions, journal, pricing, runtime, now)
-    snap.quotas = quotas.getSnapshot(sessions, pricing, now)
+    snap.quotas = {
+      ...quotas.getSnapshot(sessions, pricing, now),
+      alertPercent: quotaAlertPercent
+    }
     snap.disabledAgents = [...disabledAgents]
     const bounded = boundDashboardSnapshotForIpc(snap)
     latestSnapshot = bounded
@@ -1455,7 +1580,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     orca.panels.handle('quotas.refresh', async () => {
       await refreshQuotasAndPersist(true)
       const snap = await computeAndPublish(false, { hotOnly: phase2Running })
-      return sanitizeJsonValue(snap.quotas ?? quotas.getSnapshot(lastScannedSessions, pricing, Date.now()))
+      return sanitizeJsonValue(
+        snap.quotas ?? {
+          ...quotas.getSnapshot(lastScannedSessions, pricing, Date.now()),
+          alertPercent: quotaAlertPercent
+        }
+      )
     })
   )
 

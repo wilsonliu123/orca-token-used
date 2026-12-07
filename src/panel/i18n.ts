@@ -6,7 +6,7 @@ export interface UiMessages {
   appTitle: string
   tabs: Record<ViewTab, string>
   navShort: Record<ViewTab, string> & { stats: string }
-  breakdownModes: { agent: string; model: string; project: string }
+  breakdownModes: { agent: string; model: string; project: string; bot: string }
   tabSubtitles: Record<ViewTab, string>
   scopeAll: string
   scopeWorktree: string
@@ -49,20 +49,31 @@ export interface UiMessages {
   reasoningLabel: string
   reasoningNotRecorded: string
   clickToInspectHint: string
+  focusTerminalTooltip: string
   outputStreamLabel: string
   inputStreamLabel: string
   live1sBadge: string
   noLiveAgents: string
   noSessionsInWorktree: string
+  noSessionsAll: string
   noPeriodData: string
   sessionsCountSuffix: string
+  sessionsScopeAriaLabel: string
+  sessionsSortAriaLabel: string
+  sessionsSortNewest: string
+  sessionsSortCost: string
   sortedNewestHint: string
+  sortedCostHint: string
   worktreePrefix: string
+  allWorkspacesLabel: string
   allWorkspacesFallback: string
   chartHourHeader: string
   chartWeekHeader: string
   chartMonthHeader: string
   byAgentHeader: string
+  byModelHeader: string
+  byProjectHeader: string
+  byBotHeader: string
   pricingOnline: string
   pricingCached: string
   pricingBuiltin: string
@@ -136,7 +147,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     breakdownModes: {
       agent: 'Agent',
       model: '模型',
-      project: '專案'
+      project: '專案',
+      bot: 'Orcabot'
     },
     tabSubtitles: {
       live: '即時 Agent 狀態、模型與 I/O 脈衝速率',
@@ -186,21 +198,32 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     backgroundTasksHeader: '背景任務',
     reasoningLabel: '推理等級',
     reasoningNotRecorded: '—',
-    clickToInspectHint: '點擊查看 I/O；有終端時同步聚焦',
+    clickToInspectHint: '點擊查看即時 I/O 波形',
+    focusTerminalTooltip: '跳轉至終端',
     outputStreamLabel: '模型輸出 · 回覆速度',
     inputStreamLabel: '送入模型 · 上下文速度',
     live1sBadge: '1s 即時',
     noLiveAgents: '目前沒有正在活動的 Agent Session',
     noSessionsInWorktree: '當前專案 Worktree 尚無對話紀錄',
+    noSessionsAll: '尚無對話紀錄',
     noPeriodData: '此統計區間內尚無 Token 消耗紀錄',
     sessionsCountSuffix: '個對話',
+    sessionsScopeAriaLabel: '選擇對話範圍',
+    sessionsSortAriaLabel: '選擇對話排序方式',
+    sessionsSortNewest: '最新',
+    sessionsSortCost: '花費',
     sortedNewestHint: '由新到舊排序',
+    sortedCostHint: '依花費由高到低排序',
     worktreePrefix: '專案 / Worktree',
+    allWorkspacesLabel: '全機工作區',
     allWorkspacesFallback: '未聚焦特定 Worktree（顯示全部）',
     chartHourHeader: '今日各小時分佈（00:00–24:00）',
     chartWeekHeader: '近 7 天分佈趨勢',
     chartMonthHeader: '近 30 天分佈趨勢',
     byAgentHeader: '各 Agent 消耗、費用與 TPS',
+    byModelHeader: '各模型消耗、費用與 TPS',
+    byProjectHeader: '各專案消耗與費用',
+    byBotHeader: '各 Orcabot 消耗與費用',
     pricingOnline: '線上即時費率',
     pricingCached: '快取費率',
     pricingBuiltin: '內建基準費率',
@@ -283,7 +306,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     breakdownModes: {
       agent: 'Agent',
       model: '模型',
-      project: '项目'
+      project: '项目',
+      bot: 'Orcabot'
     },
     tabSubtitles: {
       live: '实时 Agent 状态、模型与 I/O 脉冲速率',
@@ -333,21 +357,32 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     backgroundTasksHeader: '后台任务',
     reasoningLabel: '推理等级',
     reasoningNotRecorded: '—',
-    clickToInspectHint: '点击查看 I/O；有终端时同步聚焦',
+    clickToInspectHint: '点击查看实时 I/O 波形',
+    focusTerminalTooltip: '跳转至终端',
     outputStreamLabel: '模型输出 · 回复速度',
     inputStreamLabel: '送入模型 · 上下文速度',
     live1sBadge: '1s 实时',
     noLiveAgents: '当前没有活动中的 Agent 会话',
     noSessionsInWorktree: '当前项目 Worktree 暂无对话记录',
+    noSessionsAll: '暂无对话记录',
     noPeriodData: '该统计区间暂无 Token 消耗记录',
     sessionsCountSuffix: '个对话',
+    sessionsScopeAriaLabel: '选择对话范围',
+    sessionsSortAriaLabel: '选择对话排序方式',
+    sessionsSortNewest: '最新',
+    sessionsSortCost: '费用',
     sortedNewestHint: '按从新到旧排序',
+    sortedCostHint: '按费用由高到低排序',
     worktreePrefix: '项目 / Worktree',
+    allWorkspacesLabel: '全机工作区',
     allWorkspacesFallback: '未聚焦特定 Worktree（显示全部）',
     chartHourHeader: '今日各小时分布（00:00–24:00）',
     chartWeekHeader: '近 7 天分布趋势',
     chartMonthHeader: '近 30 天分布趋势',
     byAgentHeader: '各 Agent 消耗、费用与 TPS',
+    byModelHeader: '各模型消耗、费用与 TPS',
+    byProjectHeader: '各项目消耗与费用',
+    byBotHeader: '各 Orcabot 消耗与费用',
     pricingOnline: '在线实时费率',
     pricingCached: '缓存费率',
     pricingBuiltin: '内置基准费率',
@@ -430,7 +465,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     breakdownModes: {
       agent: 'Agent',
       model: 'Model',
-      project: 'Project'
+      project: 'Project',
+      bot: 'Orcabot'
     },
     tabSubtitles: {
       live: 'Active agents, provider models & live I/O telemetry',
@@ -480,21 +516,32 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     backgroundTasksHeader: 'BACKGROUND TASKS',
     reasoningLabel: 'REASONING',
     reasoningNotRecorded: '—',
-    clickToInspectHint: 'Click for I/O; focuses its terminal when available',
+    clickToInspectHint: 'Click to inspect live I/O telemetry',
+    focusTerminalTooltip: 'Focus terminal',
     outputStreamLabel: 'MODEL OUTPUT · REPLY RATE',
     inputStreamLabel: 'MODEL INPUT · CONTEXT RATE',
     live1sBadge: '1s LIVE',
     noLiveAgents: 'No active agent sessions right now',
     noSessionsInWorktree: 'No conversations recorded in this project worktree yet',
+    noSessionsAll: 'No conversations recorded yet',
     noPeriodData: 'No token usage recorded in this window',
     sessionsCountSuffix: 'conversations',
+    sessionsScopeAriaLabel: 'Filter conversations by scope',
+    sessionsSortAriaLabel: 'Sort conversations',
+    sessionsSortNewest: 'Newest',
+    sessionsSortCost: 'Cost',
     sortedNewestHint: 'Sorted newest to oldest',
+    sortedCostHint: 'Sorted highest cost first',
     worktreePrefix: 'Project / Worktree',
+    allWorkspacesLabel: 'All workspaces',
     allWorkspacesFallback: 'All workspaces',
     chartHourHeader: 'TODAY BY HOUR (00:00–24:00)',
     chartWeekHeader: 'LAST 7 DAYS',
     chartMonthHeader: 'LAST 30 DAYS',
     byAgentHeader: 'BY AGENT · TOKENS, COST & TPS',
+    byModelHeader: 'BY MODEL · TOKENS, COST & TPS',
+    byProjectHeader: 'BY PROJECT · TOKENS & COST',
+    byBotHeader: 'BY ORCABOT · TOKENS & COST',
     pricingOnline: 'Live online rates',
     pricingCached: 'Cached rates',
     pricingBuiltin: 'Baseline rates',
@@ -577,7 +624,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     breakdownModes: {
       agent: 'Agent',
       model: 'モデル',
-      project: 'プロジェクト'
+      project: 'プロジェクト',
+      bot: 'Orcabot'
     },
     tabSubtitles: {
       live: '実行中エージェント・モデル・I/O ストリーム',
@@ -627,21 +675,32 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     backgroundTasksHeader: 'バックグラウンドタスク',
     reasoningLabel: '推論レベル',
     reasoningNotRecorded: '—',
-    clickToInspectHint: 'クリックで I/O 表示（端末があればフォーカス）',
+    clickToInspectHint: 'クリックでライブ I/O を表示',
+    focusTerminalTooltip: '端末へ移動',
     outputStreamLabel: 'モデル出力 · 返信速度',
     inputStreamLabel: 'モデル入力 · コンテキスト速度',
     live1sBadge: '1s LIVE',
     noLiveAgents: '現在稼働中のエージェントはありません',
     noSessionsInWorktree: 'このプロジェクトのワークツリーには会話履歴がありません',
+    noSessionsAll: '会話履歴がありません',
     noPeriodData: 'この期間のトークン記録はありません',
     sessionsCountSuffix: '件の会話',
+    sessionsScopeAriaLabel: '会話の範囲を切り替え',
+    sessionsSortAriaLabel: '会話の並び替え',
+    sessionsSortNewest: '最新',
+    sessionsSortCost: 'コスト',
     sortedNewestHint: '新しい順',
+    sortedCostHint: 'コストが高い順',
     worktreePrefix: 'プロジェクト',
+    allWorkspacesLabel: 'すべてのワークスペース',
     allWorkspacesFallback: 'すべてのワークスペース',
     chartHourHeader: '時間帯別推移（00:00–24:00）',
     chartWeekHeader: '過去7日間の推移',
     chartMonthHeader: '過去30日間の推移',
     byAgentHeader: 'エージェント別内訳・費用・TPS',
+    byModelHeader: 'モデル別内訳・費用・TPS',
+    byProjectHeader: 'プロジェクト別内訳・費用',
+    byBotHeader: 'Orcabot 別内訳・費用',
     pricingOnline: 'オンライン最新料金',
     pricingCached: 'キャッシュ料金',
     pricingBuiltin: '標準料金',
@@ -724,7 +783,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     breakdownModes: {
       agent: 'Agent',
       model: '모델',
-      project: '프로젝트'
+      project: '프로젝트',
+      bot: 'Orcabot'
     },
     tabSubtitles: {
       live: '실행 중인 에이전트, 모델 및 실시간 I/O 파형',
@@ -774,21 +834,32 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     backgroundTasksHeader: '백그라운드 작업',
     reasoningLabel: '추론 레벨',
     reasoningNotRecorded: '—',
-    clickToInspectHint: '클릭하여 I/O 보기 (터미널이 있으면 포커스)',
+    clickToInspectHint: '클릭하여 실시간 I/O 파형 보기',
+    focusTerminalTooltip: '터미널로 이동',
     outputStreamLabel: '모델 출력 · 응답 속도',
     inputStreamLabel: '모델 입력 · 컨텍스트 속도',
     live1sBadge: '1s LIVE',
     noLiveAgents: '현재 활성화된 에이전트 세션이 없습니다',
     noSessionsInWorktree: '현재 프로젝트 워크트리에 대화 기록이 없습니다',
+    noSessionsAll: '기록된 대화가 없습니다',
     noPeriodData: '이 기간에 기록된 토큰 사용량이 없습니다',
     sessionsCountSuffix: '개 대화',
+    sessionsScopeAriaLabel: '대화 범위 선택',
+    sessionsSortAriaLabel: '대화 정렬 기준',
+    sessionsSortNewest: '최신순',
+    sessionsSortCost: '비용순',
     sortedNewestHint: '최신순 정렬',
+    sortedCostHint: '비용 높은 순 정렬',
     worktreePrefix: '프로젝트',
+    allWorkspacesLabel: '전체 워크스페이스',
     allWorkspacesFallback: '전체 워크스페이스',
     chartHourHeader: '시간대별 분포 (00:00–24:00)',
     chartWeekHeader: '최근 7일 추이',
     chartMonthHeader: '최근 30일 추이',
     byAgentHeader: '에이전트별 토큰 · 비용 · TPS',
+    byModelHeader: '모델별 토큰 · 비용 · TPS',
+    byProjectHeader: '프로젝트별 토큰 · 비용',
+    byBotHeader: 'Orcabot별 토큰 · 비용',
     pricingOnline: '실시간 온라인 요금',
     pricingCached: '캐시된 요금',
     pricingBuiltin: '기본 요금',
@@ -871,7 +942,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     breakdownModes: {
       agent: 'Agent',
       model: 'Model',
-      project: 'Projekt'
+      project: 'Projekt',
+      bot: 'Orcabot'
     },
     tabSubtitles: {
       live: 'Aktivní agenti, modely a živá I/O telemetrie',
@@ -921,21 +993,32 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     backgroundTasksHeader: 'ÚLOHY NA POZADÍ',
     reasoningLabel: 'ÚROVEŇ ODVOZOVÁNÍ',
     reasoningNotRecorded: '—',
-    clickToInspectHint: 'Kliknutím zobrazíte I/O; pokud je k dispozici terminál, přepne se na něj',
+    clickToInspectHint: 'Kliknutím zobrazíte živou I/O telemetrii',
+    focusTerminalTooltip: 'Přejít do terminálu',
     outputStreamLabel: 'VÝSTUP MODELU · RYCHLOST ODPOVĚDI',
     inputStreamLabel: 'VSTUP MODELU · RYCHLOST KONTEXTU',
     live1sBadge: '1s ŽIVĚ',
     noLiveAgents: 'Momentálně nejsou aktivní žádné relace agentů',
     noSessionsInWorktree: 'V tomto worktree projektu zatím nejsou žádné konverzace',
+    noSessionsAll: 'Zatím nejsou zaznamenány žádné konverzace',
     noPeriodData: 'V tomto období nebyla zaznamenána žádná spotřeba tokenů',
     sessionsCountSuffix: 'konverzací',
+    sessionsScopeAriaLabel: 'Přepnout rozsah konverzací',
+    sessionsSortAriaLabel: 'Řazení konverzací',
+    sessionsSortNewest: 'Nejnovější',
+    sessionsSortCost: 'Náklady',
     sortedNewestHint: 'Seřazeno od nejnovějších',
+    sortedCostHint: 'Seřazeno od nejvyšších nákladů',
     worktreePrefix: 'Projekt / Worktree',
+    allWorkspacesLabel: 'Všechny pracovní prostory',
     allWorkspacesFallback: 'Všechny pracovní prostory',
     chartHourHeader: 'DNES PO HODINÁCH (00:00–24:00)',
     chartWeekHeader: 'POSLEDNÍCH 7 DNÍ',
     chartMonthHeader: 'POSLEDNÍCH 30 DNÍ',
     byAgentHeader: 'PODLE AGENTA · TOKENY, NÁKLADY A TPS',
+    byModelHeader: 'PODLE MODELU · TOKENY, NÁKLADY A TPS',
+    byProjectHeader: 'PODLE PROJEKTU · TOKENY A NÁKLADY',
+    byBotHeader: 'PODLE ORCABOTA · TOKENY A NÁKLADY',
     pricingOnline: 'Aktuální online ceny',
     pricingCached: 'Ceny z cache',
     pricingBuiltin: 'Základní ceny',

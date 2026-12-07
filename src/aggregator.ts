@@ -19,6 +19,7 @@ import type {
   AgentRunState,
   AgentSummaryRow,
   BackgroundTaskInfo,
+  BotSummaryRow,
   DashboardSnapshot,
   LiveAgentCard,
   ModelSummaryRow,
@@ -564,6 +565,7 @@ export function emptyProvenanceSummary(): ProvenanceSummary {
 
 const MAX_PROVENANCE_CLIENTS = 8
 const MAX_PROJECT_ROWS = 12
+const MAX_BOT_ROWS = 20
 const MAX_MODEL_ROWS = 20
 const MAX_SESSIONS_LIST = 40
 
@@ -1279,6 +1281,7 @@ function aggregatePeriod(
       byAgent: [],
       byModel: [],
       byProject: [],
+      byBot: [],
       ...(includeProvenance ? { provenance: emptyProvenanceSummary() } : {})
     }
   }
@@ -1319,6 +1322,16 @@ function aggregatePeriod(
     string,
     { label: string; tokens: TokenBreakdown; sessionIds: Set<string>; prov: ProvenanceAccumulator }
   >()
+  const perBotMap = new Map<
+    string,
+    {
+      label: string
+      isManual: boolean
+      tokens: TokenBreakdown
+      sessionIds: Set<string>
+      prov: ProvenanceAccumulator
+    }
+  >()
 
   for (const session of enriched) {
     const agent = session.state.agent
@@ -1331,6 +1344,10 @@ function aggregatePeriod(
         ? `${session.projectName} / ${session.workspaceName}`
         : session.projectName || session.workspaceName || 'Global'
     const projectKey = projectLabel.toLowerCase()
+    const cleanBotName = session.botName?.trim() || null
+    const botIsManual = !cleanBotName
+    const botKey = botIsManual ? '__manual__' : cleanBotName.toLowerCase()
+    const botLabel = cleanBotName ?? 'Manual workspace'
 
     for (const turn of session.state.turnsByKey.values()) {
       const ts = turn.timestampMs
@@ -1402,6 +1419,27 @@ function aggregatePeriod(
       projBucket.tokens.costUsd += turnCost
       projBucket.sessionIds.add(session.state.sessionId)
       addToProvenanceAccumulator(projBucket.prov, session.provenance, turn.total, turnCost, sessionKey)
+
+      let botBucket = perBotMap.get(botKey)
+      if (!botBucket) {
+        botBucket = {
+          label: botLabel,
+          isManual: botIsManual,
+          tokens: emptyTokenBreakdown(),
+          sessionIds: new Set(),
+          prov: createProvenanceAccumulator()
+        }
+        perBotMap.set(botKey, botBucket)
+      }
+      botBucket.tokens.input += turn.input
+      botBucket.tokens.output += turn.output
+      botBucket.tokens.reasoning += turn.reasoning
+      botBucket.tokens.cacheRead += turn.cacheRead
+      botBucket.tokens.cacheWrite += turn.cacheWrite
+      botBucket.tokens.total += turn.total
+      botBucket.tokens.costUsd += turnCost
+      botBucket.sessionIds.add(sessionKey)
+      addToProvenanceAccumulator(botBucket.prov, session.provenance, turn.total, turnCost, sessionKey)
 
       if (turn.tps !== null && turn.durationSec !== null && turn.tps > 0) {
         totalGenOut += turn.output + turn.reasoning
@@ -1577,6 +1615,67 @@ function aggregatePeriod(
     })
   }
 
+  const sortedBotEntries = Array.from(perBotMap.entries())
+    .filter(([, entry]) => entry.tokens.total > 0)
+    .sort(
+      ([, a], [, b]) =>
+        b.tokens.costUsd - a.tokens.costUsd ||
+        b.tokens.total - a.tokens.total ||
+        Number(a.isManual) - Number(b.isManual) ||
+        a.label.localeCompare(b.label)
+    )
+
+  const byBot: BotSummaryRow[] = sortedBotEntries
+    .slice(0, MAX_BOT_ROWS)
+    .map(([botKey, entry]) => {
+      entry.tokens.costUsd = +entry.tokens.costUsd.toFixed(6)
+      const sharePercent =
+        totalTokens.total > 0 ? +((entry.tokens.total / totalTokens.total) * 100).toFixed(1) : 0
+      return {
+        botKey,
+        label: entry.label,
+        isManual: entry.isManual,
+        sharePercent,
+        tokens: entry.tokens,
+        sessionCount: entry.sessionIds.size,
+        ...(includeProvenance
+          ? { provenance: finalizeProvenanceSummary(entry.prov, entry.tokens.costUsd) }
+          : {})
+      }
+    })
+
+  if (sortedBotEntries.length > MAX_BOT_ROWS) {
+    const remainder = sortedBotEntries.slice(MAX_BOT_ROWS)
+    const otherTokens = emptyTokenBreakdown()
+    const otherSessionIds = new Set<string>()
+    const otherProv = createProvenanceAccumulator()
+    for (const [, entry] of remainder) {
+      otherTokens.input += entry.tokens.input
+      otherTokens.output += entry.tokens.output
+      otherTokens.reasoning += entry.tokens.reasoning
+      otherTokens.cacheRead += entry.tokens.cacheRead
+      otherTokens.cacheWrite += entry.tokens.cacheWrite
+      otherTokens.total += entry.tokens.total
+      otherTokens.costUsd += entry.tokens.costUsd
+      for (const sid of entry.sessionIds) otherSessionIds.add(sid)
+      if (includeProvenance) mergeProvenanceAccumulators(otherProv, entry.prov)
+    }
+    otherTokens.costUsd = +otherTokens.costUsd.toFixed(6)
+    const sharePercent =
+      totalTokens.total > 0 ? +((otherTokens.total / totalTokens.total) * 100).toFixed(1) : 0
+    byBot.push({
+      botKey: '__other__',
+      label: `Other (+${remainder.length})`,
+      isManual: false,
+      sharePercent,
+      tokens: otherTokens,
+      sessionCount: otherSessionIds.size,
+      ...(includeProvenance
+        ? { provenance: finalizeProvenanceSummary(otherProv, otherTokens.costUsd) }
+        : {})
+    })
+  }
+
   const deltaPercent =
     prevTotalTokens > 0
       ? +(((totalTokens.total - prevTotalTokens) / prevTotalTokens) * 100).toFixed(1)
@@ -1595,6 +1694,7 @@ function aggregatePeriod(
     byAgent,
     byModel,
     byProject,
+    byBot,
     ...(includeProvenance
       ? { provenance: finalizeProvenanceSummary(periodProv, totalTokens.costUsd) }
       : {})
@@ -1662,46 +1762,74 @@ export function buildDashboardSnapshot(
 
   const activeParents = buildActiveParentIndex(enrichedAll, now)
 
-  const sessionsList: WorktreeSessionItem[] = [...worktreeUserSessions]
+  const toSessionItem = (s: EnrichedSession): WorktreeSessionItem => {
+    const sKey = `${s.state.agent}:${s.state.sessionId}`
+    const matchedPty = liveBySessionKey.get(sKey)
+    let runState = resolveSessionRunState(
+      s.state,
+      matchedPty?.state ?? null,
+      now,
+      matchedPty?.stateStartedAt ?? 0
+    )
+    if (
+      runState === 'done' &&
+      hasActiveChildInIndex(activeParents, s.state.agent, s.state.sessionId)
+    ) {
+      runState = 'waiting'
+    }
+    const active = runState === 'working' || runState === 'waiting' || runState === 'blocked'
+    return {
+      sessionId: s.state.sessionId,
+      agent: s.state.agent,
+      providerLabel: s.providerLabel,
+      modelLabel: s.modelLabel,
+      reasoningLevels: s.reasoningLevels,
+      title: s.title,
+      projectName: s.projectName,
+      workspaceName: s.workspaceName,
+      workspacePath: s.workspacePath,
+      botName: s.botName ?? resolveWorkspaceBotName(s.workspacePath, runtime.botByWorkspacePath),
+      provenanceBucket: s.provenance.bucket,
+      provenanceClient: s.provenance.client,
+      provenanceLabel: s.provenance.bucket === 'orca' ? null : s.provenance.label,
+      updatedAt: s.state.updatedAtMs,
+      createdAt: s.state.createdAtMs,
+      active,
+      tps: s.tps,
+      tokens: s.tokens
+    }
+  }
+
+  const enabledWorktreeUserSessions = disabledAgents?.size
+    ? worktreeUserSessions.filter((s) => !disabledAgents.has(s.state.agent))
+    : worktreeUserSessions
+  const sessionsList: WorktreeSessionItem[] = [...enabledWorktreeUserSessions]
     .sort((a, b) => b.state.updatedAtMs - a.state.updatedAtMs)
     .slice(0, MAX_SESSIONS_LIST)
-    .map((s) => {
-      const sKey = `${s.state.agent}:${s.state.sessionId}`
-      const matchedPty = liveBySessionKey.get(sKey)
-      let runState = resolveSessionRunState(
-        s.state,
-        matchedPty?.state ?? null,
-        now,
-        matchedPty?.stateStartedAt ?? 0
-      )
-      if (
-        runState === 'done' &&
-        hasActiveChildInIndex(activeParents, s.state.agent, s.state.sessionId)
-      ) {
-        runState = 'waiting'
-      }
-      const active = runState === 'working' || runState === 'waiting' || runState === 'blocked'
-      return {
-        sessionId: s.state.sessionId,
-        agent: s.state.agent,
-        providerLabel: s.providerLabel,
-        modelLabel: s.modelLabel,
-        reasoningLevels: s.reasoningLevels,
-        title: s.title,
-        projectName: s.projectName,
-        workspaceName: s.workspaceName,
-        workspacePath: s.workspacePath,
-        botName: s.botName ?? resolveWorkspaceBotName(s.workspacePath, runtime.botByWorkspacePath),
-        provenanceBucket: s.provenance.bucket,
-        provenanceClient: s.provenance.client,
-        provenanceLabel: s.provenance.bucket === 'orca' ? null : s.provenance.label,
-        updatedAt: s.state.updatedAtMs,
-        createdAt: s.state.createdAtMs,
-        active,
-        tps: s.tps,
-        tokens: s.tokens
-      }
-    })
+    .map(toSessionItem)
+
+  const enabledUserSessions = disabledAgents?.size
+    ? userSessions.filter((s) => !disabledAgents.has(s.state.agent))
+    : userSessions
+  const newestAllSessions = [...enabledUserSessions]
+    .sort((a, b) => b.state.updatedAtMs - a.state.updatedAtMs)
+    .slice(0, MAX_SESSIONS_LIST)
+  const highestCostAllSessions = [...enabledUserSessions]
+    .sort(
+      (a, b) =>
+        b.tokens.costUsd - a.tokens.costUsd ||
+        b.tokens.total - a.tokens.total ||
+        b.state.updatedAtMs - a.state.updatedAtMs
+    )
+    .slice(0, MAX_SESSIONS_LIST)
+  const dedupedAllSessions = new Map<string, EnrichedSession>()
+  for (const s of [...newestAllSessions, ...highestCostAllSessions]) {
+    const key = `${s.state.agent}:${s.state.sessionId}`
+    if (!dedupedAllSessions.has(key)) dedupedAllSessions.set(key, s)
+  }
+  const sessionsAllList: WorktreeSessionItem[] = Array.from(dedupedAllSessions.values())
+    .sort((a, b) => b.state.updatedAtMs - a.state.updatedAtMs)
+    .map(toSessionItem)
 
   // Route each exact host match to its transcript's group.
   const subagentSessions = enrichedAll.filter((s) => s.isSubagent)
@@ -1893,6 +2021,7 @@ export function buildDashboardSnapshot(
       subagents: subagentCards
     },
     sessions: sessionsList,
+    sessionsAll: sessionsAllList,
     periods: {
       all: buildScopePeriods(enrichedAll),
       worktree: buildScopePeriods(worktreeAllSessions)

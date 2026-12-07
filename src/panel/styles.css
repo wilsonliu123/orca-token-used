@@ -618,6 +618,12 @@ body {
   max-width: 120px;
 }
 
+.tp-bot-pill-manual {
+  color: var(--tp-muted);
+  background: transparent;
+  border-color: var(--tp-border);
+}
+
 .tp-bot-dot {
   width: 6px;
   height: 6px;
@@ -1546,6 +1552,47 @@ html.light .tp-agent-gemini {
   transform: translateX(2px);
 }
 
+.tp-live-card-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.tp-focus-term-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--tp-border);
+  background: rgba(128, 140, 160, 0.08);
+  color: var(--tp-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.tp-focus-term-btn:hover,
+.tp-focus-term-btn:focus-visible {
+  color: var(--tp-accent);
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.12);
+  outline: none;
+}
+
+.tp-focus-term-btn:focus-visible {
+  box-shadow: 0 0 0 1.5px var(--tp-accent);
+}
+
+.tp-focus-term-btn svg {
+  width: 12px;
+  height: 12px;
+  display: block;
+}
+
 .tp-row-between {
   display: flex;
   align-items: center;
@@ -1696,6 +1743,21 @@ html.light .tp-cost-pill {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+
+.tp-io-topbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tp-io-focus-slot {
+  display: inline-flex;
+  align-items: center;
+}
+
+.tp-io-focus-slot:empty {
+  display: none;
 }
 
 .tp-io-back-btn {
