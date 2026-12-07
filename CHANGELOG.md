@@ -2,6 +2,19 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.2.14] - 2026-12-07
+
+### Added
+
+- **Sessions All/Worktree scope, Latest/Cost sort & Orcabot badges**: Added an **All** / **Worktree** scope toggle, **Latest** / **Cost** sorting, and **Orcabot** attribution badges in the **Sessions** tab, backed by dual-axis session aggregation so high-cost sessions remain visible alongside the most recent ones (#31).
+- **Decoupled Live card detail & `↗` terminal focus button**: Clicking a Live session card now consistently opens its I/O detail view, while a dedicated `↗` action button focuses the linked Orca terminal without accidental focus switching (#31).
+- **Status-bar compact quota alert badge & synced Quotas thresholds**: Appended a compact quota badge to the status bar when `quotaAlertPercent` triggers and unified `resolveQuotaAlertThresholds` / `classifyQuotaSeverity` rules so status-bar tones and Quotas dashboard gauges share identical warning/critical severity thresholds (#31).
+- **Stats progressive-disclosure Orcabot breakdown & dynamic headings**: Added progressive-disclosure **Orcabot** grouping (`byBot` with conserved `Other` capping) and dynamic section headings in **Stats**, localized across all 6 locales (`zh-TW`, `zh-CN`, `en`, `ja`, `ko`, `cs`) (#31).
+
+### Fixed
+
+- **Strict-JSON IPC trim, fractional quota alignment & dual-axis capping**: Guarded absent `sessionsAll` during progressive IPC payload trimming to preserve strict-JSON serialization without `undefined` fields, aligned fractional quota threshold boundaries between status-bar alerts and Quotas gauges, and unified dual-axis (`newest` + `topCost`) session capping across both `sessions` and `sessionsAll` (#31).
+
 ## [0.2.13] - 2026-12-05
 
 ### Fixed
