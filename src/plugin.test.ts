@@ -3142,7 +3142,7 @@ describe('Quotas & Limits Tab UI Rendering (renderDashboardShellHtml)', () => {
     assert.ok(html.includes('<div class="tp-quota-reason-banner tp-quota-reason-error">orca account list exited with code 1</div>'))
   })
 
-  test('applies severity color classes at >=75% warn and >=90% crit and clamps edge values (0%, 100%, -25%, 150%, NaN, Infinity)', () => {
+  test('applies unified severity color classes using default 85%/95% thresholds and clamps edge values (0%, 100%, -25%, 150%, NaN, Infinity)', () => {
     const now = Date.UTC(2026, 10, 17, 12, 0, 0)
     const makeWindow = (usedPercent: number) => ({
       usedPercent,
@@ -3159,9 +3159,9 @@ describe('Quotas & Limits Tab UI Rendering (renderDashboardShellHtml)', () => {
         providers: [
           createProviderSnapshot('antigravity', {
             pools: [
-              { id: 'p-norm', label: 'Below Warn', session: makeWindow(74.9), weekly: makeWindow(0) },
-              { id: 'p-warn', label: 'Warn Range', session: makeWindow(75), weekly: makeWindow(89.9) },
-              { id: 'p-crit', label: 'Crit Range', session: makeWindow(90), weekly: makeWindow(100) },
+              { id: 'p-norm', label: 'Below Warn', session: makeWindow(84.9), weekly: makeWindow(0) },
+              { id: 'p-warn', label: 'Warn Range', session: makeWindow(85), weekly: makeWindow(94.9) },
+              { id: 'p-crit', label: 'Crit Range', session: makeWindow(95), weekly: makeWindow(100) },
               { id: 'p-clamp', label: 'Out Of Range', session: makeWindow(-25), weekly: makeWindow(150) },
               { id: 'p-nan', label: 'Non Finite', session: makeWindow(Number.NaN), weekly: makeWindow(Number.POSITIVE_INFINITY) }
             ]
@@ -3185,23 +3185,23 @@ describe('Quotas & Limits Tab UI Rendering (renderDashboardShellHtml)', () => {
     const gaugeSvgs = html.match(/<svg class="tp-quota-gauge-svg"[\s\S]*?<\/svg>/g) ?? []
     assert.equal(gaugeSvgs.length, 10)
 
-    // 74.9% -> normal
+    // 84.9% -> normal (below default 85% warn threshold)
     assert.ok(gaugeSvgs[0].includes('tp-quota-arc-normal'))
     assert.ok(gaugeSvgs[0].includes('tp-quota-pct-normal'))
-    assert.ok(gaugeSvgs[0].includes('75%')) // rounded display while severity stays normal (< 75)
+    assert.ok(gaugeSvgs[0].includes('85%')) // rounded display while severity stays normal (< 85)
 
     // 0% -> normal, no fill path
     assert.ok(gaugeSvgs[1].includes('0%'))
     assert.ok(gaugeSvgs[1].includes('tp-quota-pct-normal'))
     assert.ok(!gaugeSvgs[1].includes('tp-quota-arc-fill'))
 
-    // 75% and 89.9% -> warn
+    // 85% and 94.9% -> warn
     assert.ok(gaugeSvgs[2].includes('tp-quota-arc-warn'))
     assert.ok(gaugeSvgs[2].includes('tp-quota-pct-warn'))
     assert.ok(gaugeSvgs[3].includes('tp-quota-arc-warn'))
     assert.ok(gaugeSvgs[3].includes('tp-quota-pct-warn'))
 
-    // 90% and 100% -> crit
+    // 95% and 100% -> crit
     assert.ok(gaugeSvgs[4].includes('tp-quota-arc-crit'))
     assert.ok(gaugeSvgs[4].includes('tp-quota-pct-crit'))
     assert.ok(gaugeSvgs[5].includes('100%'))
@@ -8248,7 +8248,7 @@ describe('Live focus hijack (TP-1), window.blur cleanup, and drag-selection guar
     assert.deepEqual(spot, { kind: 'session', sessionKey: 'claude:live-1' })
   })
 
-  test('Positive: clicking Live card with empty text selection calls session.focus and expands detail view', async () => {
+  test('Positive: clicking Live card with empty text selection expands detail view without calling session.focus', async () => {
     const h = mountMockPanelHarness()
     try {
       initBrowserPanel()
@@ -8260,8 +8260,11 @@ describe('Live focus hijack (TP-1), window.blur cleanup, and drag-selection guar
       }
 
       const focusReqs = h.requests.filter((r) => r.method === 'session.focus')
-      assert.equal(focusReqs.length, 1, 'Empty/whitespace selection click must invoke session.focus')
-      assert.deepEqual(focusReqs[0].params, { terminalId: 'term-101' })
+      assert.equal(
+        focusReqs.length,
+        0,
+        'Clicking the Live card body must NOT call session.focus (focus is separated onto the terminal button)'
+      )
       assert.ok(
         h.getHtml().includes('id="tp-live-detail-root"'),
         'Clicking a Live card with empty selection must expand the live detail view'

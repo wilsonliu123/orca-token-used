@@ -10,30 +10,34 @@ import {
   renderSessionRaceTrackHtml,
   resolveEffectiveLiveBotFilter
 } from './race'
-import type {
-  AgentKind,
-  AgentRunState,
-  BackgroundTaskInfo,
-  DashboardSnapshot,
-  LiveAgentCard,
-  LocalQuotaUsageWindow,
-  PeriodSummary,
-  ProvenanceBucket,
-  ProvenanceClient,
-  ProvenanceSummary,
-  QuotaAccountSummary,
-  QuotaProviderKind,
-  QuotaProviderSnapshot,
-  QuotaResetCredits,
-  QuotasSnapshot,
-  QuotaWindow,
-  ScopeMode,
-  SourceFilterMode,
-  StatsBreakdownMode,
-  TimeBucket,
-  TokenBreakdown,
-  ViewTab,
-  WorktreeSessionItem
+import {
+  type AgentKind,
+  type AgentRunState,
+  type BackgroundTaskInfo,
+  classifyQuotaSeverity,
+  type DashboardSnapshot,
+  type LiveAgentCard,
+  type LocalQuotaUsageWindow,
+  type PeriodSummary,
+  type ProvenanceBucket,
+  type ProvenanceClient,
+  type ProvenanceSummary,
+  type QuotaAccountSummary,
+  type QuotaPool,
+  type QuotaProviderKind,
+  type QuotaProviderSnapshot,
+  type QuotaResetCredits,
+  type QuotaSeverity,
+  type QuotasSnapshot,
+  type QuotaWindow,
+  type ScopeMode,
+  type SessionsSortMode,
+  type SourceFilterMode,
+  type StatsBreakdownMode,
+  type TimeBucket,
+  type TokenBreakdown,
+  type ViewTab,
+  type WorktreeSessionItem
 } from '../protocol'
 import {
   formatCountdown,
@@ -85,6 +89,19 @@ const BRAND_EMBLEM_SVG = `<svg viewBox="0 0 24 24" fill="none"><path class="tp-w
 
 
 const REFRESH_ICON_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`
+
+const FOCUS_TERMINAL_ICON_SVG = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 11L11 5"/><path d="M6 5h5v5"/></svg>`
+
+export function renderFocusTerminalBtnHtml(
+  terminalId: string | null | undefined,
+  msg: UiMessages,
+  extraClass = ''
+): string {
+  const id = typeof terminalId === 'string' ? terminalId.trim() : ''
+  if (!id) return ''
+  const cls = extraClass ? `tp-focus-term-btn ${extraClass}` : 'tp-focus-term-btn'
+  return `<button type="button" class="${cls}" data-focus-terminal-id="${escapeHtml(id)}" title="${escapeHtml(msg.focusTerminalTooltip)}" aria-label="${escapeHtml(msg.focusTerminalTooltip)}">${FOCUS_TERMINAL_ICON_SVG}</button>`
+}
 
 const WAVE_SECONDS = 60
 
@@ -420,6 +437,7 @@ function emptyFallbackPeriod(): PeriodSummary {
     byAgent: [],
     byModel: [],
     byProject: [],
+    byBot: [],
     provenance: {
       orca: { tokens: 0, costUsd: 0, sessionCount: 0 },
       external: { tokens: 0, costUsd: 0, sessionCount: 0 },
@@ -859,6 +877,20 @@ export function patchLiveDetailProvenanceSlot(
   return true
 }
 
+export function patchLiveDetailFocusSlot(
+  root: ParentNode,
+  terminalId: string | null | undefined,
+  msg: UiMessages
+): boolean {
+  const slot = root.querySelector<HTMLElement>('[data-io-focus-slot]')
+  if (!slot) return false
+  const nextId = typeof terminalId === 'string' ? terminalId.trim() : ''
+  if ((slot.dataset.ioTerminalId ?? '') === nextId) return false
+  slot.dataset.ioTerminalId = nextId
+  slot.innerHTML = renderFocusTerminalBtnHtml(nextId, msg, 'tp-io-focus-btn')
+  return true
+}
+
 export function renderLiveAgentDetailHtml(
   agent: LiveAgentCard,
   msg: UiMessages,
@@ -883,9 +915,12 @@ export function renderLiveAgentDetailHtml(
     <div class="tp-io-monitor" data-detail-session-key="${escapeHtml(agent.sessionKey)}">
       <div class="tp-io-topbar">
         <button type="button" class="tp-io-back-btn" data-live-back="1" aria-label="Back">← ${escapeHtml(msg.navShort.live)}</button>
-        <span class="tp-live-1s-pill">
-          <span class="tp-live-1s-dot"></span>${escapeHtml(msg.live1sBadge)}
-        </span>
+        <div class="tp-io-topbar-right">
+          <span class="tp-io-focus-slot" data-io-focus-slot data-io-terminal-id="${escapeHtml(agent.terminalId ?? '')}">${renderFocusTerminalBtnHtml(agent.terminalId, msg, 'tp-io-focus-btn')}</span>
+          <span class="tp-live-1s-pill">
+            <span class="tp-live-1s-dot"></span>${escapeHtml(msg.live1sBadge)}
+          </span>
+        </div>
       </div>
 
       <div class="tp-io-meta-stack">
@@ -1109,9 +1144,12 @@ function renderLiveView(
               <span class="tp-state-dot"></span>${escapeHtml(msg.states[a.state])}
             </span>
           </div>
-          <span class="tp-mono-stat" style="color:${color}">
-            ${formatRateTokPerSec(a.liveOutRate)}<span class="tp-expand-chevron">›</span>
-          </span>
+          <div class="tp-live-card-right">
+            <span class="tp-mono-stat" style="color:${color}">
+              ${formatRateTokPerSec(a.liveOutRate)}<span class="tp-expand-chevron">›</span>
+            </span>
+            ${renderFocusTerminalBtnHtml(a.terminalId, msg)}
+          </div>
         </div>
         <div class="tp-row-between">
           <div class="tp-row-left">
@@ -1289,19 +1327,56 @@ function renderSessionsView(
   msg: UiMessages,
   nowMs: number,
   _collapsedGroups: CollapsedGroups = {},
-  sourceFilter: SourceFilterMode = 'all'
+  sourceFilter: SourceFilterMode = 'all',
+  sessionsScope: ScopeMode = 'worktree',
+  sessionsSort: SessionsSortMode = 'newest'
 ): string {
-  const hasNonOrca = snap.sessions.some(
+  const baseSessions =
+    sessionsScope === 'all' ? (snap.sessionsAll ?? snap.sessions) : snap.sessions
+  const hasNonOrca = baseSessions.some(
     (s) => s.provenanceBucket === 'external' || s.provenanceBucket === 'cli'
   )
-  const list = filterSessionsBySource(snap.sessions, sourceFilter)
-  const totalWorktreeCost = list.reduce((acc, s) => acc + s.tokens.costUsd, 0)
-  const totalWorktreeTok = list.reduce((acc, s) => acc + s.tokens.total, 0)
+  const filtered = filterSessionsBySource(baseSessions, sourceFilter)
+  const list =
+    sessionsSort === 'cost'
+      ? [...filtered].sort(
+          (a, b) =>
+            b.tokens.costUsd - a.tokens.costUsd ||
+            b.tokens.total - a.tokens.total ||
+            b.updatedAt - a.updatedAt
+        )
+      : [...filtered].sort((a, b) => b.updatedAt - a.updatedAt)
+
+  const totalCost = list.reduce((acc, s) => acc + s.tokens.costUsd, 0)
+  const totalTok = list.reduce((acc, s) => acc + s.tokens.total, 0)
   const currentProjWt = formatProjectWorktreeLabel(
     snap.workspace.project,
     snap.workspace.name,
     snap.workspace.branch
   )
+  const summaryTitle = sessionsScope === 'all' ? msg.allWorkspacesLabel : currentProjWt
+  const sortHint = sessionsSort === 'cost' ? msg.sortedCostHint : msg.sortedNewestHint
+
+  const controlsHtml = `
+    <div class="tp-period-controls">
+      <div class="tp-scope-switch" role="group" aria-label="${escapeHtml(msg.sessionsScopeAriaLabel)}">
+        <button type="button" class="tp-scope-btn ${sessionsScope === 'all' ? 'active' : ''}" data-sessions-scope="all" aria-pressed="${sessionsScope === 'all' ? 'true' : 'false'}">
+          ${escapeHtml(msg.scopeAll)}
+        </button>
+        <button type="button" class="tp-scope-btn ${sessionsScope === 'worktree' ? 'active' : ''}" data-sessions-scope="worktree" aria-pressed="${sessionsScope === 'worktree' ? 'true' : 'false'}">
+          ${escapeHtml(msg.scopeWorktree)}
+        </button>
+      </div>
+      <div class="tp-scope-switch" role="group" aria-label="${escapeHtml(msg.sessionsSortAriaLabel)}">
+        <button type="button" class="tp-scope-btn ${sessionsSort === 'newest' ? 'active' : ''}" data-sessions-sort="newest" aria-pressed="${sessionsSort === 'newest' ? 'true' : 'false'}">
+          ${escapeHtml(msg.sessionsSortNewest)}
+        </button>
+        <button type="button" class="tp-scope-btn ${sessionsSort === 'cost' ? 'active' : ''}" data-sessions-sort="cost" aria-pressed="${sessionsSort === 'cost' ? 'true' : 'false'}">
+          ${escapeHtml(msg.sessionsSortCost)}
+        </button>
+      </div>
+    </div>
+  `
 
   const filterHtml =
     hasNonOrca || sourceFilter !== 'all'
@@ -1309,18 +1384,20 @@ function renderSessionsView(
       : ''
 
   const summaryStrip = `
+    ${controlsHtml}
     ${filterHtml}
     <div class="tp-card">
       <div class="tp-row-between">
-        <span class="tp-kpi-label">${escapeHtml(currentProjWt)} · ${list.length} ${escapeHtml(msg.sessionsCountSuffix)}</span>
-        <span class="tp-cost-pill">${formatUsd(totalWorktreeCost)}</span>
+        <span class="tp-kpi-label">${escapeHtml(summaryTitle)} · ${list.length} ${escapeHtml(msg.sessionsCountSuffix)}</span>
+        <span class="tp-cost-pill">${formatUsd(totalCost)}</span>
       </div>
-      <div class="tp-kpi-meta">${escapeHtml(msg.sortedNewestHint)} · ${escapeHtml(msg.totalTokensLabel)}: ${formatTokens(totalWorktreeTok)} tok</div>
+      <div class="tp-kpi-meta">${escapeHtml(sortHint)} · ${escapeHtml(msg.totalTokensLabel)}: ${formatTokens(totalTok)} tok</div>
     </div>
   `
 
   if (list.length === 0) {
-    return `${summaryStrip}<div class="tp-empty">${escapeHtml(msg.noSessionsInWorktree)}</div>`
+    const emptyMsg = sessionsScope === 'all' ? msg.noSessionsAll : msg.noSessionsInWorktree
+    return `${summaryStrip}<div class="tp-empty">${escapeHtml(emptyMsg)}</div>`
   }
 
   const renderSessionItems = (items: WorktreeSessionItem[]): string =>
@@ -1329,6 +1406,7 @@ function renderSessionsView(
       const rel = formatRelativeTime(s.updatedAt, nowMs, msg)
       const providerModel = `${s.providerLabel} · ${s.modelLabel}`
       const projWt = formatProjectWorktreeLabel(s.projectName, s.workspaceName)
+      const botPillHtml = renderBotPillHtml(s.botName)
       const provBadgeHtml = renderProvenanceBadgeHtml(
         s.provenanceBucket,
         s.provenanceClient,
@@ -1341,6 +1419,7 @@ function renderSessionsView(
           <div class="tp-row-between">
             <div class="tp-row-left">
               <span class="tp-agent-badge tp-agent-${s.agent}">${escapeHtml(msg.agentNames[s.agent])}</span>
+              ${botPillHtml}
               ${provBadgeHtml}
             <span class="tp-model-chip" title="${escapeHtml(providerModel)}">${providerLogoHtml(s.providerLabel, s.agent)}<span>${escapeHtml(s.modelLabel)}</span></span>
             ${reasoningBadgeHtml(s.reasoningLevels, msg)}
@@ -1469,14 +1548,29 @@ function renderPeriodView(
     </div>
   `
 
+  const hasBotUsage = (period.byBot ?? []).some((row) => !row.isManual && row.tokens.total > 0)
+  const effectiveBreakdown: StatsBreakdownMode =
+    breakdown === 'bot' && !hasBotUsage ? 'agent' : breakdown
+  const breakdownModes: readonly StatsBreakdownMode[] = hasBotUsage
+    ? ['agent', 'model', 'project', 'bot']
+    : ['agent', 'model', 'project']
+  const breakdownHeader =
+    effectiveBreakdown === 'model'
+      ? msg.byModelHeader
+      : effectiveBreakdown === 'project'
+        ? msg.byProjectHeader
+        : effectiveBreakdown === 'bot'
+          ? msg.byBotHeader
+          : msg.byAgentHeader
+
   const breakdownSwitchHtml = `
     <div class="tp-row-between" style="margin-bottom:6px">
-      <div class="tp-kpi-label">${escapeHtml(msg.byAgentHeader)}</div>
+      <div class="tp-kpi-label">${escapeHtml(breakdownHeader)}</div>
       <div class="tp-scope-switch">
-        ${(['agent', 'model', 'project'] as const)
+        ${breakdownModes
           .map(
             (mode) => `
-          <button type="button" class="tp-scope-btn ${breakdown === mode ? 'active' : ''}" data-breakdown="${mode}">
+          <button type="button" class="tp-scope-btn ${effectiveBreakdown === mode ? 'active' : ''}" data-breakdown="${mode}">
             ${escapeHtml(msg.breakdownModes[mode])}
           </button>`
           )
@@ -1486,7 +1580,7 @@ function renderPeriodView(
   `
 
   let rowsHtml = ''
-  if (breakdown === 'model') {
+  if (effectiveBreakdown === 'model') {
     const models = period.byModel ?? []
     rowsHtml = models
       .map((row) => {
@@ -1521,7 +1615,7 @@ function renderPeriodView(
         `
       })
       .join('')
-  } else if (breakdown === 'project') {
+  } else if (effectiveBreakdown === 'project') {
     const projects = period.byProject ?? []
     rowsHtml = projects
       .map((row) => {
@@ -1537,6 +1631,49 @@ function renderPeriodView(
           <div class="tp-row-between">
             <div class="tp-row-left" style="min-width:0">
               <strong style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(row.label)}">${escapeHtml(row.label)}</strong>
+              <span style="font-size:11px;color:var(--tp-muted);font-family:var(--tp-font-mono)">${row.sharePercent.toFixed(0)}%</span>
+            </div>
+            <div class="tp-row-left" style="gap:8px;flex-shrink:0">
+              <span class="tp-mono-stat">${formatTokens(row.tokens.total)}</span>
+              <span class="tp-cost-pill">${formatUsd(row.tokens.costUsd)}</span>
+            </div>
+          </div>
+          ${provParts.barHtml}
+          ${provParts.sublineHtml}
+          <div class="tp-row-between" style="font-size:10.5px;color:var(--tp-muted);font-family:var(--tp-font-mono)">
+            <span>${row.sessionCount} ${escapeHtml(msg.sessionsCountSuffix)}</span>
+            <span>${escapeHtml(msg.outputShort)} ${formatTokens(row.tokens.output + row.tokens.reasoning)}</span>
+          </div>
+        </div>
+      `
+      })
+      .join('')
+  } else if (effectiveBreakdown === 'bot') {
+    const bots = period.byBot ?? []
+    rowsHtml = bots
+      .map((row) => {
+        const isOther = row.botKey === '__other__'
+        const fallbackColor =
+          row.isManual || isOther
+            ? 'var(--tp-muted)'
+            : `var(--tp-bot-${getBotToneIndex(row.label)})`
+        const labelHtml = row.isManual
+          ? `<span class="tp-bot-pill tp-bot-pill-manual" title="${escapeHtml(msg.raceManualWorkspace)}"><i class="tp-bot-dot tp-bot-dot-manual" aria-hidden="true"></i><span class="tp-bot-name">${escapeHtml(msg.raceManualWorkspace)}</span></span>`
+          : isOther
+            ? `<strong style="font-size:11.5px;color:var(--tp-muted)">${escapeHtml(row.label)}</strong>`
+            : renderBotPillHtml(row.label)
+        const provParts = renderRowProvenanceParts(
+          row.provenance,
+          row.sharePercent,
+          fallbackColor,
+          sourceFilter,
+          msg
+        )
+        return `
+        <div class="tp-agent-row"${provParts.rowTooltip ? ` title="${escapeHtml(provParts.rowTooltip)}"` : ''}>
+          <div class="tp-row-between">
+            <div class="tp-row-left" style="min-width:0">
+              ${labelHtml}
               <span style="font-size:11px;color:var(--tp-muted);font-family:var(--tp-font-mono)">${row.sharePercent.toFixed(0)}%</span>
             </div>
             <div class="tp-row-left" style="gap:8px;flex-shrink:0">
@@ -1605,16 +1742,20 @@ const QUOTA_ARC_RADIUS = 38
 const QUOTA_ARC_LEN = (240 / 360) * 2 * Math.PI * QUOTA_ARC_RADIUS
 const QUOTA_ARC_PATH = 'M 17.09 71.00 A 38 38 0 1 1 82.91 71.00'
 
-export function getQuotaSeverity(usedPercent: number): 'normal' | 'warn' | 'crit' {
-  const pct = Number.isFinite(usedPercent) ? usedPercent : 0
-  if (pct >= 90) return 'crit'
-  if (pct >= 75) return 'warn'
-  return 'normal'
+export function getQuotaSeverity(
+  usedPercent: number,
+  alertPercent?: number | null
+): QuotaSeverity {
+  return classifyQuotaSeverity(usedPercent, alertPercent)
 }
 
-export function renderQuotaGaugeSvg(usedPercent: number, usedLabel: string): string {
+export function renderQuotaGaugeSvg(
+  usedPercent: number,
+  usedLabel: string,
+  alertPercent?: number | null
+): string {
   const pct = Math.max(0, Math.min(100, Number.isFinite(usedPercent) ? usedPercent : 0))
-  const severity = getQuotaSeverity(pct)
+  const severity = getQuotaSeverity(pct, alertPercent)
   const pctDisplay = Math.round(pct)
   const dashOffset = QUOTA_ARC_LEN * (1 - pct / 100)
   const fillPath =
@@ -1657,7 +1798,8 @@ function renderQuotaWindowTile(
   windowData: QuotaWindow,
   windowLabel: string,
   msg: UiMessages,
-  nowMs: number
+  nowMs: number,
+  alertPercent?: number | null
 ): string {
   const countdown = formatCountdown(windowData.resetsAt, nowMs, msg)
   const desc = windowData.resetDescription?.trim() || ''
@@ -1667,7 +1809,7 @@ function renderQuotaWindowTile(
 
   return `
     <div class="tp-quota-gauge-tile">
-      ${renderQuotaGaugeSvg(windowData.usedPercent, msg.quotaUsedLabel)}
+      ${renderQuotaGaugeSvg(windowData.usedPercent, msg.quotaUsedLabel, alertPercent)}
       <div class="tp-quota-window-title">${escapeHtml(windowLabel)}</div>
       <div class="tp-quota-reset-meta" title="${escapeHtml(metaTitle)}">${escapeHtml(primaryMeta)}</div>
       ${secondaryMeta ? `<div class="tp-quota-reset-meta" title="${escapeHtml(secondaryMeta)}">${escapeHtml(secondaryMeta)}</div>` : ''}
@@ -1951,13 +2093,14 @@ function renderLocalOnlyVisuals(
 function renderQuotaPoolSection(
   pool: QuotaPool,
   msg: UiMessages,
-  nowMs: number
+  nowMs: number,
+  alertPercent?: number | null
 ): string {
   const leftTile = pool.session
-    ? renderQuotaWindowTile(pool.session, msg.quota5hLabel, msg, nowMs)
+    ? renderQuotaWindowTile(pool.session, msg.quota5hLabel, msg, nowMs, alertPercent)
     : renderQuotaNaTile(msg.quota5hLabel, msg.quotaWeeklyOnlyHint, null, msg, nowMs)
   const rightTile = pool.weekly
-    ? renderQuotaWindowTile(pool.weekly, msg.quotaWeeklyLabel, msg, nowMs)
+    ? renderQuotaWindowTile(pool.weekly, msg.quotaWeeklyLabel, msg, nowMs, alertPercent)
     : renderQuotaNaTile(msg.quotaWeeklyLabel, msg.quotaNotApplicable, null, msg, nowMs)
 
   return `
@@ -1995,7 +2138,8 @@ function renderQuotaProviderCard(
   p: QuotaProviderSnapshot,
   msg: UiMessages,
   nowMs: number,
-  collapsedGroups: CollapsedGroups
+  collapsedGroups: CollapsedGroups,
+  alertPercent?: number | null
 ): string {
   const localOnly =
     p.provider === 'antigravity' &&
@@ -2028,15 +2172,15 @@ function renderQuotaProviderCard(
     `
   } else if (p.pools.length > 0) {
     bodyHtml = `
-      ${p.pools.map((pool) => renderQuotaPoolSection(pool, msg, nowMs)).join('')}
+      ${p.pools.map((pool) => renderQuotaPoolSection(pool, msg, nowMs, alertPercent)).join('')}
       ${renderLocalUsageCompactStrip(p.local, msg)}
     `
   } else if (p.status === 'ok' && (p.session !== null || p.weekly !== null)) {
     const leftTile = p.session
-      ? renderQuotaWindowTile(p.session, msg.quota5hLabel, msg, nowMs)
+      ? renderQuotaWindowTile(p.session, msg.quota5hLabel, msg, nowMs, alertPercent)
       : renderQuotaNaTile(msg.quota5hLabel, msg.quotaWeeklyOnlyHint, p.resetCredits, msg, nowMs)
     const rightTile = p.weekly
-      ? renderQuotaWindowTile(p.weekly, msg.quotaWeeklyLabel, msg, nowMs)
+      ? renderQuotaWindowTile(p.weekly, msg.quotaWeeklyLabel, msg, nowMs, alertPercent)
       : renderQuotaNaTile(msg.quotaWeeklyLabel, msg.quotaNotApplicable, null, msg, nowMs)
     const extraCreditsHtml =
       p.session !== null && p.resetCredits
@@ -2184,7 +2328,7 @@ export function renderQuotasView(
   }
 
   const cardsHtml = quotas.providers
-    .map((p) => renderQuotaProviderCard(p, msg, nowMs, collapsedGroups))
+    .map((p) => renderQuotaProviderCard(p, msg, nowMs, collapsedGroups, quotas.alertPercent))
     .join('')
 
   return `
@@ -2204,6 +2348,8 @@ export function renderDashboardShellHtml(params: {
   lastPeriodTab?: 'day' | 'week' | 'month'
   statsBreakdown?: StatsBreakdownMode
   sourceFilter?: SourceFilterMode
+  sessionsScope?: ScopeMode
+  sessionsSort?: SessionsSortMode
   selectedLiveAgentKey?: string | null
   liveDetailAgent?: LiveAgentCard | null
   liveBotFilter?: LiveBotFilter
@@ -2223,6 +2369,8 @@ export function renderDashboardShellHtml(params: {
     lastPeriodTab = 'day',
     statsBreakdown = 'agent',
     sourceFilter = 'all',
+    sessionsScope = 'worktree',
+    sessionsSort = 'newest',
     selectedLiveAgentKey = null,
     liveDetailAgent = null,
     liveBotFilter = { kind: 'all' },
@@ -2313,7 +2461,15 @@ export function renderDashboardShellHtml(params: {
         )
       }
     } else if (tab === 'sessions') {
-      mainBodyHtml = renderSessionsView(snap, msg, nowMs, collapsedGroups, sourceFilter)
+      mainBodyHtml = renderSessionsView(
+        snap,
+        msg,
+        nowMs,
+        collapsedGroups,
+        sourceFilter,
+        sessionsScope,
+        sessionsSort
+      )
     } else if (tab === 'quotas') {
       mainBodyHtml = renderQuotasView(
         snap,
@@ -2405,9 +2561,12 @@ export type HoverSpotlight =
 export type FocusAnchor =
   | { kind: 'bot-chip'; filterKind: string; botFilter: string }
   | { kind: 'runner'; sessionKey: string }
+  | { kind: 'focus-term'; terminalId: string }
   | { kind: 'card'; sessionKey: string }
   | { kind: 'tab'; tab: string }
   | { kind: 'source-filter'; sourceFilter: string }
+  | { kind: 'sessions-scope'; scope: string }
+  | { kind: 'sessions-sort'; sort: string }
 
 export function resolveSpotlightTarget(
   el: HTMLElement | null,
@@ -2458,9 +2617,21 @@ export function captureFocusAnchor(
   if (runner && runner.dataset.raceAgentKey) {
     return { kind: 'runner', sessionKey: runner.dataset.raceAgentKey }
   }
+  const focusTermBtn = el.closest<HTMLElement>('[data-focus-terminal-id]')
+  if (focusTermBtn && focusTermBtn.dataset.focusTerminalId) {
+    return { kind: 'focus-term', terminalId: focusTermBtn.dataset.focusTerminalId }
+  }
   const card = el.closest<HTMLElement>('[data-live-agent-key]')
   if (card && card.dataset.liveAgentKey) {
     return { kind: 'card', sessionKey: card.dataset.liveAgentKey }
+  }
+  const sessionsScopeBtn = el.closest<HTMLElement>('[data-sessions-scope]')
+  if (sessionsScopeBtn && sessionsScopeBtn.dataset.sessionsScope) {
+    return { kind: 'sessions-scope', scope: sessionsScopeBtn.dataset.sessionsScope }
+  }
+  const sessionsSortBtn = el.closest<HTMLElement>('[data-sessions-sort]')
+  if (sessionsSortBtn && sessionsSortBtn.dataset.sessionsSort) {
+    return { kind: 'sessions-sort', sort: sessionsSortBtn.dataset.sessionsSort }
   }
   const sourceFilterBtn = el.closest<HTMLElement>('[data-source-filter]')
   if (sourceFilterBtn && sourceFilterBtn.dataset.sourceFilter) {
@@ -2496,9 +2667,30 @@ export function restoreFocusAnchor(
         break
       }
     }
+  } else if (anchor.kind === 'focus-term') {
+    for (const el of Array.from(root.querySelectorAll<HTMLElement>('[data-focus-terminal-id]'))) {
+      if (el.dataset.focusTerminalId === anchor.terminalId) {
+        match = el
+        break
+      }
+    }
   } else if (anchor.kind === 'card') {
     for (const el of Array.from(root.querySelectorAll<HTMLElement>('[data-live-agent-key]'))) {
       if (el.dataset.liveAgentKey === anchor.sessionKey) {
+        match = el
+        break
+      }
+    }
+  } else if (anchor.kind === 'sessions-scope') {
+    for (const el of Array.from(root.querySelectorAll<HTMLElement>('[data-sessions-scope]'))) {
+      if (el.dataset.sessionsScope === anchor.scope) {
+        match = el
+        break
+      }
+    }
+  } else if (anchor.kind === 'sessions-sort') {
+    for (const el of Array.from(root.querySelectorAll<HTMLElement>('[data-sessions-sort]'))) {
+      if (el.dataset.sessionsSort === anchor.sort) {
         match = el
         break
       }
@@ -2572,6 +2764,8 @@ export interface PanelRenderSignatureInput {
   lastPeriodTab: 'day' | 'week' | 'month'
   statsBreakdown: StatsBreakdownMode
   sourceFilter: SourceFilterMode
+  sessionsScope?: ScopeMode
+  sessionsSort?: SessionsSortMode
   selectedLiveAgentKey: string | null
   liveDetailAgentKey: string | null
   liveDetailGeneratedAt: number
@@ -2589,7 +2783,7 @@ export interface PanelRenderSignatureInput {
 export function computePanelRenderSignature(input: PanelRenderSignatureInput): string {
   const q = input.snap?.quotas
   const quotasSig = q
-    ? `${q.source}|${q.syncedAt ?? ''}|${q.refreshing ? 1 : 0}|${q.lastError ?? ''}`
+    ? `${q.source}|${q.syncedAt ?? ''}|${q.refreshing ? 1 : 0}|${q.lastError ?? ''}|${q.alertPercent ?? ''}`
     : ''
   const p = input.snap?.pricing
   const pricingSig = p
@@ -2614,6 +2808,8 @@ export function computePanelRenderSignature(input: PanelRenderSignatureInput): s
     input.lastPeriodTab,
     input.statsBreakdown,
     input.sourceFilter,
+    input.sessionsScope ?? 'worktree',
+    input.sessionsSort ?? 'newest',
     input.selectedLiveAgentKey,
     input.liveDetailAgentKey,
     input.liveDetailGeneratedAt,
@@ -2642,6 +2838,8 @@ export function initBrowserPanel(): void {
   let statsBreakdown: StatsBreakdownMode = 'agent'
   let currentScope: ScopeMode = 'all'
   let currentSourceFilter: SourceFilterMode = 'all'
+  let sessionsScope: ScopeMode = 'worktree'
+  let sessionsSort: SessionsSortMode = 'newest'
   let overrideLocale: string | null = null
   let selectedLiveAgentKey: string | null = null
   let liveDetailAgent: LiveAgentCard | null = null
@@ -2681,10 +2879,17 @@ export function initBrowserPanel(): void {
       if (isPeriodTab(savedTab)) lastPeriodTab = savedTab
     }
     const savedBreakdown = localStorage.getItem('tp.statsBreakdown')
-    if (savedBreakdown === 'agent' || savedBreakdown === 'model' || savedBreakdown === 'project') {
+    if (
+      savedBreakdown === 'agent' ||
+      savedBreakdown === 'model' ||
+      savedBreakdown === 'project' ||
+      savedBreakdown === 'bot'
+    ) {
       statsBreakdown = savedBreakdown
     }
     if (localStorage.getItem('tp.scope') === 'worktree') currentScope = 'worktree'
+    if (localStorage.getItem('tp.sessionsScope') === 'all') sessionsScope = 'all'
+    if (localStorage.getItem('tp.sessionsSort') === 'cost') sessionsSort = 'cost'
     const savedSourceFilter = localStorage.getItem('tp.sourceFilter')
     if (savedSourceFilter === 'orca' || savedSourceFilter === 'external') {
       currentSourceFilter = savedSourceFilter
@@ -3048,6 +3253,7 @@ export function initBrowserPanel(): void {
 
     patchLiveDetailBotSlot(detailRoot, agent.botName)
     patchLiveDetailProvenanceSlot(detailRoot, agent, msg)
+    patchLiveDetailFocusSlot(detailRoot, agent.terminalId, msg)
 
     const nextBgSig = bgTasksSignature(agent.backgroundTasks)
     const existingBgSection = monitorEl.querySelector<HTMLElement>('[data-io-bg-tasks]')
@@ -3197,6 +3403,8 @@ export function initBrowserPanel(): void {
       lastPeriodTab,
       statsBreakdown,
       sourceFilter: currentSourceFilter,
+      sessionsScope,
+      sessionsSort,
       selectedLiveAgentKey,
       liveDetailAgentKey: activeExpandedAgent?.sessionKey ?? null,
       liveDetailGeneratedAt,
@@ -3223,6 +3431,8 @@ export function initBrowserPanel(): void {
       lastPeriodTab,
       statsBreakdown,
       sourceFilter: currentSourceFilter,
+      sessionsScope,
+      sessionsSort,
       selectedLiveAgentKey,
       liveDetailAgent,
       liveBotFilter: activeBotFilter,
@@ -3338,10 +3548,11 @@ export function initBrowserPanel(): void {
     }
   }
 
-  async function focusLiveAgent(agent: LiveAgentCard | null): Promise<void> {
-    if (!agent?.terminalId || typeof window.orca === 'undefined') return
+  async function focusTerminalById(terminalId: string | null | undefined): Promise<void> {
+    const id = typeof terminalId === 'string' ? terminalId.trim() : ''
+    if (!id || typeof window.orca === 'undefined') return
     try {
-      await window.orca.plugin.request('session.focus', { terminalId: agent.terminalId })
+      await window.orca.plugin.request('session.focus', { terminalId: id })
     } catch {
       // Chat UI sessions and older Orca hosts may not expose a focusable terminal.
     }
@@ -3397,6 +3608,16 @@ export function initBrowserPanel(): void {
       return
     }
 
+    const focusTermBtn = target.closest<HTMLButtonElement>('[data-focus-terminal-id]')
+    if (focusTermBtn) {
+      ev.stopPropagation()
+      const terminalId = (focusTermBtn.dataset.focusTerminalId ?? '').trim()
+      if (terminalId) {
+        void focusTerminalById(terminalId)
+      }
+      return
+    }
+
     const liveCard = target.closest<HTMLElement>('[data-live-agent-key], [data-race-agent-key]')
     if (liveCard && currentTab === 'live') {
       const selectedText =
@@ -3406,8 +3627,6 @@ export function initBrowserPanel(): void {
       if (selectedText.length > 0) return
       const key = (liveCard.dataset.liveAgentKey ?? liveCard.dataset.raceAgentKey ?? '').trim()
       if (key) {
-        const agent = snapshot ? findLiveAgent(snapshot, key) : null
-        void focusLiveAgent(agent)
         selectLiveAgent(key)
       }
       return
@@ -3453,6 +3672,34 @@ export function initBrowserPanel(): void {
       return
     }
 
+    const sessionsScopeBtn = target.closest<HTMLButtonElement>('[data-sessions-scope]')
+    if (sessionsScopeBtn) {
+      const nextSessionsScope: ScopeMode =
+        sessionsScopeBtn.dataset.sessionsScope === 'all' ? 'all' : 'worktree'
+      sessionsScope = nextSessionsScope
+      try {
+        localStorage.setItem('tp.sessionsScope', sessionsScope)
+      } catch {
+        // Ignore
+      }
+      renderApp()
+      return
+    }
+
+    const sessionsSortBtn = target.closest<HTMLButtonElement>('[data-sessions-sort]')
+    if (sessionsSortBtn) {
+      const nextSessionsSort: SessionsSortMode =
+        sessionsSortBtn.dataset.sessionsSort === 'cost' ? 'cost' : 'newest'
+      sessionsSort = nextSessionsSort
+      try {
+        localStorage.setItem('tp.sessionsSort', sessionsSort)
+      } catch {
+        // Ignore
+      }
+      renderApp()
+      return
+    }
+
     const sourceFilterBtn = target.closest<HTMLButtonElement>('[data-source-filter]')
     if (sourceFilterBtn) {
       const nextSource = sourceFilterBtn.dataset.sourceFilter
@@ -3471,7 +3718,12 @@ export function initBrowserPanel(): void {
     const breakdownBtn = target.closest<HTMLButtonElement>('[data-breakdown]')
     if (breakdownBtn) {
       const nextMode = breakdownBtn.dataset.breakdown
-      if (nextMode === 'agent' || nextMode === 'model' || nextMode === 'project') {
+      if (
+        nextMode === 'agent' ||
+        nextMode === 'model' ||
+        nextMode === 'project' ||
+        nextMode === 'bot'
+      ) {
         statsBreakdown = nextMode
         try {
           localStorage.setItem('tp.statsBreakdown', statsBreakdown)
@@ -3705,6 +3957,7 @@ export function initBrowserPanel(): void {
   appRoot.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter' || ev.key === ' ') {
       const target = ev.target as HTMLElement | null
+      if (target?.closest('button, [data-focus-terminal-id]')) return
       const liveCard = target?.closest<HTMLElement>('[data-live-agent-key], [data-race-agent-key]')
       if (liveCard && currentTab === 'live') {
         ev.preventDefault()

@@ -8,6 +8,8 @@ export type ViewTab = DashboardTab
 
 export type ScopeMode = 'all' | 'worktree'
 
+export type SessionsSortMode = 'newest' | 'cost'
+
 export type SourceFilterMode = 'all' | 'orca' | 'external'
 
 export type ProvenanceBucket = 'orca' | 'external' | 'cli'
@@ -43,7 +45,7 @@ export interface ProvenanceSummary {
   clients?: ProvenanceClientBreakdownEntry[]
 }
 
-export type StatsBreakdownMode = 'agent' | 'model' | 'project'
+export type StatsBreakdownMode = 'agent' | 'model' | 'project' | 'bot'
 
 export type AgentRunState = 'working' | 'waiting' | 'blocked' | 'done'
 
@@ -189,6 +191,16 @@ export interface ProjectSummaryRow {
   provenance?: ProvenanceSummary
 }
 
+export interface BotSummaryRow {
+  botKey: string
+  label: string
+  isManual: boolean
+  sharePercent: number
+  tokens: TokenBreakdown
+  sessionCount: number
+  provenance?: ProvenanceSummary
+}
+
 export interface PeriodSummary {
   tokens: TokenBreakdown
   tps: TpsStats
@@ -198,6 +210,7 @@ export interface PeriodSummary {
   byAgent: AgentSummaryRow[]
   byModel?: ModelSummaryRow[]
   byProject?: ProjectSummaryRow[]
+  byBot?: BotSummaryRow[]
   provenance?: ProvenanceSummary
 }
 
@@ -326,12 +339,52 @@ export interface QuotaProviderSnapshot {
   }
 }
 
+export const DEFAULT_QUOTA_ALERT_PERCENT = 85
+
+export type QuotaSeverity = 'normal' | 'warn' | 'crit'
+
+/**
+ * Resolves unified quota warning and critical thresholds from the `quotaAlertPercent` setting.
+ * Returns `null` when alerts are disabled (`<= 0`).
+ */
+export function resolveQuotaAlertThresholds(
+  alertPercent: number | null | undefined = DEFAULT_QUOTA_ALERT_PERCENT
+): { warn: number; crit: number } | null {
+  const raw =
+    typeof alertPercent === 'number' && Number.isFinite(alertPercent)
+      ? Math.round(alertPercent)
+      : DEFAULT_QUOTA_ALERT_PERCENT
+  if (raw <= 0) return null
+  const clamped = Math.min(100, raw)
+  const warn = clamped
+  const crit = clamped >= 95 ? clamped : Math.min(95, Math.max(clamped + 10, 90))
+  return { warn, crit }
+}
+
+/**
+ * Classifies a quota usage percentage using the same threshold rules across both
+ * the status bar alert indicator and the Quotas dashboard gauges.
+ */
+export function classifyQuotaSeverity(
+  usedPercent: number,
+  alertPercent: number | null | undefined = DEFAULT_QUOTA_ALERT_PERCENT
+): QuotaSeverity {
+  const pct = Number.isFinite(usedPercent) ? usedPercent : 0
+  const thresholds = resolveQuotaAlertThresholds(alertPercent)
+  if (!thresholds) return 'normal'
+  if (pct >= thresholds.crit) return 'crit'
+  if (pct >= thresholds.warn) return 'warn'
+  return 'normal'
+}
+
 export interface QuotasSnapshot {
   /** `disabled`: every quota provider is switched off in the plugin settings. */
   source: 'live' | 'cache' | 'loading' | 'error' | 'disabled'
   syncedAt: number | null
   refreshing: boolean
   lastError: string | null
+  /** Active `quotaAlertPercent` setting (`0` = off, `1..100` = warn threshold). */
+  alertPercent?: number
   providers: QuotaProviderSnapshot[]
 }
 
@@ -357,6 +410,8 @@ export interface DashboardSnapshot {
     subagents: LiveAgentCard[]
   }
   sessions: WorktreeSessionItem[]
+  /** Cross-workspace recent & highest-cost conversations across enabled agents. */
+  sessionsAll?: WorktreeSessionItem[]
   periods: ScopedPeriodsSnapshot
   /** Pre-filtered period summaries by usage source (`orca` vs `external` = External & CLI). */
   periodsBySource?: {
