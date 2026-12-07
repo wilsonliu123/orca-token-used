@@ -1143,6 +1143,27 @@ describe('UX Polish Item 4: Stats Orcabot progressive disclosure, dynamic header
   })
 
   test('boundDashboardSnapshotForIpc caps oversized snapshots with sessionsAll and byBot strictly <= 200 KiB with zero undefined values', () => {
+    const assertStrictJsonTree = (val: unknown, currentPath = '$'): void => {
+      if (val === null) return
+      const t = typeof val
+      if (t === 'string' || t === 'boolean') return
+      if (t === 'number') {
+        assert.ok(Number.isFinite(val), `Non-finite number at ${currentPath}`)
+        return
+      }
+      assert.ok(t === 'object', `Non-JSON value (${t}) at ${currentPath}`)
+      if (Array.isArray(val)) {
+        for (let i = 0; i < val.length; i++) {
+          assertStrictJsonTree(val[i], `${currentPath}[${i}]`)
+        }
+        return
+      }
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        assert.notEqual(v, undefined, `Explicit undefined property found at ${currentPath}.${k}`)
+        assertStrictJsonTree(v, `${currentPath}.${k}`)
+      }
+    }
+
     const now = Date.UTC(2026, 11, 7, 12, 0, 0)
     const pricing = new PricingEngine()
     const baseSnap = buildDashboardSnapshot([], emptyJournal(), pricing, {
@@ -1152,7 +1173,7 @@ describe('UX Polish Item 4: Stats Orcabot progressive disclosure, dynamic header
       liveAgents: []
     }, now)
 
-    const makeFakeSession = (i: number): WorktreeSessionItem => ({
+    const makeFakeSession = (i: number, costOverride?: number): WorktreeSessionItem => ({
       sessionId: `sess-${i}-${'x'.repeat(40)}`,
       agent: i % 2 === 0 ? 'codex' : 'claude',
       providerLabel: i % 2 === 0 ? 'OpenAI' : 'Anthropic',
@@ -1169,7 +1190,15 @@ describe('UX Polish Item 4: Stats Orcabot progressive disclosure, dynamic header
       createdAt: now - i * 2000,
       active: false,
       tps: { liveTps: 0, avgTps: 45, peakTps: 80 },
-      tokens: { input: 5000, output: 1000, reasoning: 0, cacheRead: 2000, cacheWrite: 0, total: 8000, costUsd: +(i * 0.25).toFixed(4) }
+      tokens: {
+        input: 5000,
+        output: 1000,
+        reasoning: 0,
+        cacheRead: 2000,
+        cacheWrite: 0,
+        total: 8000,
+        costUsd: costOverride ?? +(i * 0.25).toFixed(4)
+      }
     })
 
     const bloated: DashboardSnapshot = JSON.parse(JSON.stringify(baseSnap))
@@ -1204,6 +1233,7 @@ describe('UX Polish Item 4: Stats Orcabot progressive disclosure, dynamic header
     assert.ok(rawBytes > 200 * 1024, `Precondition: bloated snapshot must exceed 200 KiB (got ${rawBytes})`)
 
     const bounded = workerModule.boundDashboardSnapshotForIpc(bloated)
+    assertStrictJsonTree(bounded)
     const boundedJson = JSON.stringify(bounded)
     const boundedBytes = Buffer.byteLength(boundedJson, 'utf8')
     assert.ok(
@@ -1213,16 +1243,216 @@ describe('UX Polish Item 4: Stats Orcabot progressive disclosure, dynamic header
     assert.equal('strayUndefined' in (bounded as unknown as Record<string, unknown>), false)
     assert.ok((bounded.periods.all.month.byBot?.length ?? 0) <= 21)
 
+    // Strict JSON regression (Review Fix 1): omitting sessionsAll while exceeding maxBytes must NEVER inject `sessionsAll: undefined`
+    const bloatedNoAll: DashboardSnapshot = JSON.parse(JSON.stringify(bloated))
+    delete bloatedNoAll.sessionsAll
+    bloatedNoAll.sessions = Array.from({ length: 180 }, (_, i) =>
+      makeFakeSession(i, i === 150 ? 199.99 : +(0.05 + (i % 10) * 0.01).toFixed(4))
+    )
+    const rawNoAllBytes = Buffer.byteLength(JSON.stringify(bloatedNoAll), 'utf8')
+    assert.ok(rawNoAllBytes > 200 * 1024, `Precondition: snapshot without sessionsAll must exceed 200 KiB (got ${rawNoAllBytes})`)
+
+    const boundedNoAll = workerModule.boundDashboardSnapshotForIpc(bloatedNoAll)
+    assertStrictJsonTree(boundedNoAll)
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(boundedNoAll, 'sessionsAll'),
+      false,
+      'boundDashboardSnapshotForIpc must NOT write sessionsAll: undefined when input omitted sessionsAll'
+    )
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(boundedNoAll), 'utf8') <= workerModule.MAX_PANEL_IPC_PAYLOAD_BYTES
+    )
+    // Dual-axis IPC trimming preserves older high-cost worktree session inside clean.sessions
+    assert.ok(
+      boundedNoAll.sessions.some((s) => s.sessionId.startsWith('sess-150-')),
+      'Dual-axis IPC trimming on clean.sessions must preserve older top-cost worktree session'
+    )
+
     // Even when under 200 KiB, byBot with >20 rows is capped to top 20 + conserved Other
     const smallOver20: DashboardSnapshot = JSON.parse(JSON.stringify(baseSnap))
     smallOver20.periods.all.day.tokens.total = 25 * 1500
     smallOver20.periods.all.day.tokens.costUsd = 25 * 0.5
     smallOver20.periods.all.day.byBot = manyBots.slice(0, 25)
     const cappedSmall = workerModule.boundDashboardSnapshotForIpc(smallOver20)
+    assertStrictJsonTree(cappedSmall)
     assert.equal(cappedSmall.periods.all.day.byBot?.length, 21)
     assert.equal(
       cappedSmall.periods.all.day.byBot?.reduce((s, r) => s + r.tokens.total, 0),
       25 * 1500
+    )
+  })
+
+  test('Review Fix 2: fractional quota boundaries (84.9%@85, 94.6%@85, 99.5%@100) classify identically between status bar and Quotas dashboard', () => {
+    const now = Date.UTC(2026, 11, 7, 12, 0, 0)
+    const pricing = new PricingEngine()
+    const baseSnap = buildDashboardSnapshot([], emptyJournal(), pricing, {
+      focusedName: 'main',
+      focusedBranch: 'main',
+      focusedPath: '/tmp/main',
+      liveAgents: []
+    }, now)
+
+    const cases: Array<{
+      usedPercent: number
+      alertPercent: number
+      expectedSeverity: 'normal' | 'warn' | 'crit'
+      expectedSuffix: string
+      expectedArcClass: string
+    }> = [
+      {
+        usedPercent: 84.9,
+        alertPercent: 85,
+        expectedSeverity: 'normal',
+        expectedSuffix: '',
+        expectedArcClass: 'tp-quota-arc-normal'
+      },
+      {
+        usedPercent: 94.6,
+        alertPercent: 85,
+        expectedSeverity: 'warn',
+        expectedSuffix: ' · Codex 95%',
+        expectedArcClass: 'tp-quota-arc-warn'
+      },
+      {
+        usedPercent: 99.5,
+        alertPercent: 100,
+        expectedSeverity: 'normal',
+        expectedSuffix: '',
+        expectedArcClass: 'tp-quota-arc-normal'
+      }
+    ]
+
+    for (const tc of cases) {
+      const qSnap: QuotasSnapshot = {
+        source: 'live',
+        syncedAt: now,
+        refreshing: false,
+        lastError: null,
+        alertPercent: tc.alertPercent,
+        providers: [makeProviderQuota('codex', tc.usedPercent, 10)]
+      }
+      const sbAlert = workerModule.evaluateStatusBarQuotaAlert(qSnap, tc.alertPercent)
+      const directSev = classifyQuotaSeverity(tc.usedPercent, tc.alertPercent)
+      const panelSev = getQuotaSeverity(tc.usedPercent, tc.alertPercent)
+
+      assert.equal(sbAlert.severity, tc.expectedSeverity, `statusBar severity mismatch for ${tc.usedPercent}% @ ${tc.alertPercent}`)
+      assert.equal(sbAlert.severity, directSev, `statusBar must match classifyQuotaSeverity for ${tc.usedPercent}% @ ${tc.alertPercent}`)
+      assert.equal(sbAlert.severity, panelSev, `statusBar must match getQuotaSeverity for ${tc.usedPercent}% @ ${tc.alertPercent}`)
+      assert.equal(sbAlert.suffix, tc.expectedSuffix, `statusBar suffix mismatch for ${tc.usedPercent}% @ ${tc.alertPercent}`)
+
+      const html = renderDashboardShellHtml({
+        snap: { ...baseSnap, quotas: qSnap },
+        tab: 'quotas',
+        scope: 'all',
+        locale: 'en',
+        nowMs: now
+      })
+      const svgs = html.match(/<svg class="tp-quota-gauge-svg"[\s\S]*?<\/svg>/g) ?? []
+      assert.ok(
+        svgs[0]?.includes(tc.expectedArcClass),
+        `Expected Quotas gauge SVG class ${tc.expectedArcClass} for ${tc.usedPercent}% @ ${tc.alertPercent}`
+      )
+    }
+  })
+
+  test('Review Fix 3: single worktree with >40 sessions preserves older high-cost session identically across Worktree and All scopes', () => {
+    const now = Date.UTC(2026, 11, 7, 12, 0, 0)
+    const pricing = new PricingEngine()
+    const wsFocused = '/Users/dev/orca/workspaces/single-app/main'
+    const sessions: SessionTranscriptState[] = []
+
+    // 45 recent cheap sessions inside the same focused worktree
+    for (let i = 0; i < 45; i++) {
+      sessions.push(
+        makeSessionState({
+          id: `wt-recent-${i}`,
+          agent: 'codex',
+          cwd: wsFocused,
+          title: `Worktree recent #${i}`,
+          updatedAtMs: now - i * 1000,
+          explicitCostUsd: +(0.05 + i * 0.001).toFixed(4),
+          orcaObserved: true
+        })
+      )
+    }
+    // Older top-cost session outside newest 40 in the SAME worktree
+    sessions.push(
+      makeSessionState({
+        id: 'wt-old-expensive',
+        agent: 'claude',
+        cwd: wsFocused,
+        title: 'Worktree legacy whale session',
+        updatedAtMs: now - 14 * 86_400_000,
+        explicitCostUsd: 88.0,
+        orcaObserved: true
+      })
+    )
+    // Additional older cheap sessions (rank > 40 in both recency and cost)
+    for (let i = 0; i < 4; i++) {
+      sessions.push(
+        makeSessionState({
+          id: `wt-old-cheap-${i}`,
+          agent: 'codex',
+          cwd: wsFocused,
+          title: `Worktree old cheap #${i}`,
+          updatedAtMs: now - (20 + i) * 86_400_000,
+          explicitCostUsd: 0.01,
+          orcaObserved: true
+        })
+      )
+    }
+
+    const snap = buildDashboardSnapshot(
+      sessions,
+      emptyJournal(),
+      pricing,
+      {
+        focusedId: 'ws-main',
+        focusedProject: 'single-app',
+        focusedName: 'main',
+        focusedBranch: 'main',
+        focusedPath: wsFocused,
+        knownWorkspaces: [
+          { id: 'ws-main', project: 'single-app', name: 'main', path: wsFocused, branch: 'main' }
+        ],
+        liveAgents: []
+      },
+      now
+    )
+
+    const wtIds = snap.sessions.map((s) => `${s.agent}:${s.sessionId}`)
+    const allIds = (snap.sessionsAll ?? []).map((s) => `${s.agent}:${s.sessionId}`)
+    assert.equal(new Set(wtIds).size, wtIds.length, 'snap.sessions must be deduplicated')
+    assert.deepEqual(wtIds, allIds, 'When all sessions belong to the focused worktree, Worktree and All lists must match identically')
+    assert.ok(wtIds.includes('claude:wt-old-expensive'), 'Worktree scope must preserve older high-cost session beyond newest 40')
+
+    const htmlWtCost = renderDashboardShellHtml({
+      snap,
+      tab: 'sessions',
+      scope: 'all',
+      sessionsScope: 'worktree',
+      sessionsSort: 'cost',
+      locale: 'en',
+      nowMs: now
+    })
+    const htmlAllCost = renderDashboardShellHtml({
+      snap,
+      tab: 'sessions',
+      scope: 'all',
+      sessionsScope: 'all',
+      sessionsSort: 'cost',
+      locale: 'en',
+      nowMs: now
+    })
+    assert.ok(htmlWtCost.includes('Worktree legacy whale session'))
+    assert.ok(htmlAllCost.includes('Worktree legacy whale session'))
+    assert.ok(
+      htmlWtCost.indexOf('Worktree legacy whale session') < htmlWtCost.indexOf('Worktree recent #0'),
+      'Older top-cost session must rank first in Worktree + Cost view'
+    )
+    assert.ok(
+      htmlAllCost.indexOf('Worktree legacy whale session') < htmlAllCost.indexOf('Worktree recent #0'),
+      'Older top-cost session must rank first in All + Cost view'
     )
   })
 })

@@ -233,12 +233,11 @@ function capBotRowsForIpc(period: PeriodSummary, keep: number): void {
   period.byBot = [...head, merged]
 }
 
-function trimSessionsAllForIpc(
-  items: WorktreeSessionItem[] | undefined,
+function trimSessionsDualAxisForIpc(
+  items: WorktreeSessionItem[],
   newestKeep: number,
   costKeep: number
-): WorktreeSessionItem[] | undefined {
-  if (!items) return undefined
+): WorktreeSessionItem[] {
   if (newestKeep <= 0 && costKeep <= 0) return []
   if (items.length <= newestKeep + costKeep) return items
   const newest = [...items]
@@ -347,7 +346,7 @@ export function boundDashboardSnapshotForIpc(
   for (const p of allPeriods()) capBotRowsForIpc(p, 20)
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
-  // Stage 1: tighten byProject & byBot to top 8 + Other, clear zero-rate 60s series on done live cards, trim sessionsAll
+  // Stage 1: tighten byProject & byBot to top 8 + Other, clear zero-rate 60s series on done live cards, dual-axis trim sessions & sessionsAll
   for (const p of allPeriods()) {
     capProjectRowsForIpc(p, 8)
     capBotRowsForIpc(p, 8)
@@ -358,21 +357,28 @@ export function boundDashboardSnapshotForIpc(
       card.inSeries = []
     }
   }
-  clean.sessionsAll = trimSessionsAllForIpc(clean.sessionsAll, 25, 25)
+  clean.sessions = trimSessionsDualAxisForIpc(clean.sessions, 25, 25)
+  if (clean.sessionsAll) {
+    clean.sessionsAll = trimSessionsDualAxisForIpc(clean.sessionsAll, 25, 25)
+  }
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
-  // Stage 2: trim sessions to 25, sessionsAll to 20+20, cap periodsBySource byProject & byBot to top 5 + Other
-  if (clean.sessions.length > 25) clean.sessions = clean.sessions.slice(0, 25)
-  clean.sessionsAll = trimSessionsAllForIpc(clean.sessionsAll, 20, 20)
+  // Stage 2: dual-axis trim sessions (15+15) & sessionsAll (20+20), cap periodsBySource byProject & byBot to top 5 + Other
+  clean.sessions = trimSessionsDualAxisForIpc(clean.sessions, 15, 15)
+  if (clean.sessionsAll) {
+    clean.sessionsAll = trimSessionsDualAxisForIpc(clean.sessionsAll, 20, 20)
+  }
   for (const p of allSourcePeriods()) {
     capProjectRowsForIpc(p, 5)
     capBotRowsForIpc(p, 5)
   }
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
-  // Stage 3: trim sessions to 15, sessionsAll to 12+12, tighten byProject (5), byBot (5) & byModel (12), cap done live cards
-  if (clean.sessions.length > 15) clean.sessions = clean.sessions.slice(0, 15)
-  clean.sessionsAll = trimSessionsAllForIpc(clean.sessionsAll, 12, 12)
+  // Stage 3: dual-axis trim sessions (10+10) & sessionsAll (12+12), tighten byProject (5), byBot (5) & byModel (12), cap done live cards
+  clean.sessions = trimSessionsDualAxisForIpc(clean.sessions, 10, 10)
+  if (clean.sessionsAll) {
+    clean.sessionsAll = trimSessionsDualAxisForIpc(clean.sessionsAll, 12, 12)
+  }
   for (const p of allPeriods()) {
     capProjectRowsForIpc(p, 5)
     capBotRowsForIpc(p, 5)
@@ -382,15 +388,18 @@ export function boundDashboardSnapshotForIpc(
   clean.live.subagents = trimDoneLiveCards(clean.live.subagents, 4)
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
-  // Stage 4: drop byProject & byBot inside periodsBySource, trim sessionsAll to 8+8
+  // Stage 4: drop byProject & byBot inside periodsBySource, dual-axis trim sessions (8+8) & sessionsAll (8+8)
   for (const p of allSourcePeriods()) {
     p.byProject = []
     p.byBot = []
   }
-  clean.sessionsAll = trimSessionsAllForIpc(clean.sessionsAll, 8, 8)
+  clean.sessions = trimSessionsDualAxisForIpc(clean.sessions, 8, 8)
+  if (clean.sessionsAll) {
+    clean.sessionsAll = trimSessionsDualAxisForIpc(clean.sessionsAll, 8, 8)
+  }
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
-  // Stage 5: strip row provenance on byProject & byBot in periods, drop empty zero-token buckets, sessions -> 8, sessionsAll -> 6+6
+  // Stage 5: strip row provenance on byProject & byBot in periods, drop empty zero-token buckets, dual-axis trim sessions (5+5) & sessionsAll (6+6)
   for (const p of collectScopedPeriods(clean.periods)) {
     for (const row of p.byProject ?? []) delete row.provenance
     for (const row of p.byBot ?? []) delete row.provenance
@@ -398,29 +407,36 @@ export function boundDashboardSnapshotForIpc(
   for (const p of allPeriods()) {
     if (p.tokens.total === 0) p.buckets = []
   }
-  if (clean.sessions.length > 8) clean.sessions = clean.sessions.slice(0, 8)
-  clean.sessionsAll = trimSessionsAllForIpc(clean.sessionsAll, 6, 6)
+  clean.sessions = trimSessionsDualAxisForIpc(clean.sessions, 5, 5)
+  if (clean.sessionsAll) {
+    clean.sessionsAll = trimSessionsDualAxisForIpc(clean.sessionsAll, 6, 6)
+  }
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
-  // Stage 6: cap byModel to 8 + Other, trim per-model clients list, sessions -> 5, sessionsAll -> 4+4
+  // Stage 6: cap byModel to 8 + Other, trim per-model clients list, dual-axis trim sessions (3+3) & sessionsAll (4+4)
   for (const p of allPeriods()) {
     capModelRowsForIpc(p, 8)
     for (const row of p.byModel ?? []) {
       if (row.provenance) row.provenance.clients = []
     }
   }
-  if (clean.sessions.length > 5) clean.sessions = clean.sessions.slice(0, 5)
-  clean.sessionsAll = trimSessionsAllForIpc(clean.sessionsAll, 4, 4)
+  clean.sessions = trimSessionsDualAxisForIpc(clean.sessions, 3, 3)
+  if (clean.sessionsAll) {
+    clean.sessionsAll = trimSessionsDualAxisForIpc(clean.sessionsAll, 4, 4)
+  }
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
-  // Stage 7 (emergency floor): drop periodsBySource, worktree byProject & byBot, done subagents, sessionsAll -> 3+3
+  // Stage 7 (emergency floor): drop periodsBySource, worktree byProject & byBot, done subagents, dual-axis trim sessions (2+2) & sessionsAll (3+3)
   delete clean.periodsBySource
   for (const p of [clean.periods.worktree.day, clean.periods.worktree.week, clean.periods.worktree.month]) {
     p.byProject = []
     p.byBot = []
   }
   clean.live.subagents = trimDoneLiveCards(clean.live.subagents, 0)
-  clean.sessionsAll = trimSessionsAllForIpc(clean.sessionsAll, 3, 3)
+  clean.sessions = trimSessionsDualAxisForIpc(clean.sessions, 2, 2)
+  if (clean.sessionsAll) {
+    clean.sessionsAll = trimSessionsDualAxisForIpc(clean.sessionsAll, 3, 3)
+  }
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
   // Final hard floor if caller passed an unusually small budget or gigantic live/quota payload
@@ -464,13 +480,14 @@ export function summarizeQuotasForStatus(quotasSnap: QuotasSnapshot | undefined)
       win: { usedPercent: number } | null | undefined
     ): void => {
       if (!win || !Number.isFinite(win.usedPercent)) return
-      const pct = Math.max(0, Math.min(100, Math.round(win.usedPercent)))
-      if (pct > maxPercent || (pct === maxPercent && maxProviderLabel === null)) {
-        maxPercent = pct
+      const rawPct = Math.max(0, Math.min(100, win.usedPercent))
+      if (rawPct > maxPercent || (rawPct === maxPercent && maxProviderLabel === null)) {
+        maxPercent = rawPct
         maxProviderLabel = shortLabel
       }
+      const roundedPct = Math.round(rawPct)
       const tag = poolLabel ? `${provider.label} ${poolLabel} ${winLabel}` : `${provider.label} ${winLabel}`
-      if (pct >= 50) summaryParts.push(`${tag}: ${pct}%`)
+      if (rawPct >= 50) summaryParts.push(`${tag}: ${roundedPct}%`)
     }
 
     if (provider.pools && provider.pools.length > 0) {
@@ -501,7 +518,7 @@ export function evaluateStatusBarQuotaAlert(
   const severity = classifyQuotaSeverity(summary.maxPercent, quotaAlertPercent)
   const suffix =
     severity !== 'normal' && summary.maxProviderLabel
-      ? ` · ${summary.maxProviderLabel} ${summary.maxPercent}%`
+      ? ` · ${summary.maxProviderLabel} ${Math.round(summary.maxPercent)}%`
       : ''
   return { ...summary, severity, suffix }
 }

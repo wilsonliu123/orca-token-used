@@ -1800,36 +1800,44 @@ export function buildDashboardSnapshot(
     }
   }
 
+  const selectDualAxisSessions = (
+    sessions: readonly EnrichedSession[],
+    limit: number
+  ): EnrichedSession[] => {
+    const newest = [...sessions]
+      .sort((a, b) => b.state.updatedAtMs - a.state.updatedAtMs)
+      .slice(0, limit)
+    const highestCost = [...sessions]
+      .sort(
+        (a, b) =>
+          b.tokens.costUsd - a.tokens.costUsd ||
+          b.tokens.total - a.tokens.total ||
+          b.state.updatedAtMs - a.state.updatedAtMs
+      )
+      .slice(0, limit)
+    const deduped = new Map<string, EnrichedSession>()
+    for (const s of [...newest, ...highestCost]) {
+      const key = `${s.state.agent}:${s.state.sessionId}`
+      if (!deduped.has(key)) deduped.set(key, s)
+    }
+    return Array.from(deduped.values()).sort((a, b) => b.state.updatedAtMs - a.state.updatedAtMs)
+  }
+
   const enabledWorktreeUserSessions = disabledAgents?.size
     ? worktreeUserSessions.filter((s) => !disabledAgents.has(s.state.agent))
     : worktreeUserSessions
-  const sessionsList: WorktreeSessionItem[] = [...enabledWorktreeUserSessions]
-    .sort((a, b) => b.state.updatedAtMs - a.state.updatedAtMs)
-    .slice(0, MAX_SESSIONS_LIST)
-    .map(toSessionItem)
+  const sessionsList: WorktreeSessionItem[] = selectDualAxisSessions(
+    enabledWorktreeUserSessions,
+    MAX_SESSIONS_LIST
+  ).map(toSessionItem)
 
   const enabledUserSessions = disabledAgents?.size
     ? userSessions.filter((s) => !disabledAgents.has(s.state.agent))
     : userSessions
-  const newestAllSessions = [...enabledUserSessions]
-    .sort((a, b) => b.state.updatedAtMs - a.state.updatedAtMs)
-    .slice(0, MAX_SESSIONS_LIST)
-  const highestCostAllSessions = [...enabledUserSessions]
-    .sort(
-      (a, b) =>
-        b.tokens.costUsd - a.tokens.costUsd ||
-        b.tokens.total - a.tokens.total ||
-        b.state.updatedAtMs - a.state.updatedAtMs
-    )
-    .slice(0, MAX_SESSIONS_LIST)
-  const dedupedAllSessions = new Map<string, EnrichedSession>()
-  for (const s of [...newestAllSessions, ...highestCostAllSessions]) {
-    const key = `${s.state.agent}:${s.state.sessionId}`
-    if (!dedupedAllSessions.has(key)) dedupedAllSessions.set(key, s)
-  }
-  const sessionsAllList: WorktreeSessionItem[] = Array.from(dedupedAllSessions.values())
-    .sort((a, b) => b.state.updatedAtMs - a.state.updatedAtMs)
-    .map(toSessionItem)
+  const sessionsAllList: WorktreeSessionItem[] = selectDualAxisSessions(
+    enabledUserSessions,
+    MAX_SESSIONS_LIST
+  ).map(toSessionItem)
 
   // Route each exact host match to its transcript's group.
   const subagentSessions = enrichedAll.filter((s) => s.isSubagent)
