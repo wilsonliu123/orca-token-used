@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "token-pulse",
   "name": "Token Pulse",
-  "version": "0.2.13",
+  "version": "0.2.14",
   "description": "Real-time token usage, generation TPS, live model cost, and 5h/weekly quota gauges across Claude Code, Codex, Gemini, and Antigravity. Reads local agent transcripts and Orca metadata; sends only public pricing requests.",
   "author": {
     "name": "Wilson Liu",
@@ -99,7 +99,7 @@
       {
         "key": "quotaAlertPercent",
         "title": "Quota warning threshold (%, 0 = off)",
-        "description": "Highlight the status bar in warning/danger tone when any provider 5h or weekly quota reaches this percentage.",
+        "description": "Highlight the status bar in warning/danger tone, append a compact quota badge to the status bar when triggered, and sync Quotas dashboard gauge severity thresholds when any provider 5h or weekly quota reaches this percentage.",
         "type": "integer",
         "default": 85,
         "minimum": 0,
