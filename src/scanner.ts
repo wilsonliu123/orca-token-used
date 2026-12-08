@@ -232,7 +232,7 @@ export function inferSourceDirKind(
     if (
       normFileLower.includes('/antigravity-chat/') ||
       normFileLower.includes('/antigravity-accounts/') ||
-      normFileLower.includes('/agy-sessions/') ||
+      /\/agy-sessions\/[^/]+\/brain(?:\/|$)/.test(normFileLower) ||
       /\/antigravity-cli\/sessions\/[^/]+\/brain(?:\/|$)/.test(normFileLower)
     ) {
       return 'orca-managed'

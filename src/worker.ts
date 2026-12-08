@@ -555,13 +555,14 @@ export const HISTORICAL_PERSIST_MAX_BACKOFF_MS = 30 * 60_000
 export const HISTORICAL_PERSIST_MAX_IDENTICAL_FAILURES = 3
 export const HISTORICAL_PERSIST_ERROR_LOG_INTERVAL_MS = 10 * 60_000
 
-const PERMANENT_STORAGE_ERROR_RE = /exceeds|too large|not json-serializable|key limit|storage limit/i
+const PERMANENT_STORAGE_ERROR_RE =
+  /value exceeds|exceeds\s+\d+\s*bytes|too large|not json-serializable|key limit|storage limit/i
 
 function sanitizeStorageErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err)
   const cleaned = raw
     .replace(/[\x00-\x1f\x7f]+/g, ' ')
-    .replace(/(?:\/Users\/[^/\s]+|\/home\/[^/\s]+|[A-Za-z]:\\Users\\[^\\\s]+)/g, '<home>')
+    .replace(/(?:\/Users\/[^/\s]+|\/home\/[^/\s]+|[A-Za-z]:[\\/]Users[\\/][^\\/\s]+)/g, '<home>')
     .replace(/\s+/g, ' ')
     .trim()
   if (!cleaned) return 'unknown storage error'
@@ -585,6 +586,7 @@ export interface HistoricalCachePersisterOptions {
 
 export interface HistoricalCachePersisterState {
   consecutiveFailures: number
+  identicalPayloadFailures: number
   backoffUntilMs: number
   trippedPayloadHash: string | null
   lastPersistAttemptMs: number
@@ -610,16 +612,19 @@ export function createHistoricalCachePersister(options: HistoricalCachePersister
 
   let lastPersistAttemptMs = 0
   let consecutiveFailures = 0
+  let identicalPayloadFailures = 0
   let backoffUntilMs = 0
   let lastFailedHash: string | null = null
   let trippedPayloadHash: string | null = null
   let lastLoggedErrorMsg: string | null = null
   let lastLoggedErrorMs = 0
+  let lastLoggedPermanent = false
   let cleanedLegacy = false
 
   return {
     getState: () => ({
       consecutiveFailures,
+      identicalPayloadFailures,
       backoffUntilMs,
       trippedPayloadHash,
       lastPersistAttemptMs
@@ -651,10 +656,13 @@ export function createHistoricalCachePersister(options: HistoricalCachePersister
       try {
         await options.writeStorage(payload)
         consecutiveFailures = 0
+        identicalPayloadFailures = 0
         backoffUntilMs = 0
         lastFailedHash = null
         trippedPayloadHash = null
         lastLoggedErrorMsg = null
+        lastLoggedErrorMs = 0
+        lastLoggedPermanent = false
         if (!cleanedLegacy) {
           cleanedLegacy = true
           options.cleanupLegacy?.()
@@ -663,11 +671,13 @@ export function createHistoricalCachePersister(options: HistoricalCachePersister
       } catch (err) {
         const errMsg = sanitizeStorageErrorMessage(err)
         const samePayload = lastFailedHash === payloadHash
-        consecutiveFailures = samePayload ? consecutiveFailures + 1 : 1
+        consecutiveFailures += 1
+        identicalPayloadFailures = samePayload ? identicalPayloadFailures + 1 : 1
         lastFailedHash = payloadHash
 
         const isPermanent =
-          PERMANENT_STORAGE_ERROR_RE.test(errMsg) || consecutiveFailures >= maxIdenticalFailures
+          PERMANENT_STORAGE_ERROR_RE.test(errMsg) ||
+          identicalPayloadFailures >= maxIdenticalFailures
         const backoffMs = Math.min(
           maxBackoffMs,
           baseBackoffMs * 2 ** Math.min(10, Math.max(0, consecutiveFailures - 1))
@@ -684,12 +694,13 @@ export function createHistoricalCachePersister(options: HistoricalCachePersister
 
         const shouldLog =
           consecutiveFailures === 1 ||
-          isPermanent ||
           errMsg !== lastLoggedErrorMsg ||
+          (isPermanent && !lastLoggedPermanent) ||
           now - lastLoggedErrorMs >= errorLogIntervalMs
         if (shouldLog) {
           lastLoggedErrorMsg = errMsg
           lastLoggedErrorMs = now
+          lastLoggedPermanent = isPermanent
           const nextAction = isPermanent
             ? 'circuit open until data changes'
             : `retry in ${Math.round(backoffMs / 1000)}s`

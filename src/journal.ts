@@ -500,10 +500,17 @@ interface CachedSummaryDbEntry {
   size: number
   walMtimeMs: number
   walSize: number
+  shmHeaderHex: string
   rows: CachedSummaryDbRow[]
 }
 
-const MAX_SUMMARY_DB_CACHE_ENTRIES = 256
+const DEFAULT_SUMMARY_DB_CACHE_BASE_LIMIT = 256
+const DEFAULT_SUMMARY_DB_CACHE_HARD_LIMIT = 2048
+const WAL_INDEX_HDR_BYTES = 48
+const WAL_INDEX_HDR_DOUBLE_BYTES = WAL_INDEX_HDR_BYTES * 2
+
+let summaryDbCacheBaseLimit = DEFAULT_SUMMARY_DB_CACHE_BASE_LIMIT
+let summaryDbCacheHardLimit = DEFAULT_SUMMARY_DB_CACHE_HARD_LIMIT
 const antigravitySummaryDbCache = new Map<string, CachedSummaryDbEntry>()
 let summaryDbCacheHits = 0
 let summaryDbCacheMisses = 0
@@ -526,6 +533,20 @@ export function clearAntigravitySummaryDbCache(): void {
   summaryDbCacheMisses = 0
 }
 
+export function setAntigravitySummaryDbCacheLimitsForTests(
+  limits: { base?: number; hard?: number } | null
+): void {
+  if (!limits) {
+    summaryDbCacheBaseLimit = DEFAULT_SUMMARY_DB_CACHE_BASE_LIMIT
+    summaryDbCacheHardLimit = DEFAULT_SUMMARY_DB_CACHE_HARD_LIMIT
+    return
+  }
+  const base = Math.max(1, Math.floor(limits.base ?? DEFAULT_SUMMARY_DB_CACHE_BASE_LIMIT))
+  const hard = Math.max(base, Math.floor(limits.hard ?? DEFAULT_SUMMARY_DB_CACHE_HARD_LIMIT))
+  summaryDbCacheBaseLimit = base
+  summaryDbCacheHardLimit = hard
+}
+
 function statFileStamp(filePath: string): { mtimeMs: number; size: number } | null {
   try {
     const st = fs.statSync(filePath)
@@ -537,9 +558,82 @@ function statFileStamp(filePath: string): { mtimeMs: number; size: number } | nu
   }
 }
 
+type ShmHeaderCheck =
+  | { status: 'absent'; fingerprint: '' }
+  | { status: 'stable'; fingerprint: string }
+  | { status: 'unstable' }
+
+/**
+ * Reads the first 96 bytes (two 48-byte WalIndexHdr copies) of a SQLite `-shm` file.
+ * When both copies match, the 48-byte hex digest captures WAL commit / checkpoint reuse even
+ * if `-wal` mtime/size stayed unchanged; when truncated or mismatched, reports `unstable` so
+ * callers still return freshly queried rows without caching a torn snapshot.
+ */
+function readWalIndexShmHeader(shmPath: string): ShmHeaderCheck {
+  let fd: number | null = null
+  try {
+    fd = fs.openSync(shmPath, 'r')
+    const buf = Buffer.allocUnsafe(WAL_INDEX_HDR_DOUBLE_BYTES)
+    let totalRead = 0
+    while (totalRead < WAL_INDEX_HDR_DOUBLE_BYTES) {
+      const n = fs.readSync(
+        fd,
+        buf,
+        totalRead,
+        WAL_INDEX_HDR_DOUBLE_BYTES - totalRead,
+        totalRead
+      )
+      if (n <= 0) break
+      totalRead += n
+    }
+    if (totalRead < WAL_INDEX_HDR_DOUBLE_BYTES) {
+      return { status: 'unstable' }
+    }
+    const hdr1 = buf.subarray(0, WAL_INDEX_HDR_BYTES).toString('hex')
+    const hdr2 = buf.subarray(WAL_INDEX_HDR_BYTES, WAL_INDEX_HDR_DOUBLE_BYTES).toString('hex')
+    if (hdr1 !== hdr2) {
+      return { status: 'unstable' }
+    }
+    return { status: 'stable', fingerprint: hdr1 }
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code
+    if (code === 'ENOENT') {
+      return { status: 'absent', fingerprint: '' }
+    }
+    return { status: 'unstable' }
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd)
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+}
+
+function evictSummaryDbCacheIfNeeded(
+  effectiveLimit: number,
+  protectedPaths: ReadonlySet<string>
+): boolean {
+  if (antigravitySummaryDbCache.size < effectiveLimit) return true
+  for (const key of Array.from(antigravitySummaryDbCache.keys())) {
+    if (antigravitySummaryDbCache.size < effectiveLimit) break
+    if (!protectedPaths.has(key)) {
+      antigravitySummaryDbCache.delete(key)
+    }
+  }
+  return antigravitySummaryDbCache.size < effectiveLimit
+}
+
 function readSummaryDbRowsCached(
   dbPath: string,
-  DatabaseCtor: SqliteDbConstructor
+  DatabaseCtor: SqliteDbConstructor,
+  options: {
+    allowCacheWrite: boolean
+    effectiveLimit: number
+    protectedPaths: ReadonlySet<string>
+  }
 ): CachedSummaryDbRow[] | null {
   const dbStamp = statFileStamp(dbPath)
   if (!dbStamp) {
@@ -549,14 +643,18 @@ function readSummaryDbRowsCached(
   const walStamp = statFileStamp(`${dbPath}-wal`)
   const walMtimeMs = walStamp?.mtimeMs ?? 0
   const walSize = walStamp?.size ?? 0
+  const shmPath = `${dbPath}-shm`
+  const shmBefore = readWalIndexShmHeader(shmPath)
 
   const cached = antigravitySummaryDbCache.get(dbPath)
   if (
+    shmBefore.status !== 'unstable' &&
     cached &&
     cached.mtimeMs === dbStamp.mtimeMs &&
     cached.size === dbStamp.size &&
     cached.walMtimeMs === walMtimeMs &&
-    cached.walSize === walSize
+    cached.walSize === walSize &&
+    cached.shmHeaderHex === shmBefore.fingerprint
   ) {
     summaryDbCacheHits++
     // Refresh LRU position
@@ -639,18 +737,35 @@ function readSummaryDbRowsCached(
       })
     }
 
-    antigravitySummaryDbCache.delete(dbPath)
-    antigravitySummaryDbCache.set(dbPath, {
-      mtimeMs: dbStamp.mtimeMs,
-      size: dbStamp.size,
-      walMtimeMs,
-      walSize,
-      rows
-    })
-    while (antigravitySummaryDbCache.size > MAX_SUMMARY_DB_CACHE_ENTRIES) {
-      const oldestKey = antigravitySummaryDbCache.keys().next().value
-      if (oldestKey === undefined) break
-      antigravitySummaryDbCache.delete(oldestKey)
+    const shmAfter = shmBefore.status === 'unstable' ? null : readWalIndexShmHeader(shmPath)
+    const shmStableAcrossRead =
+      shmBefore.status !== 'unstable' &&
+      shmAfter !== null &&
+      shmAfter.status === shmBefore.status &&
+      shmAfter.fingerprint === shmBefore.fingerprint
+
+    if (options.allowCacheWrite && shmStableAcrossRead) {
+      const alreadyCached = antigravitySummaryDbCache.has(dbPath)
+      if (alreadyCached) {
+        antigravitySummaryDbCache.delete(dbPath)
+        antigravitySummaryDbCache.set(dbPath, {
+          mtimeMs: dbStamp.mtimeMs,
+          size: dbStamp.size,
+          walMtimeMs,
+          walSize,
+          shmHeaderHex: shmBefore.fingerprint,
+          rows
+        })
+      } else if (evictSummaryDbCacheIfNeeded(options.effectiveLimit, options.protectedPaths)) {
+        antigravitySummaryDbCache.set(dbPath, {
+          mtimeMs: dbStamp.mtimeMs,
+          size: dbStamp.size,
+          walMtimeMs,
+          walSize,
+          shmHeaderHex: shmBefore.fingerprint,
+          rows
+        })
+      }
     }
     return rows
   } catch {
@@ -689,12 +804,39 @@ function readAntigravityMetadata(
   const historyEntries: AntigravityHistoryEntry[] = []
 
   if (DatabaseCtor) {
+    const activeDbs: Array<{ dbPath: string; mtimeMs: number }> = []
     const activeDbPaths = new Set<string>()
     for (const agDir of agDirs) {
       const dbPath = path.join(agDir, 'conversation_summaries.db')
-      if (!fs.existsSync(dbPath)) continue
+      const stamp = statFileStamp(dbPath)
+      if (!stamp) continue
+      activeDbs.push({ dbPath, mtimeMs: stamp.mtimeMs })
       activeDbPaths.add(dbPath)
-      const rows = readSummaryDbRowsCached(dbPath, DatabaseCtor)
+    }
+
+    // Prune deleted slots BEFORE reading so removed entries cannot evict surviving slots.
+    pruneDeletedSummaryDbCache(activeDbPaths)
+
+    const effectiveLimit = Math.min(
+      summaryDbCacheHardLimit,
+      Math.max(summaryDbCacheBaseLimit, activeDbPaths.size)
+    )
+    const cacheableActivePaths: ReadonlySet<string> =
+      activeDbs.length <= effectiveLimit
+        ? activeDbPaths
+        : new Set(
+            [...activeDbs]
+              .sort((a, b) => b.mtimeMs - a.mtimeMs)
+              .slice(0, effectiveLimit)
+              .map((entry) => entry.dbPath)
+          )
+
+    for (const { dbPath } of activeDbs) {
+      const rows = readSummaryDbRowsCached(dbPath, DatabaseCtor, {
+        allowCacheWrite: cacheableActivePaths.has(dbPath),
+        effectiveLimit,
+        protectedPaths: cacheableActivePaths
+      })
       if (!rows) continue
 
       for (const r of rows) {
@@ -738,7 +880,6 @@ function readAntigravityMetadata(
         }
       }
     }
-    pruneDeletedSummaryDbCache(activeDbPaths)
   }
 
   // Read trailing 64 KiB of history.jsonl for zero-latency turn-1 workspace resolution

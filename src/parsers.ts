@@ -999,12 +999,13 @@ export function applyCodexLines(state: SessionTranscriptState, lines: string[]):
 
 const MAX_ACTIVE_BACKGROUND_TASKS = 32
 const MAX_BACKGROUND_TASK_LABEL_LEN = 160
+const MAX_BACKGROUND_TASK_LABEL_RAW_LEN = 4096
 
 function formatBackgroundTaskLabel(
   raw: string | null | undefined,
   fallbackTaskId: string
 ): string {
-  let label = typeof raw === 'string' ? raw : ''
+  let label = typeof raw === 'string' ? raw.slice(0, MAX_BACKGROUND_TASK_LABEL_RAW_LEN) : ''
   label = label.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim()
   if (
     (label.startsWith('"') && label.endsWith('"')) ||
@@ -1012,15 +1013,18 @@ function formatBackgroundTaskLabel(
   ) {
     label = label.slice(1, -1).trim()
   }
-  label = label
-    .replace(
-      /(?:\/Users\/[^/\s"'`]+(?:\/Library\/Application Support)?|\/home\/[^/\s"'`]+|[A-Za-z]:[\\/]Users[\\/][^\\/\s"'`]+(?:[\\/]AppData[\\/](?:Roaming|Local))?)(?:[\\/][^\\/\s"'`]+)*[\\/]agy-sessions[\\/][^\\/\s"'`]+[\\/]brain[\\/][^\\/\s"'`]+[\\/]scratch[\\/]/g,
+  if (label.includes('agy-sessions')) {
+    label = label.replace(
+      /(?:\/Users\/[^/\s"'`]+(?:\/Library\/Application Support)?|\/home\/[^/\s"'`]+|[A-Za-z]:[\\/]Users[\\/][^\\/\s"'`]+(?:[\\/]AppData[\\/](?:Roaming|Local))?)(?:[\\/][^\\/\s"'`]+){0,8}[\\/]agy-sessions[\\/][^\\/\s"'`]+[\\/]brain[\\/][^\\/\s"'`]+[\\/]scratch[\\/]/g,
       'scratch/'
     )
-    .replace(
+  }
+  if (label.includes('antigravity-cli')) {
+    label = label.replace(
       /(?:\/Users\/[^/\s"'`]+|\/home\/[^/\s"'`]+|[A-Za-z]:[\\/]Users[\\/][^\\/\s"'`]+)[\\/]\.gemini[\\/]antigravity-cli[\\/](?:sessions[\\/][^\\/\s"'`]+[\\/])?brain[\\/][^\\/\s"'`]+[\\/]scratch[\\/]/g,
       'scratch/'
     )
+  }
   if (!label) {
     const slashIdx = fallbackTaskId.lastIndexOf('/')
     label = slashIdx >= 0 ? fallbackTaskId.slice(slashIdx + 1) : fallbackTaskId

@@ -6,7 +6,8 @@ import { assert, describe, test } from 'orca/testing'
 import {
   clearAntigravitySummaryDbCache,
   getAntigravitySummaryDbCacheStats,
-  readOrcaJournalIndex
+  readOrcaJournalIndex,
+  setAntigravitySummaryDbCacheLimitsForTests
 } from './journal'
 import { applyAntigravityLines, createEmptySessionState } from './parsers'
 import {
@@ -233,11 +234,27 @@ describe('P0: Orca 1.4.296 agy-sessions discovery, provenance, journal & label s
       ),
       'agy-ide'
     )
-    // Unrelated external path containing "sessions" must NOT be misclassified as orca-managed
+    // Unrelated external path containing "sessions" or "agy-sessions" without /<slot>/brain/ must NOT be misclassified
     assert.equal(
       inferSourceDirKind(
         'antigravity',
         '/Users/alice/projects/sessions/abc/brain/3f3f/transcript.jsonl',
+        '/Users/alice'
+      ),
+      'unknown'
+    )
+    assert.equal(
+      inferSourceDirKind(
+        'antigravity',
+        '/Users/alice/projects/agy-sessions/notes/transcript.jsonl',
+        '/Users/alice'
+      ),
+      'unknown'
+    )
+    assert.equal(
+      inferSourceDirKind(
+        'antigravity',
+        '/Users/alice/notes/agy-sessions/transcript.jsonl',
         '/Users/alice'
       ),
       'unknown'
@@ -376,13 +393,190 @@ describe('P0: Orca 1.4.296 agy-sessions discovery, provenance, journal & label s
     }
   })
 
-  test('applyAntigravityLines sanitizes agy-sessions and cross-drive sessions scratch paths in background task labels', () => {
+  test('readOrcaJournalIndex scales cache above base limit, prevents >hard-limit sequential-scan thrashing, and prunes deleted slots before reads', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-agy-journal-lru-'))
+    clearAntigravitySummaryDbCache()
+    setAntigravitySummaryDbCacheLimitsForTests({ base: 3, hard: 5 })
+    const setMtime = (p: string, sec: number) =>
+      (fs as unknown as { utimesSync(f: string, a: number, m: number): void }).utimesSync(p, sec, sec)
+    try {
+      const homeDir = path.join(tmpRoot, 'home')
+      const orcaDir = path.join(tmpRoot, 'orca')
+      const now = Date.UTC(2026, 11, 8, 4, 10, 0)
+      const baseSec = Math.floor(now / 1000)
+
+      const createSlot = (name: string, convId: string, title: string, mtimeSec: number) => {
+        const slotDir = path.join(orcaDir, 'agy-sessions', name)
+        const dbPath = path.join(slotDir, 'conversation_summaries.db')
+        writeSummaryDb(dbPath, [
+          { conversation_id: convId, title, last_modified_time: new Date(mtimeSec * 1000).toISOString() }
+        ])
+        setMtime(dbPath, mtimeSec)
+        return { slotDir, dbPath }
+      }
+
+      // Phase A: 4 active slots (base=3 < 4 <= hard=5) -> dynamic limit scales to 4, 100% cache hit on round 2
+      const s0 = createSlot('slot-0', 'c0', 'Title 0', baseSec + 10)
+      const s1 = createSlot('slot-1', 'c1', 'Title 1', baseSec + 20)
+      createSlot('slot-2', 'c2', 'Title 2', baseSec + 30)
+      createSlot('slot-3', 'c3', 'Title 3', baseSec + 40)
+
+      readOrcaJournalIndex([orcaDir], homeDir)
+      assert.deepEqual(getAntigravitySummaryDbCacheStats(), { entries: 4, hits: 0, misses: 4 })
+      readOrcaJournalIndex([orcaDir], homeDir)
+      assert.deepEqual(getAntigravitySummaryDbCacheStats(), { entries: 4, hits: 4, misses: 4 })
+
+      // Phase B: 7 active slots (> hard=5) -> newest 5 stay pinned, round 2 hits 5/7 instead of 0% thrashing
+      createSlot('slot-4', 'c4', 'Title 4', baseSec + 50)
+      createSlot('slot-5', 'c5', 'Title 5', baseSec + 60)
+      createSlot('slot-6', 'c6', 'Title 6', baseSec + 70)
+
+      readOrcaJournalIndex([orcaDir], homeDir)
+      const afterB1 = getAntigravitySummaryDbCacheStats()
+      assert.equal(afterB1.entries, 5)
+      const hitsBeforeB2 = afterB1.hits
+      const missesBeforeB2 = afterB1.misses
+
+      readOrcaJournalIndex([orcaDir], homeDir)
+      const afterB2 = getAntigravitySummaryDbCacheStats()
+      assert.equal(afterB2.entries, 5)
+      assert.equal(afterB2.hits - hitsBeforeB2, 5, '5 newest slots must remain cached with 0 thrashing')
+      assert.equal(afterB2.misses - missesBeforeB2, 2, 'Only 2 overflow oldest slots should miss')
+
+      // Phase C: delete 2 old/cached slots + add 1 brand new slot; pre-loop prune frees space without evicting survivors
+      fs.rmSync(s0.slotDir, { recursive: true, force: true })
+      fs.rmSync(s1.slotDir, { recursive: true, force: true })
+      const s7 = createSlot('slot-7', 'c7', 'Title 7', baseSec + 80)
+      const hitsBeforeC1 = afterB2.hits
+      const jC = readOrcaJournalIndex([orcaDir], homeDir)
+      assert.equal(jC.antigravitySummaries?.get('c7')?.title, 'Title 7')
+      const afterC1 = getAntigravitySummaryDbCacheStats()
+      assert.equal(afterC1.entries, 5)
+      assert.equal(afterC1.hits - hitsBeforeC1, 5, 'All 5 surviving cached slots must hit after pre-loop prune')
+      assert.ok(fs.existsSync(s7.dbPath))
+    } finally {
+      setAntigravitySummaryDbCacheLimitsForTests(null)
+      clearAntigravitySummaryDbCache()
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('readOrcaJournalIndex uses SQLite -shm 96B WalIndexHdr to invalidate WAL reuse and skips caching torn headers', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-agy-journal-shm-'))
+    clearAntigravitySummaryDbCache()
+    const setMtime = (p: string, sec: number) =>
+      (fs as unknown as { utimesSync(f: string, a: number, m: number): void }).utimesSync(p, sec, sec)
+    let writerDb: TestSqliteHandle | null = null
+    try {
+      const homeDir = path.join(tmpRoot, 'home')
+      const orcaDir = path.join(tmpRoot, 'orca')
+      const now = Date.UTC(2026, 11, 8, 4, 20, 0)
+      const pinnedSec = Math.floor(now / 1000)
+
+      // Part A: Real SQLite WAL DB — cache hits when unchanged, invalidates when -shm 48B WalIndexHdr changes
+      // even if db & -wal keep identical (mtimeMs, size) (WAL checkpoint/frame reuse).
+      const walSlotDir = path.join(orcaDir, 'agy-sessions', 'wal-slot')
+      fs.mkdirSync(walSlotDir, { recursive: true })
+      const dbPath = path.join(walSlotDir, 'conversation_summaries.db')
+      const walPath = `${dbPath}-wal`
+      const shmPath = `${dbPath}-shm`
+
+      writerDb = openWritableTestSqlite(dbPath)
+      writerDb.exec(
+        'PRAGMA journal_mode = WAL; ' +
+          'CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, workspace_uris TEXT, last_modified_time TEXT);'
+      )
+      const upsert = writerDb.prepare(
+        'INSERT OR REPLACE INTO conversation_summaries (conversation_id, title, workspace_uris, last_modified_time) VALUES (?, ?, ?, ?)'
+      )
+      upsert.run('wal-conv', 'WAL Title v1', '[]', new Date(now).toISOString())
+      // Checkpoint then write once so WAL has a steady single-frame size we can reuse
+      writerDb.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+      upsert.run('wal-conv', 'WAL Title v1', '[]', new Date(now + 1000).toISOString())
+      const walSizeBefore = fs.statSync(walPath).size
+      const dbSizeBefore = fs.statSync(dbPath).size
+      setMtime(dbPath, pinnedSec)
+      setMtime(walPath, pinnedSec)
+
+      const j1 = readOrcaJournalIndex([orcaDir], homeDir)
+      assert.equal(j1.antigravitySummaries?.get('wal-conv')?.title, 'WAL Title v1')
+      assert.deepEqual(getAntigravitySummaryDbCacheStats(), { entries: 1, hits: 0, misses: 1 })
+
+      const j2 = readOrcaJournalIndex([orcaDir], homeDir)
+      assert.equal(j2.antigravitySummaries?.get('wal-conv')?.title, 'WAL Title v1')
+      assert.deepEqual(getAntigravitySummaryDbCacheStats(), { entries: 1, hits: 1, misses: 1 })
+
+      // Checkpoint (PASSIVE) and overwrite the same row so WAL reuses frame 1 with identical file size;
+      // pin db & -wal mtime back to pinnedSec so ONLY -shm WalIndexHdr distinguishes the new commit!
+      writerDb.exec('PRAGMA wal_checkpoint(PASSIVE);')
+      upsert.run('wal-conv', 'WAL Title v2', '[]', new Date(now + 2000).toISOString())
+      assert.equal(fs.statSync(dbPath).size, dbSizeBefore)
+      assert.equal(fs.statSync(walPath).size, walSizeBefore)
+      setMtime(dbPath, pinnedSec)
+      setMtime(walPath, pinnedSec)
+      assert.ok(fs.existsSync(shmPath), 'Expected live SQLite -shm file in WAL mode')
+
+      const j3 = readOrcaJournalIndex([orcaDir], homeDir)
+      assert.equal(j3.antigravitySummaries?.get('wal-conv')?.title, 'WAL Title v2')
+      assert.deepEqual(
+        getAntigravitySummaryDbCacheStats(),
+        { entries: 1, hits: 1, misses: 2 },
+        'Changed -shm WalIndexHdr must invalidate cache even when db and -wal mtime/size are unchanged'
+      )
+
+      // Part B: Torn -shm header (copy 1 !== copy 2) -> returns freshly queried data WITHOUT writing to cache
+      writerDb.close()
+      writerDb = null
+      clearAntigravitySummaryDbCache()
+
+      const tornSlotDir = path.join(orcaDir, 'agy-sessions', 'torn-slot')
+      const tornDbPath = path.join(tornSlotDir, 'conversation_summaries.db')
+      writeSummaryDb(tornDbPath, [
+        { conversation_id: 'torn-conv', title: 'Torn Live Title', last_modified_time: new Date(now).toISOString() }
+      ])
+      const tornBytes = new Uint8Array(96)
+      tornBytes.fill(0x11, 0, 48)
+      tornBytes.fill(0x22, 48, 96)
+      fs.writeFileSync(`${tornDbPath}-shm`, Buffer.from(tornBytes) as unknown as string)
+
+      // Remove wal-slot so only torn-slot is scanned
+      fs.rmSync(walSlotDir, { recursive: true, force: true })
+
+      const jTorn = readOrcaJournalIndex([orcaDir], homeDir)
+      assert.equal(jTorn.antigravitySummaries?.get('torn-conv')?.title, 'Torn Live Title')
+      assert.deepEqual(
+        getAntigravitySummaryDbCacheStats(),
+        { entries: 0, hits: 0, misses: 1 },
+        'Torn -shm WalIndexHdr must return rows without populating cache'
+      )
+
+      // Once torn -shm is removed (or stabilized), next read populates cache and subsequent read hits
+      fs.rmSync(`${tornDbPath}-shm`, { force: true })
+      readOrcaJournalIndex([orcaDir], homeDir)
+      assert.deepEqual(getAntigravitySummaryDbCacheStats(), { entries: 1, hits: 0, misses: 2 })
+      readOrcaJournalIndex([orcaDir], homeDir)
+      assert.deepEqual(getAntigravitySummaryDbCacheStats(), { entries: 1, hits: 1, misses: 2 })
+    } finally {
+      try {
+        writerDb?.close()
+      } catch {
+        // Ignore close error
+      }
+      clearAntigravitySummaryDbCache()
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('applyAntigravityLines sanitizes agy-sessions and cross-drive sessions scratch paths and stays O(n) on hostile ReDoS input', () => {
     const state = createEmptySessionState(
       'bg-sanitize-1',
       'antigravity',
       '/Users/alice/Library/Application Support/orca/agy-sessions/367b3d96/brain/bg-sanitize-1/.system_generated/logs/transcript.jsonl'
     )
     const now = Date.UTC(2026, 11, 8, 3, 45, 0)
+    const hostileA = `${'/Users/a'.repeat(5000)}/x`
+    const hostileB = `${'/Users/a'.repeat(5000)}/agy-sessions/x`
+    const t0 = performance.now()
     applyAntigravityLines(state, [
       JSON.stringify({
         step_index: 5,
@@ -410,15 +604,35 @@ describe('P0: Orca 1.4.296 agy-sessions discovery, provenance, journal & label s
         content:
           'Tool is running as a background task with task id: ag-bg/cmd-3\n' +
           'Task Description: node /home/bob/.config/orca/agy-sessions/deadbeef/brain/bg-sanitize-1/scratch/worker.mjs'
+      }),
+      JSON.stringify({
+        step_index: 8,
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: new Date(now + 3000).toISOString(),
+        content: `Tool is running as a background task with task id: ag-bg/redos-1\nTask Description: ${hostileA}`
+      }),
+      JSON.stringify({
+        step_index: 9,
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: new Date(now + 4000).toISOString(),
+        content: `Tool is running as a background task with task id: ag-bg/redos-2\nTask Description: ${hostileB}`
       })
     ])
+    const elapsedMs = performance.now() - t0
 
     const t1 = state.activeBackgroundTasks?.get('ag-bg/cmd-1')
     const t2 = state.activeBackgroundTasks?.get('ag-bg/cmd-2')
     const t3 = state.activeBackgroundTasks?.get('ag-bg/cmd-3')
+    const tR1 = state.activeBackgroundTasks?.get('ag-bg/redos-1')
+    const tR2 = state.activeBackgroundTasks?.get('ag-bg/redos-2')
     assert.ok(t1, 'Expected background task ag-bg/cmd-1')
     assert.ok(t2, 'Expected background task ag-bg/cmd-2')
     assert.ok(t3, 'Expected background task ag-bg/cmd-3')
+    assert.ok(tR1 && tR1.label.length <= 160)
+    assert.ok(tR2 && tR2.label.length <= 160)
+    assert.ok(elapsedMs < 200, `Expected linear-time ReDoS-safe label formatting (<200ms), took ${elapsedMs.toFixed(1)}ms`)
     assert.equal(t1!.label, 'python3 "scratch/probe.py" --flag')
     assert.equal(t2!.label, 'bash scratch/check.sh')
     assert.equal(t3!.label, 'node scratch/worker.mjs')
@@ -618,5 +832,77 @@ describe('P1: historicalSessions.v7 UTF-8 byte cap strictly below Orca 256 KiB h
     assert.equal(writeCalls, 2)
     assert.equal(persister.getState().trippedPayloadHash, null)
     assert.equal(persister.getState().consecutiveFailures, 0)
+  })
+
+  test('createHistoricalCachePersister escalates backoff across changing payloads up to 30m, throttles repeated permanent logs, ignores lock-timeout as transient, and sanitizes C:/Users', async () => {
+    let clock = 3_000_000
+    let dirty = true
+    let version = 1
+    let currentErr = 'lock wait exceeds 5000ms at C:/Users/alice/AppData/Roaming/orca/storage.json'
+    const logs: string[] = []
+
+    const persister = createHistoricalCachePersister({
+      hasDirty: () => dirty,
+      consumeSnapshot: () => {
+        if (!dirty) return null
+        dirty = false
+        return { files: { [`/v${version}.jsonl`]: { sessionId: `v${version}`, turns: [] } } }
+      },
+      markDirty: () => {
+        dirty = true
+      },
+      writeStorage: async () => {
+        throw new Error(currentErr)
+      },
+      log: (msg) => logs.push(msg),
+      now: () => clock,
+      minIntervalMs: 30_000,
+      baseBackoffMs: 60_000,
+      maxBackoffMs: 30 * 60_000,
+      errorLogIntervalMs: 10 * 60_000
+    })
+
+    // Attempt 1: transient "lock wait exceeds 5000ms" must NOT trip permanent circuit breaker, and C:/Users/alice must be sanitized
+    assert.equal(await persister.flush(), false)
+    assert.equal(dirty, true, 'Transient lock-wait error must remain retryable')
+    assert.equal(persister.getState().trippedPayloadHash, null)
+    assert.equal(persister.getState().consecutiveFailures, 1)
+    assert.equal(persister.getState().identicalPayloadFailures, 1)
+    assert.equal(persister.getState().backoffUntilMs, clock + 60_000)
+    assert.equal(logs.length, 1)
+    assert.ok(!logs[0].includes('C:/Users/alice'), 'Forward-slash Windows home path must be sanitized')
+    assert.ok(logs[0].includes('<home>'))
+
+    // Attempts 2..6 with CHANGING payloadHash each time -> consecutiveFailures climbs & backoff reaches 30m cap!
+    const expectedBackoffsMs = [120_000, 240_000, 480_000, 960_000, 1_800_000]
+    for (let i = 0; i < expectedBackoffsMs.length; i++) {
+      version++
+      clock = persister.getState().backoffUntilMs
+      assert.equal(await persister.flush(), false)
+      assert.equal(persister.getState().consecutiveFailures, i + 2)
+      assert.equal(persister.getState().identicalPayloadFailures, 1)
+      assert.equal(persister.getState().backoffUntilMs, clock + expectedBackoffsMs[i])
+      assert.equal(persister.getState().trippedPayloadHash, null)
+    }
+
+    // Logs must be throttled by 10m window across those 6 attempts (only 1 at t=0, 1 after >=10m, 1 after next >=10m)
+    assert.ok(logs.length <= 3, `Expected <=3 rate-limited logs across 30m escalation, got ${logs.length}`)
+
+    // Now switch to permanent error with changing payloads inside 10m -> logs once on error change, then throttled!
+    const logsBeforePerm = logs.length
+    currentErr = 'storage exceeds 5242880 bytes'
+    version++
+    clock = persister.getState().backoffUntilMs
+    dirty = true
+    assert.equal(await persister.flush(), false)
+    assert.ok(persister.getState().trippedPayloadHash !== null)
+    assert.equal(logs.length, logsBeforePerm + 1, 'First permanent error logs once')
+
+    // Second different payload hitting the SAME permanent error within 10m (via force) must be log-throttled
+    version++
+    clock += 60_000
+    dirty = true
+    assert.equal(await persister.flush(true), false)
+    assert.equal(logs.length, logsBeforePerm + 1, 'Repeated identical permanent error within 10m must be throttled')
   })
 })
