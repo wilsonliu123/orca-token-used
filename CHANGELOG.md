@@ -2,6 +2,19 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.2.15] - 2026-12-08
+
+### Fixed
+
+- **Orca `1.4.296` `agy-sessions` & cross-drive fallback discovery**: Extended Antigravity transcript discovery in `src/journal.ts` to scan `<Orca data>/agy-sessions/*` and cross-drive fallback `sessions/*` slots (`~/.gemini/antigravity-cli/sessions/*`, `<Orca data>/antigravity-chat/antigravity-cli/sessions/*`, and `<Orca data>/antigravity-accounts/*/antigravity-cli/sessions/*`), and classified both layouts as `orca-managed` in `src/scanner.ts` so active Antigravity sessions and totals are tracked accurately (#33).
+- **SQLite WAL `-shm` invalidation & anti-thrashing summary DB cache**: Cached `conversation_summaries.db` reads in `src/journal.ts` using DB, `-wal`, and `-shm` header change detection with adaptive anti-thrashing limits (`256` base / `2048` hard cap) to avoid redundant SQLite re-reads across many `agy-sessions` slots (#33).
+- **`historicalSessions.v7` 256 KiB storage cap, backoff & circuit breaker**: Lowered `MAX_HISTORICAL_CACHE_BYTES` from `920 KiB` to `240 KiB` (`16 KiB` headroom below Orca's `262,144`-byte `orca.storage.set` ceiling) with deterministic payload trimming (`enforceHistoricalCacheByteLimit`), and added `createHistoricalCachePersister` in `src/worker.ts` with split consecutive/identical failure counters, exponential backoff (`60s`–`30m`), per-payload-hash circuit breaking, and rate-limited sanitized diagnostics to eliminate 30s infinite retry loops (#33).
+- **ReDoS-hardened background task scratch-path sanitization**: Bounded raw background task labels to `4096` characters and hardened `agy-sessions` and `antigravity-cli` scratch-path redaction patterns in `src/parsers.ts` (#33).
+
+### Notes
+
+- **Rollback note**: Rolling back from `v0.2.15` to `v0.2.14` will again miss Orca `>=1.4.296` `agy-sessions` Antigravity transcripts and re-trigger `historicalSessions.v7` `value exceeds 262144 bytes` storage write failures.
+
 ## [0.2.14] - 2026-12-07
 
 ### Added
