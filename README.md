@@ -26,7 +26,7 @@ The plugin uses Orca's `trusted-worker` profile. Orca will show the requested ac
 - Orca agent and terminal titles from the host API, with decoupled Live card interactions: clicking a card opens its I/O detail view, while a dedicated `↗` button focuses the linked terminal.
 - Current model labels and provider-aware USD estimates, with one-click pricing sync in the footer.
 - 5-hour and weekly (7-day) quota gauges across Codex, Antigravity (Gemini and Claude/GPT model pools, or a `Local only` card with 5h/7d sparkbars, 7d model mix breakdown, and cache hit rate charts when official pools are unavailable), and Claude, paired with local rolling 5h/7d token and USD usage.
-- Instant in-memory snapshot rendering on sidebar open (with non-blocking background staleness/focus refresh and full-scan manual Refresh), backed by memoized model pricing, a non-blocking two-phase background startup scan with time-sliced `.jsonl` reading, and a budgeted history cache (up to 2,500 files within `<1 MiB` of plugin storage, plus helper/0-turn skip markers) so large transcript histories load without stalling activation or live telemetry.
+- Instant in-memory snapshot rendering on sidebar open (with non-blocking background staleness/focus refresh and full-scan manual Refresh), backed by memoized model pricing, a non-blocking two-phase background startup scan with time-sliced `.jsonl` reading, and a budgeted history cache (kept within Orca's 256 KiB single-key plugin storage limit via a 240 KiB cap, exponential backoff, circuit breaker, and helper/0-turn skip markers) so large transcript histories load without stalling activation or live telemetry.
 - Status-bar summary with quota waterlines in the tooltip, a compact quota badge appended when `quotaAlertPercent` triggers, and unified warning/danger severity thresholds synced across the status bar and Quotas dashboard gauges (plus configurable daily spend warnings).
 - Online pricing refresh from OpenRouter and models.dev, with offline built-in rates.
 - Localized panel UI in Traditional Chinese, Simplified Chinese, English, Japanese, Korean, and Czech.
@@ -68,7 +68,7 @@ Depending on which agents are installed, the paths include:
 - Claude Code: `~/.claude/projects/**/*.jsonl` and `~/.claude/settings.json`.
 - Codex: `~/.codex/sessions/**/*.jsonl` and `~/.codex/config.toml`.
 - Gemini CLI: `~/.gemini/tmp/**/chats/session-*.json` and `~/.gemini/settings.json`.
-- Antigravity: `~/.gemini/antigravity*/brain/**`, `<Orca data>/antigravity-chat/**`, and `<Orca data>/antigravity-accounts/*/**`.
+- Antigravity: `~/.gemini/antigravity*/brain/**`, `~/.gemini/antigravity-cli/sessions/*/brain/**`, `<Orca data>/agy-sessions/*/brain/**`, `<Orca data>/antigravity-chat/**`, and `<Orca data>/antigravity-accounts/*/**`.
 - Orca-managed Codex homes under `<Orca data>/codex-runtime-home/` and
   `<Orca data>/codex-accounts/`, for their Codex transcripts and model settings.
 
