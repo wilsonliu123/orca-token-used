@@ -6277,7 +6277,7 @@ try {
     }
   })
 
-  test('historical cache compacts >7d files cleanly under 1 MiB, invalidates modified skip markers, and never caches mid-slice incomplete files', async () => {
+  test('historical cache compacts >7d files cleanly under Orca 256 KiB limit, invalidates modified skip markers, and never caches mid-slice incomplete files', async () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-issue16-cache-edge-'))
     const claudeProj = path.join(tmpHome, '.claude', 'projects', 'p')
     fs.mkdirSync(claudeProj, { recursive: true })
@@ -6381,7 +6381,8 @@ try {
       assert.equal(grown?.turnsByKey.size, 1)
       assert.equal(grown?.turnsByKey.get('grown-1')?.total, 375)
 
-      // 3) 2,500-file historical cache payload size stays strictly under 1 MiB (< 950 KB)
+      // 3) 2,500-file historical cache payload stays strictly under Orca's 256 KiB single-key limit (<= 240 KiB)
+      // while preserving the newest archived files first.
       const bulkFiles: Record<string, import('./scanner').CachedFileSummary> = {}
       for (let i = 0; i < 2500; i++) {
         const ageDays = 9 + (i % 50)
@@ -6426,8 +6427,14 @@ try {
       assert.ok(bulkOut)
       const bulkCount = Object.keys(bulkOut.files).length
       const bulkBytes = Buffer.byteLength(JSON.stringify(bulkOut), 'utf8')
-      assert.equal(bulkCount, 2500, `Expected all 2500 archived files cached, got ${bulkCount}`)
-      assert.ok(bulkBytes < 950 * 1024, `Bulk historical cache must stay <950 KiB, got ${bulkBytes} bytes`)
+      assert.ok(
+        bulkCount >= 500 && bulkCount <= 2500,
+        `Expected >=500 newest archived files cached under 240 KiB cap, got ${bulkCount}`
+      )
+      assert.ok(
+        bulkBytes < 262_144,
+        `Bulk historical cache must stay strictly <256 KiB (Orca single-key limit), got ${bulkBytes} bytes`
+      )
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true })
     }

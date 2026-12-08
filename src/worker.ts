@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import path from 'node:path'
 import type { HostResult } from 'orca/host'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
@@ -548,6 +549,160 @@ export function setQuotaEngineOptionsForTests(options: QuotaEngineOptionsForTest
 
 let activeCleanup: (() => Promise<void>) | null = null
 
+export const HISTORICAL_PERSIST_MIN_INTERVAL_MS = 30_000
+export const HISTORICAL_PERSIST_BASE_BACKOFF_MS = 60_000
+export const HISTORICAL_PERSIST_MAX_BACKOFF_MS = 30 * 60_000
+export const HISTORICAL_PERSIST_MAX_IDENTICAL_FAILURES = 3
+export const HISTORICAL_PERSIST_ERROR_LOG_INTERVAL_MS = 10 * 60_000
+
+const PERMANENT_STORAGE_ERROR_RE = /exceeds|too large|not json-serializable|key limit|storage limit/i
+
+function sanitizeStorageErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err)
+  const cleaned = raw
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/(?:\/Users\/[^/\s]+|\/home\/[^/\s]+|[A-Za-z]:\\Users\\[^\\\s]+)/g, '<home>')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return 'unknown storage error'
+  return cleaned.length > 200 ? `${cleaned.slice(0, 199)}…` : cleaned
+}
+
+export interface HistoricalCachePersisterOptions {
+  hasDirty: () => boolean
+  consumeSnapshot: (now: number) => unknown | null
+  markDirty: () => void
+  writeStorage: (value: unknown) => Promise<void>
+  cleanupLegacy?: () => void
+  log: (message: string) => void
+  now?: () => number
+  minIntervalMs?: number
+  baseBackoffMs?: number
+  maxBackoffMs?: number
+  maxIdenticalFailures?: number
+  errorLogIntervalMs?: number
+}
+
+export interface HistoricalCachePersisterState {
+  consecutiveFailures: number
+  backoffUntilMs: number
+  trippedPayloadHash: string | null
+  lastPersistAttemptMs: number
+}
+
+/**
+ * Coordinates `historicalSessions.v7` writes with exponential backoff, per-payload-hash
+ * circuit breaking (eliminating 30s infinite retry loops on host limit / persistent errors),
+ * and rate-limited sanitized diagnostics.
+ */
+export function createHistoricalCachePersister(options: HistoricalCachePersisterOptions): {
+  flush: (force?: boolean) => Promise<boolean>
+  getState: () => HistoricalCachePersisterState
+} {
+  const getNow = options.now ?? (() => Date.now())
+  const minIntervalMs = options.minIntervalMs ?? HISTORICAL_PERSIST_MIN_INTERVAL_MS
+  const baseBackoffMs = options.baseBackoffMs ?? HISTORICAL_PERSIST_BASE_BACKOFF_MS
+  const maxBackoffMs = options.maxBackoffMs ?? HISTORICAL_PERSIST_MAX_BACKOFF_MS
+  const maxIdenticalFailures =
+    options.maxIdenticalFailures ?? HISTORICAL_PERSIST_MAX_IDENTICAL_FAILURES
+  const errorLogIntervalMs =
+    options.errorLogIntervalMs ?? HISTORICAL_PERSIST_ERROR_LOG_INTERVAL_MS
+
+  let lastPersistAttemptMs = 0
+  let consecutiveFailures = 0
+  let backoffUntilMs = 0
+  let lastFailedHash: string | null = null
+  let trippedPayloadHash: string | null = null
+  let lastLoggedErrorMsg: string | null = null
+  let lastLoggedErrorMs = 0
+  let cleanedLegacy = false
+
+  return {
+    getState: () => ({
+      consecutiveFailures,
+      backoffUntilMs,
+      trippedPayloadHash,
+      lastPersistAttemptMs
+    }),
+    flush: async (force = false): Promise<boolean> => {
+      const now = getNow()
+      if (!force) {
+        if (now < backoffUntilMs) return false
+        if (lastPersistAttemptMs > 0 && now - lastPersistAttemptMs < minIntervalMs) return false
+      }
+      if (!options.hasDirty()) return false
+      const payload = options.consumeSnapshot(now)
+      if (!payload) return false
+
+      const serialized = JSON.stringify(payload)
+      const payloadBytes = Buffer.byteLength(serialized, 'utf8')
+      const payloadHash = crypto
+        .createHash('sha256')
+        .update(serialized)
+        .digest('hex')
+        .slice(0, 16)
+
+      // Identical payload already tripped the circuit breaker: stay silent until scanner has new content.
+      if (trippedPayloadHash !== null && payloadHash === trippedPayloadHash) {
+        return false
+      }
+
+      lastPersistAttemptMs = now
+      try {
+        await options.writeStorage(payload)
+        consecutiveFailures = 0
+        backoffUntilMs = 0
+        lastFailedHash = null
+        trippedPayloadHash = null
+        lastLoggedErrorMsg = null
+        if (!cleanedLegacy) {
+          cleanedLegacy = true
+          options.cleanupLegacy?.()
+        }
+        return true
+      } catch (err) {
+        const errMsg = sanitizeStorageErrorMessage(err)
+        const samePayload = lastFailedHash === payloadHash
+        consecutiveFailures = samePayload ? consecutiveFailures + 1 : 1
+        lastFailedHash = payloadHash
+
+        const isPermanent =
+          PERMANENT_STORAGE_ERROR_RE.test(errMsg) || consecutiveFailures >= maxIdenticalFailures
+        const backoffMs = Math.min(
+          maxBackoffMs,
+          baseBackoffMs * 2 ** Math.min(10, Math.max(0, consecutiveFailures - 1))
+        )
+        backoffUntilMs = now + backoffMs
+
+        if (isPermanent) {
+          trippedPayloadHash = payloadHash
+          // Do NOT call markDirty(): wait until scanner records genuinely new changes.
+        } else {
+          trippedPayloadHash = null
+          options.markDirty()
+        }
+
+        const shouldLog =
+          consecutiveFailures === 1 ||
+          isPermanent ||
+          errMsg !== lastLoggedErrorMsg ||
+          now - lastLoggedErrorMs >= errorLogIntervalMs
+        if (shouldLog) {
+          lastLoggedErrorMsg = errMsg
+          lastLoggedErrorMs = now
+          const nextAction = isPermanent
+            ? 'circuit open until data changes'
+            : `retry in ${Math.round(backoffMs / 1000)}s`
+          options.log(
+            `${HISTORICAL_CACHE_STORAGE_KEY} persist failed (${payloadBytes}B, attempt ${consecutiveFailures}, ${nextAction}): ${errMsg}`
+          )
+        }
+        return false
+      }
+    }
+  }
+}
+
 export function createConcurrencyLimiter(maxConcurrency: number): <T>(
   fn: () => Promise<T>,
   priority?: number
@@ -636,7 +791,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let refreshInFlight: Promise<DashboardSnapshot> | null = null
   let latestSnapshot: DashboardSnapshot | null = null
   let lastScannedSessions: SessionTranscriptState[] = []
-  let lastHistPersistMs = 0
   let currentLocale = 'zh-TW'
   let activePanelTab: ViewTab = 'live'
   let activePanelScope: ScopeMode = 'all'
@@ -1170,31 +1324,30 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   let histPersistChain: Promise<void> = Promise.resolve()
-  let cleanedLegacyHistCache = false
+  const histPersister = createHistoricalCachePersister({
+    hasDirty: () => scanner.hasDirtyHistoricalCache(),
+    consumeSnapshot: (now) => scanner.consumeHistoricalCacheSnapshot(now),
+    markDirty: () => scanner.markHistoricalCacheDirty(),
+    writeStorage: async (payload) => {
+      await orca.storage.set(
+        HISTORICAL_CACHE_STORAGE_KEY,
+        payload as import('orca/worker').JsonValue
+      )
+    },
+    cleanupLegacy: () => {
+      void orca.storage.delete(LEGACY_HISTORICAL_CACHE_STORAGE_KEY).catch(() => {
+        // Ignore missing legacy v6 cache key or transient delete failure
+      })
+    },
+    log: (msg) => {
+      if (!stopped) orca.log(msg)
+    }
+  })
   function flushHistoricalCache(force = false, allowWhenStopped = false): Promise<void> {
     const write = histPersistChain.then(async () => {
       if (stopped && !allowWhenStopped) return
-      const now = Date.now()
-      if (!force && (phase2Running || now - lastHistPersistMs < 30_000)) return
-      if (!scanner.hasDirtyHistoricalCache()) return
-      const dirtyHist = scanner.consumeHistoricalCacheSnapshot(now)
-      if (!dirtyHist) return
-      lastHistPersistMs = now
-      try {
-        await orca.storage.set(
-          HISTORICAL_CACHE_STORAGE_KEY,
-          dirtyHist as unknown as import('orca/worker').JsonValue
-        )
-        if (!cleanedLegacyHistCache) {
-          cleanedLegacyHistCache = true
-          void orca.storage.delete(LEGACY_HISTORICAL_CACHE_STORAGE_KEY).catch(() => {
-            // Ignore missing legacy v6 cache key or transient delete failure
-          })
-        }
-      } catch {
-        // Preserve dirty state so a transient storage write failure retries on the next flush
-        scanner.markHistoricalCacheDirty()
-      }
+      if (!force && phase2Running) return
+      await histPersister.flush(force)
     })
     histPersistChain = write
     return write

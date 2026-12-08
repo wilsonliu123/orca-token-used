@@ -1012,10 +1012,15 @@ function formatBackgroundTaskLabel(
   ) {
     label = label.slice(1, -1).trim()
   }
-  label = label.replace(
-    /(?:\/Users\/[^/\s]+|\/home\/[^/\s]+)\/\.gemini\/antigravity-cli\/brain\/[^/\s]+\/scratch\//g,
-    'scratch/'
-  )
+  label = label
+    .replace(
+      /(?:\/Users\/[^/\s"'`]+(?:\/Library\/Application Support)?|\/home\/[^/\s"'`]+|[A-Za-z]:[\\/]Users[\\/][^\\/\s"'`]+(?:[\\/]AppData[\\/](?:Roaming|Local))?)(?:[\\/][^\\/\s"'`]+)*[\\/]agy-sessions[\\/][^\\/\s"'`]+[\\/]brain[\\/][^\\/\s"'`]+[\\/]scratch[\\/]/g,
+      'scratch/'
+    )
+    .replace(
+      /(?:\/Users\/[^/\s"'`]+|\/home\/[^/\s"'`]+|[A-Za-z]:[\\/]Users[\\/][^\\/\s"'`]+)[\\/]\.gemini[\\/]antigravity-cli[\\/](?:sessions[\\/][^\\/\s"'`]+[\\/])?brain[\\/][^\\/\s"'`]+[\\/]scratch[\\/]/g,
+      'scratch/'
+    )
   if (!label) {
     const slashIdx = fallbackTaskId.lastIndexOf('/')
     label = slashIdx >= 0 ? fallbackTaskId.slice(slashIdx + 1) : fallbackTaskId
