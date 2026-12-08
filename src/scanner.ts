@@ -45,10 +45,13 @@ export const LEGACY_HISTORICAL_CACHE_STORAGE_KEY = 'historicalSessions.v6'
 const MAX_HISTORICAL_CACHE_FILES = 2500
 const MAX_HISTORICAL_SKIP_FILES = 3000
 const MAX_OBSERVED_ORCA_KEYS = 500
-const MAX_OBSERVED_ORCA_BYTES = 32 * 1024
-export const MAX_HISTORICAL_CACHE_BYTES = 920 * 1024
-const RECENT_FULL_DETAIL_BUDGET_BYTES = 320 * 1024
-const MAX_SINGLE_FULL_ENTRY_BYTES = 64 * 1024
+const MAX_OBSERVED_ORCA_BYTES = 16 * 1024
+/** Orca host enforces a 256 KiB (262,144-byte) UTF-8 JSON limit per `orca.storage.set` value. */
+export const ORCA_STORAGE_VALUE_MAX_BYTES = 262_144
+/** Keep historicalSessions.v7 safely below Orca's 256 KiB single-key UTF-8 limit (16 KiB headroom). */
+export const MAX_HISTORICAL_CACHE_BYTES = 240 * 1024
+const RECENT_FULL_DETAIL_BUDGET_BYTES = 96 * 1024
+const MAX_SINGLE_FULL_ENTRY_BYTES = 24 * 1024
 const FULL_TURN_RETENTION_DAYS = 7
 const FULL_TITLE_ARCHIVE_COUNT = 120
 const DEFAULT_YIELD_BUDGET_MS = 20
@@ -228,7 +231,9 @@ export function inferSourceDirKind(
     }
     if (
       normFileLower.includes('/antigravity-chat/') ||
-      normFileLower.includes('/antigravity-accounts/')
+      normFileLower.includes('/antigravity-accounts/') ||
+      /\/agy-sessions\/[^/]+\/brain(?:\/|$)/.test(normFileLower) ||
+      /\/antigravity-cli\/sessions\/[^/]+\/brain(?:\/|$)/.test(normFileLower)
     ) {
       return 'orca-managed'
     }
@@ -316,6 +321,41 @@ function hasExplicitExternalOriginSignal(st: SessionTranscriptState): boolean {
 
 function jsonUtf8Bytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), 'utf8')
+}
+
+function enforceHistoricalCacheByteLimit(
+  payload: HistoricalCachePayload,
+  maxBytes: number
+): void {
+  if (jsonUtf8Bytes(payload) <= maxBytes) return
+  // 1. Trim oldest skipped markers first (they are inserted newest-first)
+  if (payload.skipped) {
+    const skipKeys = Object.keys(payload.skipped)
+    while (skipKeys.length > 0 && jsonUtf8Bytes(payload) > maxBytes) {
+      const oldest = skipKeys.pop()!
+      delete payload.skipped[oldest]
+    }
+    if (Object.keys(payload.skipped).length === 0) {
+      delete payload.skipped
+    }
+  }
+  // 2. Trim oldest archived files next (inserted newest-first)
+  if (jsonUtf8Bytes(payload) > maxBytes) {
+    const fileKeys = Object.keys(payload.files)
+    while (fileKeys.length > 0 && jsonUtf8Bytes(payload) > maxBytes) {
+      const oldest = fileKeys.pop()!
+      delete payload.files[oldest]
+    }
+  }
+  // 3. Last resort: trim oldest observedOrca entries
+  if (payload.observedOrca && jsonUtf8Bytes(payload) > maxBytes) {
+    while (payload.observedOrca.length > 0 && jsonUtf8Bytes(payload) > maxBytes) {
+      payload.observedOrca.pop()
+    }
+    if (payload.observedOrca.length === 0) {
+      delete payload.observedOrca
+    }
+  }
 }
 
 function compactTurnForCache(
@@ -1320,8 +1360,8 @@ export class TranscriptScanner {
     let addedFiles = 0
     let nonSubagentMetaCount = 0
 
-    // Reserve `observedOrca` FIRST (newest-first, bounded to <=32 KiB) so today's terminal observations
-    // are never starved by historical files or skip markers under the 920 KiB total cache cap.
+    // Reserve `observedOrca` FIRST (newest-first, bounded to <=16 KiB) so today's terminal observations
+    // are never starved by historical files or skip markers under the 240 KiB single-key cap.
     let reservedObservedList: string[] = []
     if (this.observedOrcaSessionKeys.size > 0) {
       const obsWrapperBytes = 18 // ,"observedOrca":[]
@@ -1374,7 +1414,7 @@ export class TranscriptScanner {
         } else {
           // Downgrade oversized <=7d entry using 30-minute slot compaction (preserving window5h,
           // activity5h, window7d boundaries, and exact turnCount via `n`) so one huge session
-          // never blows the 1 MiB storage cap or starves >7d archives.
+          // never blows Orca's 256 KiB per-key storage cap or starves >7d archives.
           summary = buildCachedFileSummary(
             filePath,
             st,
@@ -1458,6 +1498,9 @@ export class TranscriptScanner {
         outPayload.observedOrca = dedupedObserved
       }
     }
+
+    // Final hard UTF-8 byte guard: guarantee serialized value is strictly <= MAX_HISTORICAL_CACHE_BYTES (< 256 KiB).
+    enforceHistoricalCacheByteLimit(outPayload, MAX_HISTORICAL_CACHE_BYTES)
 
     return outPayload
   }
@@ -2083,21 +2126,36 @@ export class TranscriptScanner {
     }
 
     const agOn = !this.disabledAgents.has('antigravity')
+    const pushAgSessionSlotBrains = (sessionsRoot: string): void => {
+      for (const slot of safeReaddir(sessionsRoot)) {
+        if (slot.isDirectory()) {
+          rawAgBrainDirs.push(path.join(sessionsRoot, slot.name, 'brain'))
+        }
+      }
+    }
     const rawAgBrainDirs: string[] = agOn
       ? [
           path.join(this.homeDir, '.gemini', 'antigravity', 'brain'),
           path.join(this.homeDir, '.gemini', 'antigravity-cli', 'brain')
         ]
       : []
+    if (agOn) {
+      // Cross-drive fallback slots (`<antigravity-cli>/sessions/<hash>/brain`) created by Orca >=1.4.296
+      pushAgSessionSlotBrains(path.join(this.homeDir, '.gemini', 'antigravity-cli', 'sessions'))
+    }
     for (const orcaDir of agOn ? this.orcaAppDirs : []) {
+      // Orca >=1.4.296 per-session isolated Antigravity directories (`<orcaDir>/agy-sessions/<hash>/brain`)
+      pushAgSessionSlotBrains(path.join(orcaDir, 'agy-sessions'))
       rawAgBrainDirs.push(path.join(orcaDir, 'antigravity-chat', 'antigravity-acp', 'brain'))
       rawAgBrainDirs.push(path.join(orcaDir, 'antigravity-chat', 'antigravity-cli', 'brain'))
+      pushAgSessionSlotBrains(path.join(orcaDir, 'antigravity-chat', 'antigravity-cli', 'sessions'))
       const agAccs = path.join(orcaDir, 'antigravity-accounts')
       for (const ent of safeReaddir(agAccs)) {
         if (ent.isDirectory()) {
           rawAgBrainDirs.push(path.join(agAccs, ent.name, 'brain'))
           rawAgBrainDirs.push(path.join(agAccs, ent.name, 'antigravity-acp', 'brain'))
           rawAgBrainDirs.push(path.join(agAccs, ent.name, 'antigravity-cli', 'brain'))
+          pushAgSessionSlotBrains(path.join(agAccs, ent.name, 'antigravity-cli', 'sessions'))
         }
       }
     }

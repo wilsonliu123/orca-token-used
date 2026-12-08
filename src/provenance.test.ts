@@ -1536,7 +1536,10 @@ describe('Usage Source Provenance Attribution (Option 2)', () => {
       const persisted = scanner1.consumeHistoricalCacheSnapshot(now)
       assert.ok(persisted)
       const totalBytes = Buffer.byteLength(JSON.stringify(persisted), 'utf8')
-      assert.ok(totalBytes <= MAX_HISTORICAL_CACHE_BYTES, `Expected <= 920 KiB, got ${totalBytes}`)
+      assert.ok(
+        totalBytes <= MAX_HISTORICAL_CACHE_BYTES,
+        `Expected <= ${MAX_HISTORICAL_CACHE_BYTES} bytes, got ${totalBytes}`
+      )
       assert.ok(persisted.observedOrca, 'observedOrca must not be starved by archived files')
       // Newest-first ordering preserved and today's keys were NOT evicted by 550 archived files!
       assert.equal(persisted.observedOrca![0], 'claude:today-brand-new')
