@@ -1,19 +1,20 @@
 import { runOrcaJson } from './orca-cli'
 import type { SessionTranscriptState } from './parsers'
 import type { PricingEngine } from './pricing'
-import type {
-  LocalActivityBucket,
-  LocalDailyBucket,
-  LocalModelMixEntry,
-  LocalQuotaUsageWindow,
-  QuotaAccountSummary,
-  QuotaPool,
-  QuotaProviderKind,
-  QuotaProviderSnapshot,
-  QuotaProviderStatus,
-  QuotaResetCredits,
-  QuotasSnapshot,
-  QuotaWindow
+import {
+  applyCostAvailabilityFlags,
+  type LocalActivityBucket,
+  type LocalDailyBucket,
+  type LocalModelMixEntry,
+  type LocalQuotaUsageWindow,
+  type QuotaAccountSummary,
+  type QuotaPool,
+  type QuotaProviderKind,
+  type QuotaProviderSnapshot,
+  type QuotaProviderStatus,
+  type QuotaResetCredits,
+  type QuotasSnapshot,
+  type QuotaWindow
 } from './protocol'
 
 type LocalUsageByProvider = {
@@ -674,12 +675,29 @@ export function computeLocalRollingUsage(
 
   const dailyBucketMaps = new Map<QuotaProviderKind, Map<string, LocalDailyBucket>>()
   const modelTokens = new Map<QuotaProviderKind, Map<string, number>>()
+  const costFlagsByProvider = new Map<
+    QuotaProviderKind,
+    {
+      window5h: { hasPriced: boolean; hasUnpriced: boolean }
+      window7d: { hasPriced: boolean; hasUnpriced: boolean }
+      activity5h: Array<{ hasPriced: boolean; hasUnpriced: boolean }>
+      daily7d: Map<string, { hasPriced: boolean; hasUnpriced: boolean }>
+    }
+  >()
   for (const provider of QUOTA_PROVIDERS) {
     dailyBucketMaps.set(
       provider,
       new Map(out[provider].daily7d.map((bucket) => [bucket.dayKey, bucket]))
     )
     modelTokens.set(provider, new Map())
+    costFlagsByProvider.set(provider, {
+      window5h: { hasPriced: false, hasUnpriced: false },
+      window7d: { hasPriced: false, hasUnpriced: false },
+      activity5h: out[provider].activity5h.map(() => ({ hasPriced: false, hasUnpriced: false })),
+      daily7d: new Map(
+        out[provider].daily7d.map((bucket) => [bucket.dayKey, { hasPriced: false, hasUnpriced: false }])
+      )
+    })
   }
 
   // Match aggregator deduplication so archived/multi-home copies never double-count.
@@ -713,6 +731,7 @@ export function computeLocalRollingUsage(
     const target = out[provider]
     const providerDailyMap = dailyBucketMaps.get(provider)!
     const providerModels = modelTokens.get(provider)!
+    const providerFlags = costFlagsByProvider.get(provider)!
     let seen5h = false
     let seen7d = false
 
@@ -720,7 +739,7 @@ export function computeLocalRollingUsage(
       if (t.timestampMs < earliestMs) continue
       const turnWeight = t.turnCount && t.turnCount > 0 ? t.turnCount : 1
 
-      const turnCost = pricing.computeCostUsd(
+      const turnEst = pricing.estimateCost(
         st.agent,
         t.model || st.latestModel,
         {
@@ -732,8 +751,16 @@ export function computeLocalRollingUsage(
         },
         t.explicitCostUsd
       )
+      const turnCost = turnEst.costUsd
+      const recordCostFlag = (slot: { hasPriced: boolean; hasUnpriced: boolean }) => {
+        if (turnEst.costUnavailable) slot.hasUnpriced = true
+        else if (t.total > 0) slot.hasPriced = true
+      }
 
-      const addToWindow = (win: LocalQuotaUsageWindow) => {
+      const addToWindow = (
+        win: LocalQuotaUsageWindow,
+        slot: { hasPriced: boolean; hasUnpriced: boolean }
+      ) => {
         win.inputTokens += t.input
         win.outputTokens += t.output
         win.reasoningTokens += t.reasoning
@@ -742,17 +769,20 @@ export function computeLocalRollingUsage(
         win.totalTokens += t.total
         win.costUsd += turnCost
         win.turnCount += turnWeight
+        recordCostFlag(slot)
       }
 
-      const dailyBucket = providerDailyMap.get(formatLocalDayKey(new Date(t.timestampMs)))
+      const dayKey = formatLocalDayKey(new Date(t.timestampMs))
+      const dailyBucket = providerDailyMap.get(dayKey)
       if (dailyBucket) {
         dailyBucket.totalTokens += t.total
         dailyBucket.costUsd += turnCost
         dailyBucket.turnCount += turnWeight
+        recordCostFlag(providerFlags.daily7d.get(dayKey)!)
       }
 
       if (t.timestampMs >= cutoff7d) {
-        addToWindow(target.window7d)
+        addToWindow(target.window7d, providerFlags.window7d)
         seen7d = true
         if (t.total > 0) {
           const model = (t.model || st.latestModel || 'unknown').trim() || 'unknown'
@@ -761,7 +791,7 @@ export function computeLocalRollingUsage(
       }
 
       if (t.timestampMs >= cutoff5h) {
-        addToWindow(target.window5h)
+        addToWindow(target.window5h, providerFlags.window5h)
         seen5h = true
         if (t.timestampMs <= now) {
           const rawIdx = Math.floor((t.timestampMs - cutoff5h) / THIRTY_MINUTES_MS)
@@ -770,6 +800,7 @@ export function computeLocalRollingUsage(
           bucket.totalTokens += t.total
           bucket.costUsd += turnCost
           bucket.turnCount += turnWeight
+          recordCostFlag(providerFlags.activity5h[activityIndex])
         }
       }
     }
@@ -780,10 +811,21 @@ export function computeLocalRollingUsage(
 
   for (const provider of QUOTA_PROVIDERS) {
     const entry = out[provider]
+    const providerFlags = costFlagsByProvider.get(provider)!
     entry.window5h.costUsd = +entry.window5h.costUsd.toFixed(6)
+    applyCostAvailabilityFlags(entry.window5h, providerFlags.window5h.hasPriced, providerFlags.window5h.hasUnpriced)
     entry.window7d.costUsd = +entry.window7d.costUsd.toFixed(6)
-    for (const bucket of entry.activity5h) bucket.costUsd = +bucket.costUsd.toFixed(6)
-    for (const bucket of entry.daily7d) bucket.costUsd = +bucket.costUsd.toFixed(6)
+    applyCostAvailabilityFlags(entry.window7d, providerFlags.window7d.hasPriced, providerFlags.window7d.hasUnpriced)
+    for (let i = 0; i < entry.activity5h.length; i++) {
+      const bucket = entry.activity5h[i]
+      bucket.costUsd = +bucket.costUsd.toFixed(6)
+      applyCostAvailabilityFlags(bucket, providerFlags.activity5h[i].hasPriced, providerFlags.activity5h[i].hasUnpriced)
+    }
+    for (const bucket of entry.daily7d) {
+      bucket.costUsd = +bucket.costUsd.toFixed(6)
+      const f = providerFlags.daily7d.get(bucket.dayKey)!
+      applyCostAvailabilityFlags(bucket, f.hasPriced, f.hasUnpriced)
+    }
 
     const models = [...modelTokens.get(provider)!.entries()]
       .filter(([, tokens]) => tokens > 0)

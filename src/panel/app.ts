@@ -17,7 +17,10 @@ import {
   classifyQuotaSeverity,
   type DashboardSnapshot,
   type LiveAgentCard,
+  type LocalActivityBucket,
+  type LocalDailyBucket,
   type LocalQuotaUsageWindow,
+  mergeCostAvailabilityState,
   type PeriodSummary,
   type ProvenanceBucket,
   type ProvenanceClient,
@@ -40,6 +43,8 @@ import {
   type WorktreeSessionItem
 } from '../protocol'
 import {
+  type CostDisplayInput,
+  formatCostDisplay,
   formatCountdown,
   formatDurationSpan,
   formatElapsedDuration,
@@ -47,7 +52,7 @@ import {
   formatRelativeTime,
   formatScaleTokPerSec,
   formatTokens,
-  formatUsd,
+  getCostDisplayTooltip,
   getMessages,
   type UiMessages
 } from './i18n'
@@ -112,6 +117,34 @@ export function escapeHtml(value: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;')
+}
+
+function renderCostPillHtml(
+  cost: CostDisplayInput,
+  msg: UiMessages,
+  extraAttrs = ''
+): string {
+  const text = formatCostDisplay(cost)
+  const tip = getCostDisplayTooltip(cost, msg)
+  const cls = cost.costUnavailable ? 'tp-cost-pill tp-cost-unavailable' : 'tp-cost-pill'
+  const titleAttr = tip ? ` title="${escapeHtml(tip)}"` : ''
+  return `<span class="${cls}"${extraAttrs}${titleAttr}>${text}</span>`
+}
+
+function renderCostKpiHtml(cost: CostDisplayInput, msg: UiMessages): string {
+  const text = formatCostDisplay(cost)
+  const tip = getCostDisplayTooltip(cost, msg)
+  const cls = cost.costUnavailable ? 'tp-kpi-value tp-kpi-cost tp-cost-unavailable' : 'tp-kpi-value tp-kpi-cost'
+  const titleAttr = tip ? ` title="${escapeHtml(tip)}"` : ''
+  return `<div class="${cls}"${titleAttr}>${text}</div>`
+}
+
+function renderCostInlineHtml(cost: CostDisplayInput, msg: UiMessages): string {
+  const text = formatCostDisplay(cost)
+  const tip = getCostDisplayTooltip(cost, msg)
+  if (!tip) return text
+  const clsAttr = cost.costUnavailable ? ' class="tp-cost-unavailable"' : ''
+  return `<span${clsAttr} title="${escapeHtml(tip)}">${text}</span>`
 }
 
 function providerLogoHtml(providerLabel: string, agent?: AgentKind): string {
@@ -268,13 +301,13 @@ function buildProvenanceClientsTooltip(prov: ProvenanceSummary, msg: UiMessages)
     for (let i = 0; i < clients.length; i++) {
       const c = clients[i]
       const name = formatProvenanceClientLabel(c.client, c.label, msg)
-      parts.push(`${name}: ${clientPcts[i]}% (${formatUsd(c.costUsd)} · ${formatTokens(c.tokens)} tok)`)
+      parts.push(`${name}: ${clientPcts[i]}% (${formatCostDisplay(c)} · ${formatTokens(c.tokens)} tok)`)
     }
   } else {
     const { pct } = computeProvenanceBucketShares(prov)
-    if (prov.orca.tokens > 0) parts.push(`${msg.provenanceOrca}: ${pct.orca}% (${formatUsd(prov.orca.costUsd)})`)
-    if (prov.external.tokens > 0) parts.push(`${msg.provenanceExternal}: ${pct.external}% (${formatUsd(prov.external.costUsd)})`)
-    if (prov.cli.tokens > 0) parts.push(`${msg.provenanceCli}: ${pct.cli}% (${formatUsd(prov.cli.costUsd)})`)
+    if (prov.orca.tokens > 0) parts.push(`${msg.provenanceOrca}: ${pct.orca}% (${formatCostDisplay(prov.orca)})`)
+    if (prov.external.tokens > 0) parts.push(`${msg.provenanceExternal}: ${pct.external}% (${formatCostDisplay(prov.external)})`)
+    if (prov.cli.tokens > 0) parts.push(`${msg.provenanceCli}: ${pct.cli}% (${formatCostDisplay(prov.cli)})`)
   }
   if (prov.cli.tokens > 0) {
     parts.push(`${msg.provenanceCli}: ${msg.provenanceCliTooltip}`)
@@ -335,7 +368,7 @@ function renderPeriodProvenanceStripHtml(
 
   const extClients = (prov.clients ?? []).filter((c) => c.bucket === 'external' && c.tokens > 0)
   const extTooltip = extClients
-    .map((c) => `${formatProvenanceClientLabel(c.client, c.label, msg)}: ${formatUsd(c.costUsd)} (${formatTokens(c.tokens)} tok)`)
+    .map((c) => `${formatProvenanceClientLabel(c.client, c.label, msg)}: ${formatCostDisplay(c)} (${formatTokens(c.tokens)} tok)`)
     .join(' · ')
   const extLabel =
     sourceFilter === 'external' && extClients.length === 1
@@ -345,17 +378,17 @@ function renderPeriodProvenanceStripHtml(
   const items: string[] = []
   if (prov.orca.tokens > 0) {
     items.push(
-      `<span class="tp-prov-legend-item"><i class="tp-dot" style="background:var(--tp-prov-orca)"></i>${escapeHtml(msg.provenanceOrca)} ${pct.orca}% (${formatUsd(prov.orca.costUsd)})</span>`
+      `<span class="tp-prov-legend-item"><i class="tp-dot" style="background:var(--tp-prov-orca)"></i>${escapeHtml(msg.provenanceOrca)} ${pct.orca}% (${formatCostDisplay(prov.orca)})</span>`
     )
   }
   if (prov.external.tokens > 0) {
     items.push(
-      `<span class="tp-prov-legend-item"${extTooltip ? ` title="${escapeHtml(extTooltip)}"` : ''}><i class="tp-dot" style="background:var(--tp-prov-external)"></i>${escapeHtml(extLabel)} ${pct.external}% (${formatUsd(prov.external.costUsd)})</span>`
+      `<span class="tp-prov-legend-item"${extTooltip ? ` title="${escapeHtml(extTooltip)}"` : ''}><i class="tp-dot" style="background:var(--tp-prov-external)"></i>${escapeHtml(extLabel)} ${pct.external}% (${formatCostDisplay(prov.external)})</span>`
     )
   }
   if (prov.cli.tokens > 0) {
     items.push(
-      `<span class="tp-prov-legend-item tp-prov-cli-hint" title="${escapeHtml(msg.provenanceCliTooltip)}"><i class="tp-dot" style="background:var(--tp-prov-cli)"></i>${escapeHtml(msg.provenanceCli)} ${pct.cli}% (${formatUsd(prov.cli.costUsd)})</span>`
+      `<span class="tp-prov-legend-item tp-prov-cli-hint" title="${escapeHtml(msg.provenanceCliTooltip)}"><i class="tp-dot" style="background:var(--tp-prov-cli)"></i>${escapeHtml(msg.provenanceCli)} ${pct.cli}% (${formatCostDisplay(prov.cli)})</span>`
     )
   }
 
@@ -946,7 +979,7 @@ export function renderLiveAgentDetailHtml(
           <span>${escapeHtml(msg.inputShort)} <strong data-io-text="tok-in">${formatTokens(inTotal)}</strong></span>
           <span>${escapeHtml(msg.cacheShort)} <strong data-io-text="tok-cache">${formatTokens(cacheTotal)}</strong></span>
           ${cacheHitHtml}
-          <span>${escapeHtml(msg.costShort)} <span class="tp-cost-pill" data-io-text="cost">${formatUsd(agent.tokens.costUsd)}</span></span>
+          <span>${escapeHtml(msg.costShort)} ${renderCostPillHtml(agent.tokens, msg, ' data-io-text="cost"')}</span>
         </div>
       </div>
 
@@ -1004,7 +1037,7 @@ export function renderStackedChartSvg(buckets: TimeBucket[], msg: UiMessages): s
     let currentBottom = height - padBottom
 
     const tooltipParts = [
-      `${b.label}: ${formatTokens(b.totalTokens)} tok (${formatUsd(b.costUsd)})`
+      `${b.label}: ${formatTokens(b.totalTokens)} tok (${formatCostDisplay(b)})`
     ]
     for (const ak of agentStackOrder) {
       if (b.byAgent[ak] > 0) {
@@ -1067,7 +1100,7 @@ function renderLiveView(
   pinnedTipSessionKey: string | null = null
 ): string {
   const { tokens, tps, agents, subagents = [] } = snap.live
-  const todayCost = snap.periods.all.day.tokens.costUsd
+  const todayTokens = snap.periods.all.day.tokens
 
   const { squads, mascotByKey } = buildActiveRaceSquads(agents, subagents)
   const effectiveBotFilter = resolveEffectiveLiveBotFilter(squads, liveBotFilter)
@@ -1098,8 +1131,8 @@ function renderLiveView(
         </div>
         <div class="tp-card">
           <div class="tp-kpi-label">${escapeHtml(msg.liveCostLabel)}</div>
-          <div class="tp-kpi-value tp-kpi-cost">${formatUsd(tokens.costUsd)}</div>
-          <div class="tp-kpi-meta">${escapeHtml(msg.todayCostLabel)}: ${formatUsd(todayCost)}</div>
+          ${renderCostKpiHtml(tokens, msg)}
+          <div class="tp-kpi-meta">${escapeHtml(msg.todayCostLabel)}: ${renderCostInlineHtml(todayTokens, msg)}</div>
           <div class="tp-kpi-meta">${escapeHtml(msg.activeTokensLabel)}: ${formatTokens(tokens.total)}</div>
         </div>
       </div>
@@ -1172,7 +1205,7 @@ function renderLiveView(
                 ? `<span class="tp-cache-hit${hit < 50 ? ' tp-cache-hit-low' : ''}">${escapeHtml(msg.cacheShort)} ${hit}%</span> · `
                 : ''
             })()}<strong style="color:var(--tp-fg);font-family:var(--tp-font-mono)">${formatTokens(a.tokens.total)}</strong> tok ·
-            <span class="tp-cost-pill">${formatUsd(a.tokens.costUsd)}</span>
+            ${renderCostPillHtml(a.tokens, msg)}
           </span>
         </div>
       </div>
@@ -1349,6 +1382,16 @@ function renderSessionsView(
 
   const totalCost = list.reduce((acc, s) => acc + s.tokens.costUsd, 0)
   const totalTok = list.reduce((acc, s) => acc + s.tokens.total, 0)
+  const sessionsCostSummary: CostDisplayInput = {
+    costUsd: totalCost,
+    ...mergeCostAvailabilityState(
+      list.map((s) => ({
+        totalTokens: s.tokens.total,
+        costUnavailable: s.tokens.costUnavailable,
+        hasUnpricedCost: s.tokens.hasUnpricedCost
+      }))
+    )
+  }
   const currentProjWt = formatProjectWorktreeLabel(
     snap.workspace.project,
     snap.workspace.name,
@@ -1389,7 +1432,7 @@ function renderSessionsView(
     <div class="tp-card">
       <div class="tp-row-between">
         <span class="tp-kpi-label">${escapeHtml(summaryTitle)} · ${list.length} ${escapeHtml(msg.sessionsCountSuffix)}</span>
-        <span class="tp-cost-pill">${formatUsd(totalCost)}</span>
+        ${renderCostPillHtml(sessionsCostSummary, msg)}
       </div>
       <div class="tp-kpi-meta">${escapeHtml(sortHint)} · ${escapeHtml(msg.totalTokensLabel)}: ${formatTokens(totalTok)} tok</div>
     </div>
@@ -1438,7 +1481,7 @@ function renderSessionsView(
                   ? `<span class="tp-cache-hit${hit < 50 ? ' tp-cache-hit-low' : ''}">${escapeHtml(msg.cacheShort)} ${hit}%</span> · `
                   : ''
               })()}<strong style="color:var(--tp-fg);font-family:var(--tp-font-mono)">${formatTokens(s.tokens.total)} tok</strong> ·
-              <span class="tp-cost-pill">${formatUsd(s.tokens.costUsd)}</span>
+              ${renderCostPillHtml(s.tokens, msg)}
             </span>
           </div>
           ${renderTricolorBar(s.tokens, msg, false)}
@@ -1526,7 +1569,7 @@ function renderPeriodView(
       </div>
       <div class="tp-card">
         <div class="tp-kpi-label">${escapeHtml(msg.periodCostLabel)}</div>
-        <div class="tp-kpi-value tp-kpi-cost">${formatUsd(period.tokens.costUsd)}</div>
+        ${renderCostKpiHtml(period.tokens, msg)}
         <div class="tp-kpi-meta">${escapeHtml(msg.avgLabel)} ${period.tps.avgTps.toFixed(1)} · ${escapeHtml(msg.peakLabel)} ${period.tps.peakTps.toFixed(1)} tok/s</div>
       </div>
     </div>
@@ -1602,7 +1645,7 @@ function renderPeriodView(
               </div>
               <div class="tp-row-left" style="gap:8px;flex-shrink:0">
                 <span class="tp-mono-stat">${formatTokens(row.tokens.total)}</span>
-                <span class="tp-cost-pill">${formatUsd(row.tokens.costUsd)}</span>
+                ${renderCostPillHtml(row.tokens, msg)}
               </div>
             </div>
             ${provParts.barHtml}
@@ -1635,7 +1678,7 @@ function renderPeriodView(
             </div>
             <div class="tp-row-left" style="gap:8px;flex-shrink:0">
               <span class="tp-mono-stat">${formatTokens(row.tokens.total)}</span>
-              <span class="tp-cost-pill">${formatUsd(row.tokens.costUsd)}</span>
+              ${renderCostPillHtml(row.tokens, msg)}
             </div>
           </div>
           ${provParts.barHtml}
@@ -1678,7 +1721,7 @@ function renderPeriodView(
             </div>
             <div class="tp-row-left" style="gap:8px;flex-shrink:0">
               <span class="tp-mono-stat">${formatTokens(row.tokens.total)}</span>
-              <span class="tp-cost-pill">${formatUsd(row.tokens.costUsd)}</span>
+              ${renderCostPillHtml(row.tokens, msg)}
             </div>
           </div>
           ${provParts.barHtml}
@@ -1713,7 +1756,7 @@ function renderPeriodView(
               </div>
               <div class="tp-row-left" style="gap:8px">
                 <span class="tp-mono-stat">${formatTokens(row.tokens.total)}</span>
-                <span class="tp-cost-pill">${formatUsd(row.tokens.costUsd)}</span>
+                ${renderCostPillHtml(row.tokens, msg)}
               </div>
             </div>
             ${provParts.barHtml}
@@ -1863,7 +1906,7 @@ function renderLocalUsageTiles(
               </div>
               <div class="tp-quota-local-val">${formatTokens(data.totalTokens)} tok</div>
               <div class="tp-quota-local-meta">
-                <span class="tp-cost-pill">${formatUsd(data.costUsd)}</span>
+                ${renderCostPillHtml(data, msg)}
                 <span>${escapeHtml(msg.quotaTurnsShort(data.turnCount))}</span>
               </div>
             </div>
@@ -1883,8 +1926,8 @@ function renderLocalUsageCompactStrip(
   const totalHits = hits5h + hits7d
   return `
     <div class="tp-quota-local-strip">
-      <span>${escapeHtml(msg.quotaLocalUsage5h)}: <strong style="color:var(--tp-fg)">${formatTokens(local.window5h.totalTokens)}</strong> · <span class="tp-cost-pill">${formatUsd(local.window5h.costUsd)}</span></span>
-      <span>${escapeHtml(msg.quotaLocalUsage7d)}: <strong style="color:var(--tp-fg)">${formatTokens(local.window7d.totalTokens)}</strong> · <span class="tp-cost-pill">${formatUsd(local.window7d.costUsd)}</span></span>
+      <span>${escapeHtml(msg.quotaLocalUsage5h)}: <strong style="color:var(--tp-fg)">${formatTokens(local.window5h.totalTokens)}</strong> · ${renderCostPillHtml(local.window5h, msg)}</span>
+      <span>${escapeHtml(msg.quotaLocalUsage7d)}: <strong style="color:var(--tp-fg)">${formatTokens(local.window7d.totalTokens)}</strong> · ${renderCostPillHtml(local.window7d, msg)}</span>
       ${totalHits > 0 ? `<span class="tp-quota-429-badge">${escapeHtml(msg.quotaRateLimitsShort(totalHits))}</span>` : ''}
     </div>
   `
@@ -1895,7 +1938,7 @@ function formatLocalClockHm(ms: number): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
-function synthesizeEmptyActivity5h(nowMs: number): Array<{ startMs: number; totalTokens: number; costUsd: number; turnCount: number }> {
+function synthesizeEmptyActivity5h(nowMs: number): LocalActivityBucket[] {
   const start = nowMs - 5 * 3600_000
   return Array.from({ length: 10 }, (_, i) => ({
     startMs: start + i * 30 * 60_000,
@@ -1905,7 +1948,7 @@ function synthesizeEmptyActivity5h(nowMs: number): Array<{ startMs: number; tota
   }))
 }
 
-function synthesizeEmptyDaily7d(nowMs: number): Array<{ dayKey: string; totalTokens: number; costUsd: number; turnCount: number; isToday: boolean }> {
+function synthesizeEmptyDaily7d(nowMs: number): LocalDailyBucket[] {
   const today = new Date(nowMs)
   today.setHours(0, 0, 0, 0)
   return Array.from({ length: 7 }, (_, i) => {
@@ -1983,7 +2026,7 @@ function renderLocalOnlyVisuals(
     return {
       value: tokens,
       isCurrent: i === activity.length - 1,
-      tooltip: `${rangeLabel}: ${formatTokens(tokens)} tok · ${formatUsd(cost)} · ${msg.quotaTurnsShort(turns)}`
+      tooltip: `${rangeLabel}: ${formatTokens(tokens)} tok · ${formatCostDisplay({ costUsd: cost, costUnavailable: item.costUnavailable, hasUnpricedCost: item.hasUnpricedCost })} · ${msg.quotaTurnsShort(turns)}`
     }
   })
 
@@ -1994,7 +2037,7 @@ function renderLocalOnlyVisuals(
     return {
       value: tokens,
       isCurrent: item.isToday || i === daily.length - 1,
-      tooltip: `${item.dayKey}: ${formatTokens(tokens)} tok · ${formatUsd(cost)} · ${msg.quotaTurnsShort(turns)}`
+      tooltip: `${item.dayKey}: ${formatTokens(tokens)} tok · ${formatCostDisplay({ costUsd: cost, costUnavailable: item.costUnavailable, hasUnpricedCost: item.hasUnpricedCost })} · ${msg.quotaTurnsShort(turns)}`
     }
   })
 
@@ -2064,7 +2107,7 @@ function renderLocalOnlyVisuals(
           <span>now</span>
         </div>
         <div class="tp-quota-local-meta">
-          <span class="tp-cost-pill">${formatUsd(safeNonNegative(local.window5h.costUsd))}</span>
+          ${renderCostPillHtml({ costUsd: safeNonNegative(local.window5h.costUsd), costUnavailable: local.window5h.costUnavailable, hasUnpricedCost: local.window5h.hasUnpricedCost }, msg)}
           <span class="tp-quota-local-turns">${escapeHtml(msg.quotaTurnsShort(Math.round(safeNonNegative(local.window5h.turnCount))))}${hits5hHtml}</span>
         </div>
       </div>
@@ -2081,7 +2124,7 @@ function renderLocalOnlyVisuals(
           <span>${escapeHtml(msg.quotaTodayLabel)}</span>
         </div>
         <div class="tp-quota-local-meta">
-          <span class="tp-cost-pill">${formatUsd(safeNonNegative(local.window7d.costUsd))}</span>
+          ${renderCostPillHtml({ costUsd: safeNonNegative(local.window7d.costUsd), costUnavailable: local.window7d.costUnavailable, hasUnpricedCost: local.window7d.hasUnpricedCost }, msg)}
           <span class="tp-quota-local-turns">${escapeHtml(msg.quotaTurnsShort(Math.round(safeNonNegative(local.window7d.turnCount))))}</span>
         </div>
       </div>
@@ -3241,7 +3284,22 @@ export function initBrowserPanel(): void {
     if (cacheHit !== null) {
       setIoText(detailRoot, 'cache-hit', `${msg.cacheShort} ${cacheHit}%`)
     }
-    setIoText(detailRoot, 'cost', formatUsd(agent.tokens.costUsd))
+    const costEl = detailRoot.querySelector<HTMLElement>('[data-io-text="cost"]')
+    if (costEl) {
+      const nextCostText = formatCostDisplay(agent.tokens)
+      if (costEl.textContent !== nextCostText) {
+        costEl.textContent = nextCostText
+      }
+      const nextCostTip = getCostDisplayTooltip(agent.tokens, msg)
+      if (nextCostTip) {
+        if (costEl.getAttribute('title') !== nextCostTip) {
+          costEl.setAttribute('title', nextCostTip)
+        }
+      } else if (costEl.hasAttribute('title')) {
+        costEl.removeAttribute('title')
+      }
+      costEl.classList.toggle('tp-cost-unavailable', Boolean(agent.tokens.costUnavailable))
+    }
 
     const stateWrap = detailRoot.querySelector<HTMLElement>('[data-io-state-wrap]')
     if (stateWrap) {

@@ -26,51 +26,83 @@ function createEmptyJournal(): JournalIndex {
   return { byNativeId: new Map(), accountHomes: new Map() }
 }
 
-/** Reference unmemoized rate resolver matching the original pre-P0-1 semantics. */
+/** Reference unmemoized rate resolver matching vendor-isolated PricingEngine semantics. */
 function referenceResolveRate(
   rates: Record<string, ModelRatePerMillion>,
   agent: AgentKind,
   rawModel?: string | null
-): ModelRatePerMillion {
+): ModelRatePerMillion | null {
   const norm = normalizeModelId(rawModel)
-  if (norm) {
-    if (Object.prototype.hasOwnProperty.call(rates, norm) && rates[norm]) {
-      return rates[norm]
+  if (!norm) {
+    const fallback: Record<AgentKind, string> = {
+      claude: 'claude-sonnet-4-6',
+      codex: 'gpt-6.1-sol',
+      antigravity: 'gemini-3-pro',
+      gemini: 'gemini-2.5-pro'
     }
-    const sortedKnownIds = Object.keys(rates).sort((a, b) => b.length - a.length)
-    for (const knownId of sortedKnownIds) {
-      if (norm.startsWith(`${knownId}-`) || knownId.startsWith(`${norm}-`)) {
-        return rates[knownId]
-      }
+    return rates[fallback[agent]] || BUILTIN_MODEL_RATES[fallback[agent]]
+  }
+
+  const rawLower = (rawModel ?? '').trim().toLowerCase()
+  const bedrock = rawLower.match(/^(?:us|eu|apac)\.(anthropic|openai|google|deepseek)\./)
+  let explicitProvider: 'anthropic' | 'openai' | 'google' | 'deepseek' | 'other' | null = bedrock
+    ? (bedrock[1] as 'anthropic' | 'openai' | 'google' | 'deepseek')
+    : null
+  if (!explicitProvider && rawLower.includes('/')) {
+    const parts = rawLower.slice(0, rawLower.lastIndexOf('/')).split('/').filter(Boolean)
+    const parent = parts[parts.length - 1]
+    if (parent === 'anthropic' || parent === 'openai' || parent === 'deepseek') {
+      explicitProvider = parent
+    } else if (parent === 'google' || parent === 'google-vertex' || parent === 'vertex' || parent === 'models') {
+      explicitProvider = 'google'
+    } else {
+      explicitProvider = 'other'
     }
+  }
+  if (explicitProvider === 'other') return null
+
+  if (Object.prototype.hasOwnProperty.call(rates, norm) && rates[norm]) {
+    return rates[norm]
+  }
+  const sortedKnownIds = Object.keys(rates).sort((a, b) => b.length - a.length)
+  for (const knownId of sortedKnownIds) {
+    if (knownId.includes('/')) continue
+    if (norm.startsWith(`${knownId}-`) || knownId.startsWith(`${norm}-`)) {
+      return rates[knownId]
+    }
+  }
+  if (explicitProvider === 'deepseek' || norm.startsWith('deepseek-') || norm === 'deepseek') {
+    if (norm.includes('flash')) return rates['deepseek-flash'] || rates['deepseek-v4-flash'] || BUILTIN_MODEL_RATES['deepseek-flash']
+    if (norm.includes('pro')) return rates['deepseek-v4-pro'] || BUILTIN_MODEL_RATES['deepseek-v4-pro']
+    if (norm.includes('r1')) return rates['deepseek-r1'] || BUILTIN_MODEL_RATES['deepseek-r1']
+    if (norm.includes('reasoner')) return rates['deepseek-reasoner'] || BUILTIN_MODEL_RATES['deepseek-reasoner']
+    if (norm.includes('chat') || norm.includes('v3')) return rates['deepseek-chat'] || BUILTIN_MODEL_RATES['deepseek-chat']
+    return null
+  }
+  if (explicitProvider === 'anthropic' || norm.startsWith('claude-') || /^(?:opus|sonnet|haiku|fable)(?:-|$)/.test(norm)) {
     if (norm.includes('opus')) return rates['claude-opus-5-5'] || BUILTIN_MODEL_RATES['claude-opus-5-5']
-    if (norm.includes('fable') || norm.includes('sonnet')) {
-      return rates['claude-sonnet-4-6'] || BUILTIN_MODEL_RATES['claude-sonnet-4-6']
-    }
+    if (norm.includes('fable') || norm.includes('sonnet')) return rates['claude-sonnet-4-6'] || BUILTIN_MODEL_RATES['claude-sonnet-4-6']
     if (norm.includes('haiku')) return rates['claude-haiku-4-5'] || BUILTIN_MODEL_RATES['claude-haiku-4-5']
-    if (norm.includes('terra') || norm.includes('mini')) {
-      return rates['gpt-6.1-terra'] || BUILTIN_MODEL_RATES['gpt-6.1-terra']
-    }
-    if (norm.includes('luna') || norm.includes('nano') || norm.includes('lite')) {
-      return rates['gpt-6-luna'] || BUILTIN_MODEL_RATES['gpt-6-luna']
-    }
-    if (norm.includes('argon') || norm.includes('flash')) {
-      return rates['gemini-3-flash'] || BUILTIN_MODEL_RATES['gemini-3-flash']
-    }
-    if (norm.includes('gemini')) {
+    return null
+  }
+  if (explicitProvider === 'google' || norm.startsWith('gemini-') || norm === 'gemini') {
+    if (norm.includes('lite')) return rates['gemini-3.5-flash-lite'] || rates['gemini-2.5-flash-lite'] || BUILTIN_MODEL_RATES['gemini-3.5-flash-lite']
+    if (norm.includes('argon') || norm.includes('flash')) return rates['gemini-3-flash'] || BUILTIN_MODEL_RATES['gemini-3-flash']
+    if (norm.includes('gemini') || norm.includes('pro') || norm.includes('carbon') || norm.includes('ultra')) {
       return rates['gemini-3-pro'] || BUILTIN_MODEL_RATES['gemini-3-pro']
     }
-    if (norm.includes('gpt-') || norm.includes('codex')) {
+    return null
+  }
+  if (explicitProvider === 'openai' || norm.startsWith('gpt-') || norm.startsWith('chatgpt-') || norm.startsWith('codex-') || /^o[134](?:-|$)/.test(norm)) {
+    if (norm.includes('nano')) return rates['gpt-5.4-nano'] || rates['gpt-6-luna'] || BUILTIN_MODEL_RATES['gpt-5.4-nano']
+    if (norm.includes('luna')) return rates['gpt-6-luna'] || BUILTIN_MODEL_RATES['gpt-6-luna']
+    if (norm.includes('terra') || norm.includes('mini')) return rates['gpt-6.1-terra'] || BUILTIN_MODEL_RATES['gpt-6.1-terra']
+    if (norm.startsWith('gpt-') || norm.startsWith('chatgpt-') || norm.includes('codex')) {
       return rates['gpt-6.1-sol'] || BUILTIN_MODEL_RATES['gpt-6.1-sol']
     }
+    return null
   }
-  const fallback: Record<AgentKind, string> = {
-    claude: 'claude-sonnet-4-6',
-    codex: 'gpt-6.1-sol',
-    antigravity: 'gemini-3-pro',
-    gemini: 'gemini-2.5-pro'
-  }
-  return rates[fallback[agent]] || BUILTIN_MODEL_RATES[fallback[agent]]
+  return null
 }
 
 describe('P0-1: PricingEngine memoization, pre-sorted index & cache invalidation', () => {
@@ -128,14 +160,17 @@ describe('P0-1: PricingEngine memoization, pre-sorted index & cache invalidation
       ['codex', 'gpt-5-mini-preview'],
       ['codex', 'gpt-5-preview'],
       ['codex', 'gpt-5.4-mini-2026-01-15'],
-      ['claude', 'mystery-opus-experimental'],
-      ['claude', 'mystery-fable-next'],
-      ['claude', 'mystery-haiku-fast'],
-      ['codex', 'custom-terra-preview'],
-      ['codex', 'custom-luna-tiny'],
-      ['antigravity', 'custom-argon-fast'],
-      ['gemini', 'custom-gemini-ultra'],
-      ['codex', 'unknown-codex-v9'],
+      ['claude', 'claude-opus-experimental'],
+      ['claude', 'claude-fable-next'],
+      ['claude', 'claude-haiku-fast'],
+      ['codex', 'gpt-7-terra-preview'],
+      ['codex', 'gpt-7-luna-tiny'],
+      ['antigravity', 'gemini-5-argon-fast'],
+      ['gemini', 'gemini-5-ultra'],
+      ['codex', 'codex-v9'],
+      ['claude', 'deepseek-flash'],
+      ['codex', 'deepseek/deepseek-v4-pro'],
+      ['claude', 'custom/internal-70b'],
       ['claude', null],
       ['codex', ''],
       ['antigravity', '<synthetic>'],
@@ -160,7 +195,7 @@ describe('P0-1: PricingEngine memoization, pre-sorted index & cache invalidation
       assert.deepEqual(second, expected, `Builtin warm hit mismatch for ${agent}:${String(model)}`)
     }
     // Specifically verify hyphen-prefix longest match: gpt-5-mini-preview -> gpt-5-mini (0.25), NOT gpt-5 (1.25)
-    assert.equal(engine.resolveRate('codex', 'gpt-5-mini-preview').input, 0.25)
+    assert.equal(engine.resolveRate('codex', 'gpt-5-mini-preview')?.input, 0.25)
 
     // 2. loadFromCache invalidates resolvedRateCache and rebuilds sortedKnownIds
     const cachedRates: Record<string, ModelRatePerMillion> = {
@@ -169,9 +204,9 @@ describe('P0-1: PricingEngine memoization, pre-sorted index & cache invalidation
       'claude-opus-5-5': { input: 8.5, output: 42.5, cacheRead: 0.85, cacheWrite: 10.625 }
     }
     engine.loadFromCache({ version: 1, syncedAt: 1_700_000_000_000, rates: cachedRates })
-    assert.equal(engine.resolveRate('codex', 'gpt-5-mini-preview').input, 0.77)
-    assert.equal(engine.resolveRate('codex', 'gpt-5-mini-turbo-exp').input, 0.91)
-    assert.equal(engine.resolveRate('claude', 'mystery-opus-experimental').input, 8.5)
+    assert.equal(engine.resolveRate('codex', 'gpt-5-mini-preview')?.input, 0.77)
+    assert.equal(engine.resolveRate('codex', 'gpt-5-mini-turbo-exp')?.input, 0.91)
+    assert.equal(engine.resolveRate('claude', 'claude-opus-experimental')?.input, 8.5)
     const cachedCost = engine.computeCostUsd('codex', 'gpt-5-mini-preview', sampleTokens)
     const expectedCachedCost =
       (sampleTokens.input * 0.77 +
@@ -184,17 +219,16 @@ describe('P0-1: PricingEngine memoization, pre-sorted index & cache invalidation
     // 3. syncOnline invalidates cached entries and reflects fresh online rates immediately
     const syncStatus = await engine.syncOnline(2000)
     assert.equal(syncStatus.source, 'online')
-    assert.equal(engine.resolveRate('codex', 'gpt-5-mini-preview').input, 0.33)
-    assert.equal(engine.resolveRate('codex', 'gpt-5-preview').input, 1.45)
-    assert.equal(engine.resolveRate('claude', 'mystery-opus-experimental').input, 6.25)
-    assert.equal(engine.resolveRate('claude', 'mystery-fable-next').input, 3.5)
-    assert.equal(engine.resolveRate('antigravity', 'custom-argon-fast').input, 0.42)
-    assert.equal(engine.resolveRate('gemini', 'gemini-3-pro-experimental').input, 1.75)
-    // Existing precedence: "gemini" contains "mini", so unknown "custom-gemini-ultra" hits terra/mini identically to reference
-    assert.equal(
-      engine.resolveRate('gemini', 'custom-gemini-ultra').input,
-      referenceResolveRate(engine.toStorableCatalog()!.rates, 'gemini', 'custom-gemini-ultra').input
-    )
+    assert.equal(engine.resolveRate('codex', 'gpt-5-mini-preview')?.input, 0.33)
+    assert.equal(engine.resolveRate('codex', 'gpt-5-preview')?.input, 1.45)
+    assert.equal(engine.resolveRate('claude', 'claude-opus-experimental')?.input, 6.25)
+    assert.equal(engine.resolveRate('claude', 'claude-fable-next')?.input, 3.5)
+    assert.equal(engine.resolveRate('antigravity', 'gemini-5-argon-fast')?.input, 0.42)
+    assert.equal(engine.resolveRate('gemini', 'gemini-3-pro-experimental')?.input, 1.75)
+    // Vendor-scoped resolution: "gemini-5-ultra" resolves to Gemini Pro (1.75), NOT OpenAI mini
+    assert.equal(engine.resolveRate('gemini', 'gemini-5-ultra')?.input, 1.75)
+    assert.equal(engine.resolveRate('claude', 'custom/internal-70b'), null)
+    assert.equal(engine.resolveRate('claude', 'toString'), null)
 
     // Verify all test cases match reference against stored catalog rates
     const stored = engine.toStorableCatalog()
@@ -207,9 +241,9 @@ describe('P0-1: PricingEngine memoization, pre-sorted index & cache invalidation
     // 4. Bounded cache size <= 512 entries even after 700 distinct unknown model queries
     for (let i = 0; i < 700; i++) {
       const rate = engine.resolveRate('codex', `gpt-5-mini-variant-${i}`)
-      assert.equal(rate.input, 0.33)
+      assert.equal(rate?.input, 0.33)
     }
-    const cacheSize = (engine as unknown as { resolvedRateCache: Map<string, ModelRatePerMillion> })
+    const cacheSize = (engine as unknown as { resolvedRateCache: Map<string, ModelRatePerMillion | null> })
       .resolvedRateCache.size
     assert.ok(cacheSize <= 512, `resolvedRateCache must stay bounded <= 512, got ${cacheSize}`)
   })

@@ -7,6 +7,11 @@ export interface ModelRatePerMillion {
   cacheWrite: number
 }
 
+export interface CostEstimate {
+  costUsd: number
+  costUnavailable: boolean
+}
+
 export interface StoredPricingCatalog {
   version: 1
   syncedAt: number
@@ -65,7 +70,16 @@ export const BUILTIN_MODEL_RATES: Record<string, ModelRatePerMillion> = {
   'gemini-3-flash': { input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: 0.3 },
   'gemini-2.5-pro': { input: 1.25, output: 10.0, cacheRead: 0.125, cacheWrite: 1.25 },
   'gemini-2.5-flash': { input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: 0.3 },
-  'gemini-2.5-flash-lite': { input: 0.1, output: 0.4, cacheRead: 0.01, cacheWrite: 0.1 }
+  'gemini-2.5-flash-lite': { input: 0.1, output: 0.4, cacheRead: 0.01, cacheWrite: 0.1 },
+
+  // DeepSeek family (official DeepSeek API / models.dev baseline rates)
+  'deepseek-v4-pro': { input: 0.66, output: 1.98, cacheRead: 0.022, cacheWrite: 0.66 },
+  'deepseek-v4-flash': { input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0.15 },
+  'deepseek-flash': { input: 0.15, output: 0.6, cacheRead: 0.003, cacheWrite: 0.15 },
+  'deepseek-chat': { input: 0.28, output: 0.42, cacheRead: 0.028, cacheWrite: 0.28 },
+  'deepseek-reasoner': { input: 0.28, output: 0.42, cacheRead: 0.028, cacheWrite: 0.28 },
+  'deepseek-v3.2': { input: 0.28, output: 0.42, cacheRead: 0.028, cacheWrite: 0.28 },
+  'deepseek-r1': { input: 0.55, output: 2.19, cacheRead: 0.14, cacheWrite: 0.55 }
 }
 
 const DEFAULT_AGENT_FALLBACK_MODEL: Record<AgentKind, string> = {
@@ -79,8 +93,8 @@ export function normalizeModelId(raw: string | null | undefined): string {
   if (!raw) return ''
   let s = raw.trim().toLowerCase()
   if (s === '<synthetic>' || s === 'unknown' || s === 'default') return ''
-  // Strip Bedrock regional prefixes like "us.anthropic." or "eu.anthropic."
-  s = s.replace(/^(us|eu|apac)\.(anthropic|openai|google)\./, '')
+  // Strip Bedrock regional prefixes like "us.anthropic." or "eu.deepseek."
+  s = s.replace(/^(us|eu|apac)\.(anthropic|openai|google|deepseek)\./, '')
   // Strip provider prefix like "anthropic/claude-..." or "models/gemini-..."
   const slashIdx = s.lastIndexOf('/')
   if (slashIdx >= 0) s = s.slice(slashIdx + 1)
@@ -100,6 +114,9 @@ export function normalizeModelId(raw: string | null | undefined): string {
 
 export function providerLabelForAgent(agent: AgentKind, model?: string | null): string {
   const m = (model || '').toLowerCase()
+  if (m.includes('deepseek')) {
+    return 'DeepSeek'
+  }
   if (m.includes('claude') || m.includes('fable') || m.includes('opus') || m.includes('sonnet') || m.includes('haiku')) {
     return 'Anthropic'
   }
@@ -129,7 +146,7 @@ export function parseModelsDevPayload(payload: unknown): Record<string, ModelRat
   if (!payload || typeof payload !== 'object') return out
   const providers = payload as Record<string, unknown>
 
-  for (const providerName of ['anthropic', 'openai', 'google', 'google-vertex']) {
+  for (const providerName of ['anthropic', 'openai', 'google', 'google-vertex', 'deepseek']) {
     const providerObj = providers[providerName]
     if (!providerObj || typeof providerObj !== 'object') continue
     const models = (providerObj as { models?: Record<string, unknown> }).models
@@ -150,7 +167,11 @@ export function parseModelsDevPayload(payload: unknown): Record<string, ModelRat
       const cacheWrite = isReasonableRate(cwRaw) ? cwRaw : input
       const norm = normalizeModelId(rawId)
       if (norm) {
-        out[norm] = { input, output, cacheRead, cacheWrite }
+        const rate: ModelRatePerMillion = { input, output, cacheRead, cacheWrite }
+        out[norm] = rate
+        if (providerName === 'deepseek' && !norm.startsWith('deepseek/')) {
+          out[`deepseek/${norm}`] = rate
+        }
       }
     }
   }
@@ -166,7 +187,7 @@ export function parseOpenRouterPayload(payload: unknown): Record<string, ModelRa
   for (const item of data) {
     if (!item || typeof item !== 'object') continue
     const id = String((item as { id?: unknown }).id ?? '')
-    if (!/^(anthropic|openai|google)\//i.test(id)) continue
+    if (!/^(anthropic|openai|google|deepseek)\//i.test(id)) continue
     const pricing = (item as { pricing?: Record<string, unknown> }).pricing
     if (!pricing || typeof pricing !== 'object') continue
     // OpenRouter pricing is USD per single token -> multiply by 1_000_000 (reject negative "-1" dynamic sentinels)
@@ -191,19 +212,75 @@ export function parseOpenRouterPayload(payload: unknown): Record<string, ModelRa
         ? +(cacheWriteRaw * 1_000_000).toFixed(4)
         : input
 
+    const hasVariantSuffix = id.includes(':')
     const norm = normalizeModelId(id)
-    if (norm) {
-      out[norm] = { input, output, cacheRead, cacheWrite }
+    if (norm && (!hasVariantSuffix || !out[norm])) {
+      const rate: ModelRatePerMillion = { input, output, cacheRead, cacheWrite }
+      out[norm] = rate
+      if (/^deepseek\//i.test(id)) {
+        out[`deepseek/${norm}`] = rate
+      }
     }
   }
   return out
+}
+
+type KnownVendor = 'anthropic' | 'openai' | 'google' | 'deepseek'
+
+function extractExplicitProvider(raw: string | null | undefined): KnownVendor | 'other' | null {
+  if (!raw) return null
+  const s = raw.trim().toLowerCase()
+  if (!s || s === '<synthetic>' || s === 'unknown' || s === 'default') return null
+  const bedrock = s.match(/^(?:us|eu|apac)\.(anthropic|openai|google|deepseek)\./)
+  if (bedrock) return bedrock[1] as KnownVendor
+  const slashIdx = s.lastIndexOf('/')
+  if (slashIdx > 0) {
+    const parts = s.slice(0, slashIdx).split('/').filter(Boolean)
+    const parent = parts[parts.length - 1]
+    if (parent === 'anthropic') return 'anthropic'
+    if (parent === 'openai') return 'openai'
+    if (parent === 'deepseek') return 'deepseek'
+    if (parent === 'google' || parent === 'google-vertex' || parent === 'vertex') return 'google'
+    if (parent === 'models') {
+      const prev = parts.length >= 2 ? parts[parts.length - 2] : null
+      if (!prev || prev === 'google' || prev === 'google-vertex' || prev === 'vertex') {
+        return 'google'
+      }
+      return 'other'
+    }
+    return 'other'
+  }
+  return null
+}
+
+function inferVendorFromModelId(id: string): KnownVendor | null {
+  if (id.startsWith('deepseek-') || id.startsWith('deepseek/') || id === 'deepseek') return 'deepseek'
+  if (id.startsWith('claude-') || /^(?:opus|sonnet|haiku|fable)(?:-|$)/.test(id)) return 'anthropic'
+  if (id.startsWith('gemini-') || id === 'gemini') return 'google'
+  if (
+    id.startsWith('gpt-') ||
+    id.startsWith('chatgpt-') ||
+    id.startsWith('codex-') ||
+    /^o[134](?:-|$)/.test(id)
+  ) {
+    return 'openai'
+  }
+  return null
+}
+
+function normalizeFullCustomKey(raw: string): string {
+  let s = raw.trim().toLowerCase()
+  const colonIdx = s.indexOf(':')
+  if (colonIdx > 0) s = s.slice(0, colonIdx)
+  s = s.replace(/\[[^\]]*\]/g, '')
+  return s
 }
 
 export class PricingEngine {
   private static readonly MAX_RESOLVED_RATE_CACHE = 512
   private rates: Record<string, ModelRatePerMillion> = { ...BUILTIN_MODEL_RATES }
   private sortedKnownIds: string[] = []
-  private resolvedRateCache = new Map<string, ModelRatePerMillion>()
+  private resolvedRateCache = new Map<string, ModelRatePerMillion | null>()
   private source: PricingStatus['source'] = 'builtin'
   private syncedAt: number | null = null
   private lastError: string | null = null
@@ -364,6 +441,13 @@ export class PricingEngine {
     if (geminiFlashRef && !rates['gemini-4-argon']) {
       rates['gemini-4-argon'] = geminiFlashRef
     }
+
+    // DeepSeek flash alias propagation
+    if (rates['deepseek-flash'] && !rates['deepseek-v4-flash']) {
+      rates['deepseek-v4-flash'] = rates['deepseek-flash']
+    } else if (rates['deepseek-v4-flash'] && !rates['deepseek-flash']) {
+      rates['deepseek-flash'] = rates['deepseek-v4-flash']
+    }
   }
 
   private async fetchJson(url: string, timeoutMs: number): Promise<unknown> {
@@ -385,10 +469,11 @@ export class PricingEngine {
     }
   }
 
-  resolveRate(agent: AgentKind, rawModel?: string | null): ModelRatePerMillion {
+  resolveRate(agent: AgentKind, rawModel?: string | null): ModelRatePerMillion | null {
     const cacheKey = `${agent}\0${rawModel ?? ''}`
-    const cached = this.resolvedRateCache.get(cacheKey)
-    if (cached) return cached
+    if (this.resolvedRateCache.has(cacheKey)) {
+      return this.resolvedRateCache.get(cacheKey) ?? null
+    }
 
     const resolved = this.resolveRateUncached(agent, rawModel)
     if (this.resolvedRateCache.size >= PricingEngine.MAX_RESOLVED_RATE_CACHE) {
@@ -399,51 +484,185 @@ export class PricingEngine {
     return resolved
   }
 
-  private resolveRateUncached(agent: AgentKind, rawModel?: string | null): ModelRatePerMillion {
+  private resolveRateUncached(agent: AgentKind, rawModel?: string | null): ModelRatePerMillion | null {
     const norm = normalizeModelId(rawModel)
-    if (norm) {
-      if (Object.prototype.hasOwnProperty.call(this.rates, norm) && this.rates[norm]) {
+    // Legacy transcripts missing a model field or synthetic placeholders fall back to the agent default.
+    if (!norm) {
+      const fallbackModel = DEFAULT_AGENT_FALLBACK_MODEL[agent]
+      return this.rates[fallbackModel] || BUILTIN_MODEL_RATES[fallbackModel]
+    }
+
+    const explicitProvider = extractExplicitProvider(rawModel)
+    if (explicitProvider === 'other') {
+      const customKey = rawModel ? normalizeFullCustomKey(rawModel) : ''
+      if (customKey && Object.prototype.hasOwnProperty.call(this.rates, customKey) && this.rates[customKey]) {
+        return this.rates[customKey]
+      }
+      return null
+    }
+
+    if (Object.prototype.hasOwnProperty.call(this.rates, norm) && this.rates[norm]) {
+      const matchedVendor = inferVendorFromModelId(norm)
+      if (!explicitProvider || !matchedVendor || matchedVendor === explicitProvider) {
         return this.rates[norm]
       }
+    }
 
-      // Longest-prefix hyphen-boundary match so "gpt-5-mini-preview" matches "gpt-5-mini" before "gpt-5"
-      for (const knownId of this.sortedKnownIds) {
-        if (norm.startsWith(`${knownId}-`) || knownId.startsWith(`${norm}-`)) {
-          return this.rates[knownId]
-        }
+    // Longest-prefix hyphen-boundary match so "gpt-5-mini-preview" matches "gpt-5-mini" before "gpt-5"
+    for (const knownId of this.sortedKnownIds) {
+      if (knownId.includes('/')) continue
+      if (explicitProvider) {
+        const knownVendor = inferVendorFromModelId(knownId)
+        if (knownVendor && knownVendor !== explicitProvider) continue
       }
+      if (norm.startsWith(`${knownId}-`) || knownId.startsWith(`${norm}-`)) {
+        return this.rates[knownId]
+      }
+    }
 
+    // Vendor-scoped heuristics: never cross-match across providers or arbitrary custom models.
+    const isDeepSeek =
+      explicitProvider === 'deepseek' || norm.startsWith('deepseek-') || norm === 'deepseek'
+    if (isDeepSeek) {
+      if (norm.includes('flash')) {
+        return (
+          this.rates['deepseek-flash'] ||
+          this.rates['deepseek-v4-flash'] ||
+          BUILTIN_MODEL_RATES['deepseek-flash']
+        )
+      }
+      if (norm.includes('pro')) {
+        return this.rates['deepseek-v4-pro'] || BUILTIN_MODEL_RATES['deepseek-v4-pro']
+      }
+      if (norm.includes('r1')) {
+        return this.rates['deepseek-r1'] || BUILTIN_MODEL_RATES['deepseek-r1']
+      }
+      if (norm.includes('reasoner')) {
+        return this.rates['deepseek-reasoner'] || BUILTIN_MODEL_RATES['deepseek-reasoner']
+      }
+      if (norm.includes('chat') || norm.includes('v3')) {
+        return this.rates['deepseek-chat'] || BUILTIN_MODEL_RATES['deepseek-chat']
+      }
+      return null
+    }
+
+    const isAnthropic =
+      explicitProvider === 'anthropic' ||
+      norm.startsWith('claude-') ||
+      /^(?:opus|sonnet|haiku|fable)(?:-|$)/.test(norm)
+    if (isAnthropic) {
       if (norm.includes('opus')) return this.rates['claude-opus-5-5'] || BUILTIN_MODEL_RATES['claude-opus-5-5']
       if (norm.includes('fable') || norm.includes('sonnet')) {
         return this.rates['claude-sonnet-4-6'] || BUILTIN_MODEL_RATES['claude-sonnet-4-6']
       }
       if (norm.includes('haiku')) return this.rates['claude-haiku-4-5'] || BUILTIN_MODEL_RATES['claude-haiku-4-5']
-      if (norm.includes('terra') || norm.includes('mini')) {
-        return this.rates['gpt-6.1-terra'] || BUILTIN_MODEL_RATES['gpt-6.1-terra']
-      }
-      if (norm.includes('luna') || norm.includes('nano') || norm.includes('lite')) {
-        return this.rates['gpt-6-luna'] || BUILTIN_MODEL_RATES['gpt-6-luna']
+      return null
+    }
+
+    const isGoogle =
+      explicitProvider === 'google' || norm.startsWith('gemini-') || norm === 'gemini'
+    if (isGoogle) {
+      if (norm.includes('lite')) {
+        return (
+          this.rates['gemini-3.5-flash-lite'] ||
+          this.rates['gemini-2.5-flash-lite'] ||
+          BUILTIN_MODEL_RATES['gemini-3.5-flash-lite']
+        )
       }
       if (norm.includes('argon') || norm.includes('flash')) {
         return this.rates['gemini-3-flash'] || BUILTIN_MODEL_RATES['gemini-3-flash']
       }
-      if (norm.includes('gemini')) {
+      if (
+        norm.includes('gemini') ||
+        norm.includes('pro') ||
+        norm.includes('carbon') ||
+        norm.includes('ultra')
+      ) {
         return this.rates['gemini-3-pro'] || BUILTIN_MODEL_RATES['gemini-3-pro']
       }
-      if (norm.includes('gpt-') || norm.includes('codex')) {
-        return this.rates['gpt-6.1-sol'] || BUILTIN_MODEL_RATES['gpt-6.1-sol']
-      }
+      return null
     }
 
-    const fallbackModel = DEFAULT_AGENT_FALLBACK_MODEL[agent]
-    return this.rates[fallbackModel] || BUILTIN_MODEL_RATES[fallbackModel]
+    const isOpenAi =
+      explicitProvider === 'openai' ||
+      norm.startsWith('gpt-') ||
+      norm.startsWith('chatgpt-') ||
+      norm.startsWith('codex-') ||
+      /^o[134](?:-|$)/.test(norm)
+    if (isOpenAi) {
+      if (norm.includes('nano')) {
+        return (
+          this.rates['gpt-5.4-nano'] ||
+          this.rates['gpt-6-luna'] ||
+          BUILTIN_MODEL_RATES['gpt-5.4-nano']
+        )
+      }
+      if (norm.includes('luna')) {
+        return this.rates['gpt-6-luna'] || BUILTIN_MODEL_RATES['gpt-6-luna']
+      }
+      if (norm.includes('terra') || norm.includes('mini')) {
+        return this.rates['gpt-6.1-terra'] || BUILTIN_MODEL_RATES['gpt-6.1-terra']
+      }
+      if (norm.startsWith('gpt-') || norm.startsWith('chatgpt-') || norm.includes('codex')) {
+        return this.rates['gpt-6.1-sol'] || BUILTIN_MODEL_RATES['gpt-6.1-sol']
+      }
+      return null
+    }
+
+    // Explicit non-empty unknown model: honestly report unavailable instead of fabricating a fallback rate.
+    return null
   }
 
   /**
-   * Computes USD cost for a turn or token bucket.
-   * Note: `input` here is expected to be NON-CACHED uncached input tokens, while `cacheRead` and
-   * `cacheWrite` are billed at their respective cache rates, and `output + reasoning` are billed at
-   * the output rate (matching Anthropic/OpenAI/Google billing semantics).
+   * Computes USD cost and availability for a turn or token bucket.
+   * Returns `{ costUsd: 0, costUnavailable: true }` when an explicit non-empty model has no
+   * known pricing rate and there are billable tokens.
+   */
+  estimateCost(
+    agent: AgentKind,
+    model: string | null | undefined,
+    tokens: {
+      input: number
+      output: number
+      reasoning?: number
+      cacheRead?: number
+      cacheWrite?: number
+    },
+    explicitCostUsd?: number | null
+  ): CostEstimate {
+    if (typeof explicitCostUsd === 'number' && Number.isFinite(explicitCostUsd) && explicitCostUsd > 0) {
+      return { costUsd: explicitCostUsd, costUnavailable: false }
+    }
+    const uncachedInput = Math.max(0, tokens.input)
+    const cacheRead = Math.max(0, tokens.cacheRead ?? 0)
+    const cacheWrite = Math.max(0, tokens.cacheWrite ?? 0)
+    // Output tokens in Codex `last_token_usage.output_tokens` may already include reasoning when
+    // `last_usage_includes_reasoning` is true; parsers normalize `output` to non-reasoning output
+    // so `output + reasoning` is always total billed output tokens.
+    const totalOut = Math.max(0, tokens.output) + Math.max(0, tokens.reasoning ?? 0)
+    if (uncachedInput + cacheRead + cacheWrite + totalOut <= 0) {
+      return { costUsd: 0, costUnavailable: false }
+    }
+
+    const rate = this.resolveRate(agent, model)
+    if (!rate) {
+      return { costUsd: 0, costUnavailable: true }
+    }
+
+    const cost =
+      (uncachedInput * rate.input +
+        cacheRead * rate.cacheRead +
+        cacheWrite * rate.cacheWrite +
+        totalOut * rate.output) /
+      1_000_000
+    return {
+      costUsd: Number.isFinite(cost) ? cost : 0,
+      costUnavailable: false
+    }
+  }
+
+  /**
+   * Computes USD cost for a turn or token bucket (0 when model pricing is unavailable).
    */
   computeCostUsd(
     agent: AgentKind,
@@ -457,24 +676,6 @@ export class PricingEngine {
     },
     explicitCostUsd?: number | null
   ): number {
-    if (typeof explicitCostUsd === 'number' && Number.isFinite(explicitCostUsd) && explicitCostUsd > 0) {
-      return explicitCostUsd
-    }
-    const rate = this.resolveRate(agent, model)
-    const uncachedInput = Math.max(0, tokens.input)
-    const cacheRead = Math.max(0, tokens.cacheRead ?? 0)
-    const cacheWrite = Math.max(0, tokens.cacheWrite ?? 0)
-    // Output tokens in Codex `last_token_usage.output_tokens` may already include reasoning when
-    // `last_usage_includes_reasoning` is true; parsers normalize `output` to non-reasoning output
-    // so `output + reasoning` is always total billed output tokens.
-    const totalOut = Math.max(0, tokens.output) + Math.max(0, tokens.reasoning ?? 0)
-
-    const cost =
-      (uncachedInput * rate.input +
-        cacheRead * rate.cacheRead +
-        cacheWrite * rate.cacheWrite +
-        totalOut * rate.output) /
-      1_000_000
-    return Number.isFinite(cost) ? cost : 0
+    return this.estimateCost(agent, model, tokens, explicitCostUsd).costUsd
   }
 }

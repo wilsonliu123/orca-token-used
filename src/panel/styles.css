@@ -1721,6 +1721,17 @@ html.light .tp-cost-pill {
   color: #b45309;
 }
 
+.tp-cost-unavailable,
+html.light .tp-cost-pill.tp-cost-unavailable,
+html.light .tp-kpi-cost.tp-cost-unavailable {
+  color: var(--tp-muted);
+}
+
+.tp-cost-pill[title],
+.tp-kpi-cost[title] {
+  cursor: help;
+}
+
 .tp-spark-svg {
   width: 78px;
   height: 20px;

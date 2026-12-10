@@ -14,26 +14,29 @@ import type {
   SpawnedSubagentMeta
 } from './parsers'
 import { type PricingEngine, providerLabelForAgent } from './pricing'
-import type {
-  AgentKind,
-  AgentRunState,
-  AgentSummaryRow,
-  BackgroundTaskInfo,
-  BotSummaryRow,
-  DashboardSnapshot,
-  LiveAgentCard,
-  ModelSummaryRow,
-  OrcaLiveAgentInfo,
-  PeriodSummary,
-  ProjectSummaryRow,
-  ProvenanceBucket,
-  ProvenanceClient,
-  ProvenanceClientBreakdownEntry,
-  ProvenanceSummary,
-  TimeBucket,
-  TokenBreakdown,
-  TpsStats,
-  WorktreeSessionItem
+import {
+  type AgentKind,
+  type AgentRunState,
+  type AgentSummaryRow,
+  applyCostAvailabilityFlags,
+  type BackgroundTaskInfo,
+  type BotSummaryRow,
+  type DashboardSnapshot,
+  type LiveAgentCard,
+  mergeCostAvailabilityState,
+  type ModelSummaryRow,
+  type OrcaLiveAgentInfo,
+  type PeriodSummary,
+  type ProjectSummaryRow,
+  type ProvenanceBucket,
+  type ProvenanceBucketMetrics,
+  type ProvenanceClient,
+  type ProvenanceClientBreakdownEntry,
+  type ProvenanceSummary,
+  type TimeBucket,
+  type TokenBreakdown,
+  type TpsStats,
+  type WorktreeSessionItem
 } from './protocol'
 import { inferSourceDirKind } from './scanner'
 
@@ -498,28 +501,33 @@ export function resolveSessionProvenance(params: {
   return { bucket: 'cli', client: 'cli', label: 'CLI' }
 }
 
+interface ProvenanceSlot {
+  tokens: number
+  costUsd: number
+  sessionIds: Set<string>
+  hasPriced: boolean
+  hasUnpriced: boolean
+}
+
 interface ProvenanceAccumulator {
-  orca: { tokens: number; costUsd: number; sessionIds: Set<string> }
-  external: { tokens: number; costUsd: number; sessionIds: Set<string> }
-  cli: { tokens: number; costUsd: number; sessionIds: Set<string> }
+  orca: ProvenanceSlot
+  external: ProvenanceSlot
+  cli: ProvenanceSlot
   clients: Map<
     string,
-    {
+    ProvenanceSlot & {
       client: ProvenanceClient
       bucket: ProvenanceBucket
       label: string
-      tokens: number
-      costUsd: number
-      sessionIds: Set<string>
     }
   >
 }
 
 function createProvenanceAccumulator(): ProvenanceAccumulator {
   return {
-    orca: { tokens: 0, costUsd: 0, sessionIds: new Set() },
-    external: { tokens: 0, costUsd: 0, sessionIds: new Set() },
-    cli: { tokens: 0, costUsd: 0, sessionIds: new Set() },
+    orca: { tokens: 0, costUsd: 0, sessionIds: new Set(), hasPriced: false, hasUnpriced: false },
+    external: { tokens: 0, costUsd: 0, sessionIds: new Set(), hasPriced: false, hasUnpriced: false },
+    cli: { tokens: 0, costUsd: 0, sessionIds: new Set(), hasPriced: false, hasUnpriced: false },
     clients: new Map()
   }
 }
@@ -529,12 +537,15 @@ function addToProvenanceAccumulator(
   prov: ResolvedProvenance,
   tokens: number,
   costUsd: number,
-  sessionKey: string
+  sessionKey: string,
+  costUnavailable = false
 ): void {
   const bucketSlot = acc[prov.bucket]
   bucketSlot.tokens += tokens
   bucketSlot.costUsd += costUsd
   bucketSlot.sessionIds.add(sessionKey)
+  if (costUnavailable) bucketSlot.hasUnpriced = true
+  else if (tokens > 0) bucketSlot.hasPriced = true
 
   const clientKey = `${prov.client}:${prov.label}`
   let clientSlot = acc.clients.get(clientKey)
@@ -545,13 +556,17 @@ function addToProvenanceAccumulator(
       label: prov.label,
       tokens: 0,
       costUsd: 0,
-      sessionIds: new Set()
+      sessionIds: new Set(),
+      hasPriced: false,
+      hasUnpriced: false
     }
     acc.clients.set(clientKey, clientSlot)
   }
   clientSlot.tokens += tokens
   clientSlot.costUsd += costUsd
   clientSlot.sessionIds.add(sessionKey)
+  if (costUnavailable) clientSlot.hasUnpriced = true
+  else if (tokens > 0) clientSlot.hasPriced = true
 }
 
 export function emptyProvenanceSummary(): ProvenanceSummary {
@@ -576,6 +591,8 @@ function mergeProvenanceAccumulators(
   for (const bucket of ['orca', 'external', 'cli'] as const) {
     target[bucket].tokens += src[bucket].tokens
     target[bucket].costUsd += src[bucket].costUsd
+    target[bucket].hasPriced = target[bucket].hasPriced || src[bucket].hasPriced
+    target[bucket].hasUnpriced = target[bucket].hasUnpriced || src[bucket].hasUnpriced
     for (const sid of src[bucket].sessionIds) target[bucket].sessionIds.add(sid)
   }
   for (const [key, entry] of src.clients.entries()) {
@@ -587,12 +604,16 @@ function mergeProvenanceAccumulators(
         label: entry.label,
         tokens: 0,
         costUsd: 0,
-        sessionIds: new Set()
+        sessionIds: new Set(),
+        hasPriced: false,
+        hasUnpriced: false
       }
       target.clients.set(key, slot)
     }
     slot.tokens += entry.tokens
     slot.costUsd += entry.costUsd
+    slot.hasPriced = slot.hasPriced || entry.hasPriced
+    slot.hasUnpriced = slot.hasUnpriced || entry.hasUnpriced
     for (const sid of entry.sessionIds) slot.sessionIds.add(sid)
   }
 }
@@ -627,33 +648,49 @@ function finalizeProvenanceSummary(
 
   const clients: ProvenanceClientBreakdownEntry[] = sortedRaw
     .slice(0, MAX_PROVENANCE_CLIENTS)
-    .map((c) => ({
-      client: c.client,
-      bucket: c.bucket,
-      label: c.label,
-      tokens: c.tokens,
-      costUsd: +c.costUsd.toFixed(6),
-      sessionCount: c.sessionIds.size
-    }))
+    .map((c) =>
+      applyCostAvailabilityFlags<ProvenanceClientBreakdownEntry>(
+        {
+          client: c.client,
+          bucket: c.bucket,
+          label: c.label,
+          tokens: c.tokens,
+          costUsd: +c.costUsd.toFixed(6),
+          sessionCount: c.sessionIds.size
+        },
+        c.hasPriced,
+        c.hasUnpriced
+      )
+    )
 
   if (sortedRaw.length > MAX_PROVENANCE_CLIENTS) {
     const remainder = sortedRaw.slice(MAX_PROVENANCE_CLIENTS)
     let remTokens = 0
     let remCost = 0
+    let remHasPriced = false
+    let remHasUnpriced = false
     const remSessions = new Set<string>()
     for (const r of remainder) {
       remTokens += r.tokens
       remCost += r.costUsd
+      if (r.hasPriced) remHasPriced = true
+      if (r.hasUnpriced) remHasUnpriced = true
       for (const sid of r.sessionIds) remSessions.add(sid)
     }
-    clients.push({
-      client: 'external-other',
-      bucket: remainder[0].bucket,
-      label: 'Other',
-      tokens: remTokens,
-      costUsd: +remCost.toFixed(6),
-      sessionCount: remSessions.size
-    })
+    clients.push(
+      applyCostAvailabilityFlags<ProvenanceClientBreakdownEntry>(
+        {
+          client: 'external-other',
+          bucket: remainder[0].bucket,
+          label: 'Other',
+          tokens: remTokens,
+          costUsd: +remCost.toFixed(6),
+          sessionCount: remSessions.size
+        },
+        remHasPriced,
+        remHasUnpriced
+      )
+    )
   }
 
   if (clients.length > 0) {
@@ -665,21 +702,33 @@ function finalizeProvenanceSummary(
   }
 
   return {
-    orca: {
-      tokens: acc.orca.tokens,
-      costUsd: costs.orca,
-      sessionCount: acc.orca.sessionIds.size
-    },
-    external: {
-      tokens: acc.external.tokens,
-      costUsd: costs.external,
-      sessionCount: acc.external.sessionIds.size
-    },
-    cli: {
-      tokens: acc.cli.tokens,
-      costUsd: costs.cli,
-      sessionCount: acc.cli.sessionIds.size
-    },
+    orca: applyCostAvailabilityFlags<ProvenanceBucketMetrics>(
+      {
+        tokens: acc.orca.tokens,
+        costUsd: costs.orca,
+        sessionCount: acc.orca.sessionIds.size
+      },
+      acc.orca.hasPriced,
+      acc.orca.hasUnpriced
+    ),
+    external: applyCostAvailabilityFlags<ProvenanceBucketMetrics>(
+      {
+        tokens: acc.external.tokens,
+        costUsd: costs.external,
+        sessionCount: acc.external.sessionIds.size
+      },
+      acc.external.hasPriced,
+      acc.external.hasUnpriced
+    ),
+    cli: applyCostAvailabilityFlags<ProvenanceBucketMetrics>(
+      {
+        tokens: acc.cli.tokens,
+        costUsd: costs.cli,
+        sessionCount: acc.cli.sessionIds.size
+      },
+      acc.cli.hasPriced,
+      acc.cli.hasUnpriced
+    ),
     clients
   }
 }
@@ -757,6 +806,8 @@ function computeTurnSummary(
   maxTurnTimestampMs: number
 } {
   const tokens = emptyTokenBreakdown()
+  let hasPriced = false
+  let hasUnpriced = false
   let weightedGenTokens = 0
   let weightedDurSec = 0
   let peakTps = 0
@@ -782,7 +833,7 @@ function computeTurnSummary(
       modelCounts.set(turnModel, (modelCounts.get(turnModel) ?? 0) + t.total)
     }
 
-    tokens.costUsd += pricing.computeCostUsd(
+    const est = pricing.estimateCost(
       agent,
       turnModel,
       {
@@ -794,6 +845,12 @@ function computeTurnSummary(
       },
       t.explicitCostUsd
     )
+    tokens.costUsd += est.costUsd
+    if (est.costUnavailable) {
+      hasUnpriced = true
+    } else if (t.total > 0) {
+      hasPriced = true
+    }
 
     if (t.tps !== null && t.durationSec !== null && t.tps > 0) {
       weightedGenTokens += t.output + t.reasoning
@@ -820,11 +877,17 @@ function computeTurnSummary(
     }
   }
 
-  return {
-    tokens: {
+  const finalTokens = applyCostAvailabilityFlags(
+    {
       ...tokens,
       costUsd: +tokens.costUsd.toFixed(6)
     },
+    hasPriced,
+    hasUnpriced
+  )
+
+  return {
+    tokens: finalTokens,
     tps: {
       liveTps: +(latestTps || avgTps).toFixed(1),
       avgTps,
@@ -1290,7 +1353,10 @@ function aggregatePeriod(
   const rangeEndMs = buckets[buckets.length - 1].endMs
 
   const totalTokens = emptyTokenBreakdown()
+  let totalHasPriced = false
+  let totalHasUnpriced = false
   let prevTotalTokens = 0
+  const bucketCostFlags = buckets.map(() => ({ hasPriced: false, hasUnpriced: false }))
 
   let totalGenOut = 0
   let totalDurSec = 0
@@ -1320,7 +1386,14 @@ function aggregatePeriod(
   >()
   const perProjectMap = new Map<
     string,
-    { label: string; tokens: TokenBreakdown; sessionIds: Set<string>; prov: ProvenanceAccumulator }
+    {
+      label: string
+      tokens: TokenBreakdown
+      hasPriced: boolean
+      hasUnpriced: boolean
+      sessionIds: Set<string>
+      prov: ProvenanceAccumulator
+    }
   >()
   const perBotMap = new Map<
     string,
@@ -1328,6 +1401,8 @@ function aggregatePeriod(
       label: string
       isManual: boolean
       tokens: TokenBreakdown
+      hasPriced: boolean
+      hasUnpriced: boolean
       sessionIds: Set<string>
       prov: ProvenanceAccumulator
     }
@@ -1359,7 +1434,7 @@ function aggregatePeriod(
       }
 
       const resolvedTurnModel = turn.model || session.modelLabel
-      const turnCost = pricing.computeCostUsd(
+      const turnEst = pricing.estimateCost(
         agent,
         resolvedTurnModel,
         {
@@ -1371,6 +1446,8 @@ function aggregatePeriod(
         },
         turn.explicitCostUsd
       )
+      const turnCost = turnEst.costUsd
+      const turnCostUnavailable = turnEst.costUnavailable
 
       totalTokens.input += turn.input
       totalTokens.output += turn.output
@@ -1379,9 +1456,25 @@ function aggregatePeriod(
       totalTokens.cacheWrite += turn.cacheWrite
       totalTokens.total += turn.total
       totalTokens.costUsd += turnCost
+      if (turnCostUnavailable) totalHasUnpriced = true
+      else if (turn.total > 0) totalHasPriced = true
 
-      addToProvenanceAccumulator(periodProv, session.provenance, turn.total, turnCost, sessionKey)
-      addToProvenanceAccumulator(perAgentProv[agent], session.provenance, turn.total, turnCost, sessionKey)
+      addToProvenanceAccumulator(
+        periodProv,
+        session.provenance,
+        turn.total,
+        turnCost,
+        sessionKey,
+        turnCostUnavailable
+      )
+      addToProvenanceAccumulator(
+        perAgentProv[agent],
+        session.provenance,
+        turn.total,
+        turnCost,
+        sessionKey,
+        turnCostUnavailable
+      )
 
       const resolvedTurn = turn.model ? turn : { ...turn, model: resolvedTurnModel }
       perAgentTurns[agent].push(resolvedTurn)
@@ -1398,13 +1491,22 @@ function aggregatePeriod(
         perModelMap.set(modelKey, modelBucket)
       }
       modelBucket.turns.push(resolvedTurn)
-      addToProvenanceAccumulator(modelBucket.prov, session.provenance, turn.total, turnCost, sessionKey)
+      addToProvenanceAccumulator(
+        modelBucket.prov,
+        session.provenance,
+        turn.total,
+        turnCost,
+        sessionKey,
+        turnCostUnavailable
+      )
 
       let projBucket = perProjectMap.get(projectKey)
       if (!projBucket) {
         projBucket = {
           label: projectLabel,
           tokens: emptyTokenBreakdown(),
+          hasPriced: false,
+          hasUnpriced: false,
           sessionIds: new Set(),
           prov: createProvenanceAccumulator()
         }
@@ -1417,8 +1519,17 @@ function aggregatePeriod(
       projBucket.tokens.cacheWrite += turn.cacheWrite
       projBucket.tokens.total += turn.total
       projBucket.tokens.costUsd += turnCost
+      if (turnCostUnavailable) projBucket.hasUnpriced = true
+      else if (turn.total > 0) projBucket.hasPriced = true
       projBucket.sessionIds.add(session.state.sessionId)
-      addToProvenanceAccumulator(projBucket.prov, session.provenance, turn.total, turnCost, sessionKey)
+      addToProvenanceAccumulator(
+        projBucket.prov,
+        session.provenance,
+        turn.total,
+        turnCost,
+        sessionKey,
+        turnCostUnavailable
+      )
 
       let botBucket = perBotMap.get(botKey)
       if (!botBucket) {
@@ -1426,6 +1537,8 @@ function aggregatePeriod(
           label: botLabel,
           isManual: botIsManual,
           tokens: emptyTokenBreakdown(),
+          hasPriced: false,
+          hasUnpriced: false,
           sessionIds: new Set(),
           prov: createProvenanceAccumulator()
         }
@@ -1438,8 +1551,17 @@ function aggregatePeriod(
       botBucket.tokens.cacheWrite += turn.cacheWrite
       botBucket.tokens.total += turn.total
       botBucket.tokens.costUsd += turnCost
+      if (turnCostUnavailable) botBucket.hasUnpriced = true
+      else if (turn.total > 0) botBucket.hasPriced = true
       botBucket.sessionIds.add(sessionKey)
-      addToProvenanceAccumulator(botBucket.prov, session.provenance, turn.total, turnCost, sessionKey)
+      addToProvenanceAccumulator(
+        botBucket.prov,
+        session.provenance,
+        turn.total,
+        turnCost,
+        sessionKey,
+        turnCostUnavailable
+      )
 
       if (turn.tps !== null && turn.durationSec !== null && turn.tps > 0) {
         totalGenOut += turn.output + turn.reasoning
@@ -1457,6 +1579,8 @@ function aggregatePeriod(
           b.totalTokens += turn.total
           b.costUsd = +(b.costUsd + turnCost).toFixed(6)
           b.byAgent[agent] += turn.total
+          if (turnCostUnavailable) bucketCostFlags[i].hasUnpriced = true
+          else if (turn.total > 0) bucketCostFlags[i].hasPriced = true
           break
         }
       }
@@ -1464,6 +1588,10 @@ function aggregatePeriod(
   }
 
   totalTokens.costUsd = +totalTokens.costUsd.toFixed(6)
+  applyCostAvailabilityFlags(totalTokens, totalHasPriced, totalHasUnpriced)
+  for (let i = 0; i < buckets.length; i++) {
+    applyCostAvailabilityFlags(buckets[i], bucketCostFlags[i].hasPriced, bucketCostFlags[i].hasUnpriced)
+  }
   const avgTps = totalDurSec > 0 ? +(totalGenOut / totalDurSec).toFixed(1) : 0
 
   const byAgent: AgentSummaryRow[] = agents
@@ -1539,6 +1667,16 @@ function aggregatePeriod(
       if (includeProvenance) mergeProvenanceAccumulators(otherProv, entry.prov)
     }
     otherTokens.costUsd = +otherTokens.costUsd.toFixed(6)
+    Object.assign(
+      otherTokens,
+      mergeCostAvailabilityState(
+        remainder.map(({ sub }) => ({
+          totalTokens: sub.tokens.total,
+          costUnavailable: sub.tokens.costUnavailable,
+          hasUnpricedCost: sub.tokens.hasUnpricedCost
+        }))
+      )
+    )
     const otherAvgTps = weightedTpsDen > 0 ? +(weightedTpsNum / weightedTpsDen).toFixed(1) : 0
     const sharePercent =
       totalTokens.total > 0 ? +((otherTokens.total / totalTokens.total) * 100).toFixed(1) : 0
@@ -1570,6 +1708,7 @@ function aggregatePeriod(
     .slice(0, MAX_PROJECT_ROWS)
     .map(([projectKey, entry]) => {
       entry.tokens.costUsd = +entry.tokens.costUsd.toFixed(6)
+      applyCostAvailabilityFlags(entry.tokens, entry.hasPriced, entry.hasUnpriced)
       const sharePercent =
         totalTokens.total > 0 ? +((entry.tokens.total / totalTokens.total) * 100).toFixed(1) : 0
       return {
@@ -1587,6 +1726,8 @@ function aggregatePeriod(
   if (sortedProjectEntries.length > MAX_PROJECT_ROWS) {
     const remainder = sortedProjectEntries.slice(MAX_PROJECT_ROWS)
     const otherTokens = emptyTokenBreakdown()
+    let otherHasPriced = false
+    let otherHasUnpriced = false
     const otherSessionIds = new Set<string>()
     const otherProv = createProvenanceAccumulator()
     for (const [, entry] of remainder) {
@@ -1597,10 +1738,13 @@ function aggregatePeriod(
       otherTokens.cacheWrite += entry.tokens.cacheWrite
       otherTokens.total += entry.tokens.total
       otherTokens.costUsd += entry.tokens.costUsd
+      if (entry.hasPriced) otherHasPriced = true
+      if (entry.hasUnpriced) otherHasUnpriced = true
       for (const sid of entry.sessionIds) otherSessionIds.add(sid)
       if (includeProvenance) mergeProvenanceAccumulators(otherProv, entry.prov)
     }
     otherTokens.costUsd = +otherTokens.costUsd.toFixed(6)
+    applyCostAvailabilityFlags(otherTokens, otherHasPriced, otherHasUnpriced)
     const sharePercent =
       totalTokens.total > 0 ? +((otherTokens.total / totalTokens.total) * 100).toFixed(1) : 0
     byProject.push({
@@ -1629,6 +1773,7 @@ function aggregatePeriod(
     .slice(0, MAX_BOT_ROWS)
     .map(([botKey, entry]) => {
       entry.tokens.costUsd = +entry.tokens.costUsd.toFixed(6)
+      applyCostAvailabilityFlags(entry.tokens, entry.hasPriced, entry.hasUnpriced)
       const sharePercent =
         totalTokens.total > 0 ? +((entry.tokens.total / totalTokens.total) * 100).toFixed(1) : 0
       return {
@@ -1647,6 +1792,8 @@ function aggregatePeriod(
   if (sortedBotEntries.length > MAX_BOT_ROWS) {
     const remainder = sortedBotEntries.slice(MAX_BOT_ROWS)
     const otherTokens = emptyTokenBreakdown()
+    let otherHasPriced = false
+    let otherHasUnpriced = false
     const otherSessionIds = new Set<string>()
     const otherProv = createProvenanceAccumulator()
     for (const [, entry] of remainder) {
@@ -1657,10 +1804,13 @@ function aggregatePeriod(
       otherTokens.cacheWrite += entry.tokens.cacheWrite
       otherTokens.total += entry.tokens.total
       otherTokens.costUsd += entry.tokens.costUsd
+      if (entry.hasPriced) otherHasPriced = true
+      if (entry.hasUnpriced) otherHasUnpriced = true
       for (const sid of entry.sessionIds) otherSessionIds.add(sid)
       if (includeProvenance) mergeProvenanceAccumulators(otherProv, entry.prov)
     }
     otherTokens.costUsd = +otherTokens.costUsd.toFixed(6)
+    applyCostAvailabilityFlags(otherTokens, otherHasPriced, otherHasUnpriced)
     const sharePercent =
       totalTokens.total > 0 ? +((otherTokens.total / totalTokens.total) * 100).toFixed(1) : 0
     byBot.push({
@@ -1913,6 +2063,16 @@ export function buildDashboardSnapshot(
     }
   }
   liveTokens.costUsd = +liveTokens.costUsd.toFixed(6)
+  Object.assign(
+    liveTokens,
+    mergeCostAvailabilityState(
+      liveCards.map((c) => ({
+        totalTokens: c.tokens.total,
+        costUnavailable: c.tokens.costUnavailable,
+        hasUnpricedCost: c.tokens.hasUnpricedCost
+      }))
+    )
+  )
 
   const avgAcrossLive = fallbackAvgCount > 0 ? +(fallbackAvgSum / fallbackAvgCount).toFixed(1) : 0
 
