@@ -57,7 +57,11 @@ export const BUILTIN_MODEL_RATES: Record<string, ModelRatePerMillion> = {
   'gpt-5-mini': { input: 0.25, output: 2.0, cacheRead: 0.025, cacheWrite: 0.25 },
   'gpt-4.1': { input: 2.0, output: 8.0, cacheRead: 0.5, cacheWrite: 2.0 },
   'gpt-4.1-mini': { input: 0.4, output: 1.6, cacheRead: 0.1, cacheWrite: 0.4 },
+  'o1': { input: 15.0, output: 60.0, cacheRead: 7.5, cacheWrite: 15.0 },
+  'o1-mini': { input: 1.1, output: 4.4, cacheRead: 0.55, cacheWrite: 1.1 },
+  'o1-pro': { input: 150.0, output: 600.0, cacheRead: 150.0, cacheWrite: 150.0 },
   'o3': { input: 2.0, output: 8.0, cacheRead: 0.5, cacheWrite: 2.0 },
+  'o3-mini': { input: 1.1, output: 4.4, cacheRead: 0.55, cacheWrite: 1.1 },
   'o4-mini': { input: 1.1, output: 4.4, cacheRead: 0.275, cacheWrite: 1.1 },
 
   // Google Gemini & Antigravity family
@@ -89,16 +93,23 @@ const DEFAULT_AGENT_FALLBACK_MODEL: Record<AgentKind, string> = {
   gemini: 'gemini-2.5-pro'
 }
 
+const BEDROCK_PROVIDER_RE = /^(?:(?:us|eu|apac|global|jp|au)\.)?(anthropic|openai|google|deepseek)\./
+const NON_STANDARD_PRICING_VARIANT_RE = /:(?:batch|tee|nitro|floor|free|exacto|extended)$/i
+
+function isNonStandardPricingVariant(rawId: string): boolean {
+  return NON_STANDARD_PRICING_VARIANT_RE.test(rawId.trim())
+}
+
 export function normalizeModelId(raw: string | null | undefined): string {
   if (!raw) return ''
   let s = raw.trim().toLowerCase()
   if (s === '<synthetic>' || s === 'unknown' || s === 'default') return ''
-  // Strip Bedrock regional prefixes like "us.anthropic." or "eu.deepseek."
-  s = s.replace(/^(us|eu|apac)\.(anthropic|openai|google|deepseek)\./, '')
-  // Strip provider prefix like "anthropic/claude-..." or "models/gemini-..."
+  // Strip provider/gateway path prefix like "anthropic/claude-...", "models/gemini-...", or "bedrock/us.anthropic.claude-..."
   const slashIdx = s.lastIndexOf('/')
   if (slashIdx >= 0) s = s.slice(slashIdx + 1)
-  // Strip variant suffixes like ":thinking", ":free", ":beta"
+  // Strip Bedrock regional or unprefixed provider qualifiers like "us.anthropic.", "global.anthropic.", or "anthropic."
+  s = s.replace(BEDROCK_PROVIDER_RE, '')
+  // Strip variant suffixes like ":thinking", ":free", ":beta", or Bedrock ":0"
   const colonIdx = s.indexOf(':')
   if (colonIdx > 0) s = s.slice(0, colonIdx)
   // Strip Claude context window suffixes like "opus[1m]" -> "opus"
@@ -137,6 +148,17 @@ export function providerLabelForAgent(agent: AgentKind, model?: string | null): 
   }
 }
 
+function parseStrictRateNumber(v: unknown): number {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : Number.NaN
+  if (typeof v === 'string') {
+    const trimmed = v.trim()
+    if (!trimmed) return Number.NaN
+    const n = Number(trimmed)
+    return Number.isFinite(n) ? n : Number.NaN
+  }
+  return Number.NaN
+}
+
 function isReasonableRate(v: number): boolean {
   return Number.isFinite(v) && v >= 0 && v <= 1000
 }
@@ -154,24 +176,22 @@ export function parseModelsDevPayload(payload: unknown): Record<string, ModelRat
 
     for (const [rawId, entry] of Object.entries(models)) {
       if (!entry || typeof entry !== 'object') continue
+      if (isNonStandardPricingVariant(rawId)) continue
       const cost = (entry as { cost?: Record<string, unknown> }).cost
       if (!cost || typeof cost !== 'object') continue
-      const input = Number(cost.input)
-      const output = Number(cost.output)
+      const input = parseStrictRateNumber(cost.input)
+      const output = parseStrictRateNumber(cost.output)
       if (!isReasonableRate(input) || !isReasonableRate(output) || (input <= 0 && output <= 0)) {
         continue
       }
-      const crRaw = Number(cost.cache_read)
-      const cwRaw = Number(cost.cache_write)
+      const crRaw = parseStrictRateNumber(cost.cache_read)
+      const cwRaw = parseStrictRateNumber(cost.cache_write)
       const cacheRead = isReasonableRate(crRaw) ? crRaw : +(input * 0.1).toFixed(4)
       const cacheWrite = isReasonableRate(cwRaw) ? cwRaw : input
+      const hasVariantSuffix = rawId.includes(':')
       const norm = normalizeModelId(rawId)
-      if (norm) {
-        const rate: ModelRatePerMillion = { input, output, cacheRead, cacheWrite }
-        out[norm] = rate
-        if (providerName === 'deepseek' && !norm.startsWith('deepseek/')) {
-          out[`deepseek/${norm}`] = rate
-        }
+      if (norm && (!hasVariantSuffix || !out[norm])) {
+        out[norm] = { input, output, cacheRead, cacheWrite }
       }
     }
   }
@@ -188,11 +208,12 @@ export function parseOpenRouterPayload(payload: unknown): Record<string, ModelRa
     if (!item || typeof item !== 'object') continue
     const id = String((item as { id?: unknown }).id ?? '')
     if (!/^(anthropic|openai|google|deepseek)\//i.test(id)) continue
+    if (isNonStandardPricingVariant(id)) continue
     const pricing = (item as { pricing?: Record<string, unknown> }).pricing
     if (!pricing || typeof pricing !== 'object') continue
     // OpenRouter pricing is USD per single token -> multiply by 1_000_000 (reject negative "-1" dynamic sentinels)
-    const promptPerTok = Number(pricing.prompt)
-    const completionPerTok = Number(pricing.completion)
+    const promptPerTok = parseStrictRateNumber(pricing.prompt)
+    const completionPerTok = parseStrictRateNumber(pricing.completion)
     if (!Number.isFinite(promptPerTok) || !Number.isFinite(completionPerTok)) continue
     if (promptPerTok < 0 || completionPerTok < 0) continue
     if (promptPerTok === 0 && completionPerTok === 0) continue
@@ -201,8 +222,8 @@ export function parseOpenRouterPayload(payload: unknown): Record<string, ModelRa
     const output = +(completionPerTok * 1_000_000).toFixed(4)
     if (!isReasonableRate(input) || !isReasonableRate(output)) continue
 
-    const cacheReadRaw = Number(pricing.input_cache_read)
-    const cacheWriteRaw = Number(pricing.input_cache_write)
+    const cacheReadRaw = parseStrictRateNumber(pricing.input_cache_read)
+    const cacheWriteRaw = parseStrictRateNumber(pricing.input_cache_write)
     const cacheRead =
       Number.isFinite(cacheReadRaw) && cacheReadRaw >= 0 && cacheReadRaw * 1_000_000 <= 1000
         ? +(cacheReadRaw * 1_000_000).toFixed(4)
@@ -215,11 +236,7 @@ export function parseOpenRouterPayload(payload: unknown): Record<string, ModelRa
     const hasVariantSuffix = id.includes(':')
     const norm = normalizeModelId(id)
     if (norm && (!hasVariantSuffix || !out[norm])) {
-      const rate: ModelRatePerMillion = { input, output, cacheRead, cacheWrite }
-      out[norm] = rate
-      if (/^deepseek\//i.test(id)) {
-        out[`deepseek/${norm}`] = rate
-      }
+      out[norm] = { input, output, cacheRead, cacheWrite }
     }
   }
   return out
@@ -227,29 +244,58 @@ export function parseOpenRouterPayload(payload: unknown): Record<string, ModelRa
 
 type KnownVendor = 'anthropic' | 'openai' | 'google' | 'deepseek'
 
+const HOST_NEUTRAL_GATEWAYS = new Set([
+  'google-vertex',
+  'vertex',
+  'vertex_ai',
+  'bedrock',
+  'amazon-bedrock',
+  'openrouter'
+])
+
+function mapKnownSingleVendor(segment: string): KnownVendor | null {
+  if (segment === 'anthropic') return 'anthropic'
+  if (segment === 'openai' || segment === 'openai-codex') return 'openai'
+  if (segment === 'deepseek') return 'deepseek'
+  if (segment === 'google') return 'google'
+  return null
+}
+
 function extractExplicitProvider(raw: string | null | undefined): KnownVendor | 'other' | null {
   if (!raw) return null
   const s = raw.trim().toLowerCase()
   if (!s || s === '<synthetic>' || s === 'unknown' || s === 'default') return null
-  const bedrock = s.match(/^(?:us|eu|apac)\.(anthropic|openai|google|deepseek)\./)
-  if (bedrock) return bedrock[1] as KnownVendor
   const slashIdx = s.lastIndexOf('/')
   if (slashIdx > 0) {
     const parts = s.slice(0, slashIdx).split('/').filter(Boolean)
     const parent = parts[parts.length - 1]
-    if (parent === 'anthropic') return 'anthropic'
-    if (parent === 'openai') return 'openai'
-    if (parent === 'deepseek') return 'deepseek'
-    if (parent === 'google' || parent === 'google-vertex' || parent === 'vertex') return 'google'
+    const tail = s.slice(slashIdx + 1)
+
+    const directVendor = mapKnownSingleVendor(parent)
+    if (directVendor) return directVendor
+
+    if (HOST_NEUTRAL_GATEWAYS.has(parent)) {
+      const tailBedrock = tail.match(BEDROCK_PROVIDER_RE)
+      return tailBedrock ? (tailBedrock[1] as KnownVendor) : null
+    }
+
     if (parent === 'models') {
       const prev = parts.length >= 2 ? parts[parts.length - 2] : null
-      if (!prev || prev === 'google' || prev === 'google-vertex' || prev === 'vertex') {
-        return 'google'
+      if (!prev) return 'google'
+      const prevVendor = mapKnownSingleVendor(prev)
+      if (prevVendor) return prevVendor
+      if (HOST_NEUTRAL_GATEWAYS.has(prev)) {
+        const tailBedrock = tail.match(BEDROCK_PROVIDER_RE)
+        return tailBedrock ? (tailBedrock[1] as KnownVendor) : null
       }
       return 'other'
     }
+
     return 'other'
   }
+
+  const bedrock = s.match(BEDROCK_PROVIDER_RE)
+  if (bedrock) return bedrock[1] as KnownVendor
   return null
 }
 
@@ -501,29 +547,36 @@ export class PricingEngine {
       return null
     }
 
-    if (Object.prototype.hasOwnProperty.call(this.rates, norm) && this.rates[norm]) {
-      const matchedVendor = inferVendorFromModelId(norm)
-      if (!explicitProvider || !matchedVendor || matchedVendor === explicitProvider) {
-        return this.rates[norm]
-      }
+    const normVendor = inferVendorFromModelId(norm)
+    if (explicitProvider && normVendor && normVendor !== explicitProvider) {
+      return null
     }
 
-    // Longest-prefix hyphen-boundary match so "gpt-5-mini-preview" matches "gpt-5-mini" before "gpt-5"
+    if (Object.prototype.hasOwnProperty.call(this.rates, norm) && this.rates[norm]) {
+      return this.rates[norm]
+    }
+
+    // Longest-prefix hyphen-boundary match (forward-only) so "gpt-5-mini-preview" matches "gpt-5-mini" before "gpt-5"
+    // without allowing bare names like "deepseek", "gemini", or "o4" to be hijacked by longer sub-variants.
     for (const knownId of this.sortedKnownIds) {
       if (knownId.includes('/')) continue
       if (explicitProvider) {
         const knownVendor = inferVendorFromModelId(knownId)
         if (knownVendor && knownVendor !== explicitProvider) continue
       }
-      if (norm.startsWith(`${knownId}-`) || knownId.startsWith(`${norm}-`)) {
+      if (norm.startsWith(`${knownId}-`)) {
         return this.rates[knownId]
       }
     }
 
     // Vendor-scoped heuristics: never cross-match across providers or arbitrary custom models.
     const isDeepSeek =
-      explicitProvider === 'deepseek' || norm.startsWith('deepseek-') || norm === 'deepseek'
+      explicitProvider === 'deepseek' ||
+      (!explicitProvider && (norm.startsWith('deepseek-') || norm === 'deepseek'))
     if (isDeepSeek) {
+      if (norm === 'deepseek') {
+        return this.rates['deepseek-chat'] || BUILTIN_MODEL_RATES['deepseek-chat']
+      }
       if (norm.includes('flash')) {
         return (
           this.rates['deepseek-flash'] ||
@@ -548,8 +601,8 @@ export class PricingEngine {
 
     const isAnthropic =
       explicitProvider === 'anthropic' ||
-      norm.startsWith('claude-') ||
-      /^(?:opus|sonnet|haiku|fable)(?:-|$)/.test(norm)
+      (!explicitProvider &&
+        (norm.startsWith('claude-') || /^(?:opus|sonnet|haiku|fable)(?:-|$)/.test(norm)))
     if (isAnthropic) {
       if (norm.includes('opus')) return this.rates['claude-opus-5-5'] || BUILTIN_MODEL_RATES['claude-opus-5-5']
       if (norm.includes('fable') || norm.includes('sonnet')) {
@@ -560,7 +613,8 @@ export class PricingEngine {
     }
 
     const isGoogle =
-      explicitProvider === 'google' || norm.startsWith('gemini-') || norm === 'gemini'
+      explicitProvider === 'google' ||
+      (!explicitProvider && (norm.startsWith('gemini-') || norm === 'gemini'))
     if (isGoogle) {
       if (norm.includes('lite')) {
         return (
@@ -585,10 +639,11 @@ export class PricingEngine {
 
     const isOpenAi =
       explicitProvider === 'openai' ||
-      norm.startsWith('gpt-') ||
-      norm.startsWith('chatgpt-') ||
-      norm.startsWith('codex-') ||
-      /^o[134](?:-|$)/.test(norm)
+      (!explicitProvider &&
+        (norm.startsWith('gpt-') ||
+          norm.startsWith('chatgpt-') ||
+          norm.startsWith('codex-') ||
+          /^o[134](?:-|$)/.test(norm)))
     if (isOpenAi) {
       if (norm.includes('nano')) {
         return (

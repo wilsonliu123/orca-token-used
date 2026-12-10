@@ -155,7 +155,7 @@ describe('DeepSeek pricing ingestion & cross-provider heuristic isolation', () =
         }
       ]
     })
-    // Unprefixed normalized keys
+    // Unprefixed normalized keys only (no redundant deepseek/deepseek-* duplicate keys)
     assert.deepEqual(orParsed['deepseek-v4-pro'], {
       input: 0.56,
       output: 1.54,
@@ -164,9 +164,9 @@ describe('DeepSeek pricing ingestion & cross-provider heuristic isolation', () =
     })
     assert.equal(orParsed['deepseek-v4.1-flash-1017'].input, 0.12)
     assert.equal(orParsed['deepseek-chat'].input, 0.28)
-    // Prefixed keys preserved for deepseek/deepseek-* compatibility
-    assert.deepEqual(orParsed['deepseek/deepseek-v4-pro'], orParsed['deepseek-v4-pro'])
-    assert.deepEqual(orParsed['deepseek/deepseek-chat'], orParsed['deepseek-chat'])
+    assert.equal(orParsed['deepseek/deepseek-v4-pro'], undefined)
+    assert.equal(orParsed['deepseek/deepseek-chat'], undefined)
+    assert.equal(mdParsed['deepseek/deepseek-flash'], undefined)
 
     // Verify syncOnline uses strictly the existing 2 endpoints (zero extra requests)
     const fetchedUrls: string[] = []
@@ -643,5 +643,342 @@ describe('Honest costUnavailable propagation across aggregator, quotas, panel UI
     assert.ok(otherProj, 'Expected Other (+N) project row')
     assert.equal(otherProj!.tokens.costUnavailable, true)
     assert.equal(otherProj!.tokens.costUsd, 0)
+  })
+})
+
+describe('Round 1 review regressions: gateways/Bedrock/o1, variant/null parsing, forward-only prefix, and provenance share fallback', () => {
+  test('Item 1: openai-codex, Bedrock (unprefixed/global/jp/au), Vertex/publishers, host-neutral gateways, conflict guards, and offline o1', () => {
+    const engine = new PricingEngine()
+
+    // openai-codex/* maps to OpenAI
+    assert.deepEqual(
+      engine.resolveRate('codex', 'openai-codex/gpt-6.1-sol'),
+      BUILTIN_MODEL_RATES['gpt-6.1-sol']
+    )
+    assert.deepEqual(
+      engine.resolveRate('codex', 'openai-codex/gpt-5-mini-preview'),
+      BUILTIN_MODEL_RATES['gpt-5-mini']
+    )
+
+    // Bedrock: unprefixed and global/jp/au cross-region inference profiles
+    assert.deepEqual(
+      engine.resolveRate('claude', 'anthropic.claude-sonnet-4-5-20250929-v1:0'),
+      BUILTIN_MODEL_RATES['claude-sonnet-4-5']
+    )
+    assert.deepEqual(
+      engine.resolveRate('claude', 'global.anthropic.claude-opus-4-6-v1:0'),
+      BUILTIN_MODEL_RATES['claude-opus-4-6']
+    )
+    assert.deepEqual(
+      engine.resolveRate('claude', 'jp.anthropic.claude-sonnet-4-5-20250929-v1:0'),
+      BUILTIN_MODEL_RATES['claude-sonnet-4-5']
+    )
+    assert.deepEqual(
+      engine.resolveRate('claude', 'au.anthropic.claude-haiku-4-5-20251001-v1:0'),
+      BUILTIN_MODEL_RATES['claude-haiku-4-5']
+    )
+    assert.deepEqual(
+      engine.resolveRate('claude', 'bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0'),
+      BUILTIN_MODEL_RATES['claude-sonnet-4-5']
+    )
+    assert.deepEqual(
+      engine.resolveRate('claude', 'amazon-bedrock/global.deepseek.deepseek-v4-pro'),
+      BUILTIN_MODEL_RATES['deepseek-v4-pro']
+    )
+
+    // Multi-vendor cloud gateways are host-neutral: google-vertex/claude-opus-4-1 gets exact $15/$75, NOT 3x cheaper opus-5-5!
+    const vertexOpus41 = engine.resolveRate('claude', 'google-vertex/claude-opus-4-1')
+    assert.deepEqual(vertexOpus41, BUILTIN_MODEL_RATES['claude-opus-4-1'])
+    assert.equal(vertexOpus41?.input, 15)
+    assert.equal(vertexOpus41?.output, 75)
+
+    assert.deepEqual(
+      engine.resolveRate('claude', 'vertex_ai/claude-sonnet-4-6'),
+      BUILTIN_MODEL_RATES['claude-sonnet-4-6']
+    )
+    assert.deepEqual(
+      engine.resolveRate('gemini', 'google-vertex/gemini-3-flash'),
+      BUILTIN_MODEL_RATES['gemini-3-flash']
+    )
+    assert.deepEqual(
+      engine.resolveRate('claude', 'openrouter/deepseek-flash'),
+      BUILTIN_MODEL_RATES['deepseek-flash']
+    )
+    // Unknown custom models under host-neutral gateways still honestly return null
+    assert.equal(engine.resolveRate('gemini', 'google-vertex/custom-foo-7b'), null)
+    assert.equal(engine.resolveRate('claude', 'vertex/my-internal-flash'), null)
+    assert.equal(engine.resolveRate('codex', 'openrouter/custom-foo-mini'), null)
+
+    // Vertex publishers/<pub>/models/<id> paths
+    assert.deepEqual(
+      engine.resolveRate(
+        'claude',
+        'projects/p/locations/us-east5/publishers/anthropic/models/claude-opus-4-1'
+      ),
+      BUILTIN_MODEL_RATES['claude-opus-4-1']
+    )
+    assert.deepEqual(
+      engine.resolveRate('claude', 'publishers/deepseek/models/deepseek-v4-pro'),
+      BUILTIN_MODEL_RATES['deepseek-v4-pro']
+    )
+    assert.deepEqual(
+      engine.resolveRate('codex', 'publishers/openai/models/gpt-5'),
+      BUILTIN_MODEL_RATES['gpt-5']
+    )
+    assert.equal(
+      engine.resolveRate('claude', 'publishers/meta/models/llama-3.3-70b'),
+      null
+    )
+
+    // Conflicting single-vendor prefix MUST NEVER fall through to another vendor's heuristics
+    assert.equal(engine.resolveRate('claude', 'google/claude-opus-4-1'), null)
+    assert.equal(engine.resolveRate('codex', 'openai/claude-sonnet-4-6'), null)
+    assert.equal(engine.resolveRate('gemini', 'deepseek/gemini-3-flash'), null)
+    assert.equal(engine.resolveRate('claude', 'anthropic/gpt-5-mini'), null)
+
+    // OpenAI o1 family works offline without regressing to costUnavailable
+    assert.deepEqual(engine.resolveRate('codex', 'o1'), BUILTIN_MODEL_RATES['o1'])
+    assert.deepEqual(engine.resolveRate('codex', 'o1-preview'), BUILTIN_MODEL_RATES['o1'])
+    assert.deepEqual(engine.resolveRate('codex', 'o1-2024-12-17'), BUILTIN_MODEL_RATES['o1'])
+    assert.deepEqual(engine.resolveRate('codex', 'o1-mini'), BUILTIN_MODEL_RATES['o1-mini'])
+    assert.deepEqual(engine.resolveRate('codex', 'o1-pro'), BUILTIN_MODEL_RATES['o1-pro'])
+    assert.deepEqual(engine.resolveRate('codex', 'o3-mini-high'), BUILTIN_MODEL_RATES['o3-mini'])
+    const o1Est = engine.estimateCost('codex', 'o1-preview', { input: 1_000_000, output: 1_000_000 })
+    assert.equal(o1Est.costUnavailable, false)
+    assert.equal(o1Est.costUsd, 75)
+  })
+
+  test('Items 3, 4 & 5: variant/batch skipping, forward-only prefix matching, and strict null/empty rate parsing', async () => {
+    // Item 3: models.dev variant protection + skipping :batch/:tee/:nitro/:floor/:free in both parsers
+    const mdParsed = parseModelsDevPayload({
+      deepseek: {
+        models: {
+          'deepseek-flash': { cost: { input: 0.15, output: 0.6, cache_read: 0.003 } },
+          'deepseek-flash:thinking': { cost: { input: 0.99, output: 3.99, cache_read: 0.5 } },
+          'deepseek-v4-pro:batch': { cost: { input: 0.05, output: 0.1, cache_read: 0.001 } },
+          'deepseek-v4-pro:tee': { cost: { input: 2.0, output: 6.0, cache_read: 0.1 } }
+        }
+      },
+      openai: {
+        models: {
+          // Item 5: null / "" cache rates must fall back to default ratios (NOT 0), and null input must be skipped
+          'gpt-5': { cost: { input: 1.25, output: 10.0, cache_read: null, cache_write: '' } },
+          'gpt-bad-null': { cost: { input: null, output: 10.0 } },
+          'gpt-bad-empty': { cost: { input: '', output: 10.0 } },
+          'gpt-bad-bool': { cost: { input: false, output: 10.0 } }
+        }
+      }
+    })
+    assert.equal(mdParsed['deepseek-flash'].input, 0.15, ':thinking after base must not overwrite base rate')
+    assert.equal(mdParsed['deepseek-v4-pro'], undefined, 'batch/tee-only entries must be skipped')
+    assert.deepEqual(mdParsed['gpt-5'], {
+      input: 1.25,
+      output: 10.0,
+      cacheRead: 0.125,
+      cacheWrite: 1.25
+    })
+    assert.equal(mdParsed['gpt-bad-null'], undefined)
+    assert.equal(mdParsed['gpt-bad-empty'], undefined)
+    assert.equal(mdParsed['gpt-bad-bool'], undefined)
+
+    const orParsed = parseOpenRouterPayload({
+      data: [
+        // Only non-standard routing/batch variants for deepseek-flash -> must be skipped
+        {
+          id: 'deepseek/deepseek-flash:batch',
+          pricing: { prompt: '0.00000001', completion: '0.00000002' }
+        },
+        {
+          id: 'deepseek/deepseek-flash:nitro',
+          pricing: { prompt: '0.0000009', completion: '0.000002' }
+        },
+        {
+          id: 'deepseek/deepseek-flash:floor',
+          pricing: { prompt: '0.00000002', completion: '0.00000004' }
+        },
+        // Item 5: null / "" cache rates fall back cleanly, null prompt is skipped
+        {
+          id: 'openai/gpt-5',
+          pricing: {
+            prompt: '0.00000125',
+            completion: '0.00001',
+            input_cache_read: null,
+            input_cache_write: ''
+          }
+        },
+        {
+          id: 'openai/gpt-null-prompt',
+          pricing: { prompt: null, completion: '0.00001' }
+        },
+        {
+          id: 'openai/gpt-empty-prompt',
+          pricing: { prompt: '  ', completion: '0.00001' }
+        }
+      ]
+    })
+    assert.equal(orParsed['deepseek-flash'], undefined, 'OpenRouter :batch/:nitro/:floor must be skipped')
+    assert.deepEqual(orParsed['gpt-5'], {
+      input: 1.25,
+      output: 10.0,
+      cacheRead: 0.125,
+      cacheWrite: 1.25
+    })
+    assert.equal(orParsed['gpt-null-prompt'], undefined)
+    assert.equal(orParsed['gpt-empty-prompt'], undefined)
+
+    // Verify syncOnline does NOT let batch/tee-only online entries clobber BUILTIN_MODEL_RATES['deepseek-flash']
+    const engine = new PricingEngine(async (input) => {
+      const url = String(input)
+      if (url.includes('openrouter.ai')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'deepseek/deepseek-flash:batch',
+                pricing: { prompt: '0.00000001', completion: '0.00000002' }
+              }
+            ]
+          }),
+          { status: 200 }
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          deepseek: {
+            models: {
+              'deepseek-flash:tee': { cost: { input: 9.99, output: 19.99 } },
+              'deepseek-chat': { cost: { input: 0.28, output: 0.42, cache_read: 0.028 } }
+            }
+          }
+        }),
+        { status: 200 }
+      )
+    })
+    await engine.syncOnline(2000)
+    assert.deepEqual(engine.resolveRate('claude', 'deepseek-flash'), BUILTIN_MODEL_RATES['deepseek-flash'])
+
+    // Item 4: forward-only prefix matching prevents bare names from being hijacked by longer sub-variants
+    const fresh = new PricingEngine()
+    assert.deepEqual(
+      fresh.resolveRate('claude', 'deepseek'),
+      BUILTIN_MODEL_RATES['deepseek-chat'],
+      'Bare deepseek should resolve to deepseek-chat, not deepseek-v4-flash'
+    )
+    assert.deepEqual(
+      fresh.resolveRate('gemini', 'gemini'),
+      BUILTIN_MODEL_RATES['gemini-3-pro'],
+      'Bare gemini should resolve to gemini-3-pro, not gemini-3.5-flash-lite'
+    )
+    assert.equal(
+      fresh.resolveRate('codex', 'o4'),
+      null,
+      'Bare o4 must not be hijacked by o4-mini'
+    )
+  })
+
+  test('Item 2: Provenance bar and client tooltip fall back to token shares whenever any bucket or client has unavailable/partial cost', () => {
+    const now = Date.UTC(2026, 11, 10, 14, 0, 0)
+    const pricing = new PricingEngine()
+
+    // Case A: Orca 10M unknown tokens ($0, costUnavailable) vs External (Codex App) 10k known tokens ($0.05)
+    const orcaUnknown = makeTurnSession({
+      id: 'prov-orca-unk',
+      agent: 'claude',
+      now,
+      turns: [
+        {
+          key: 't1',
+          model: 'custom/internal-70b',
+          input: 8_000_000,
+          output: 2_000_000
+        }
+      ]
+    })
+    const extKnown = makeTurnSession({
+      id: 'prov-ext-known',
+      agent: 'codex',
+      now,
+      turns: [
+        {
+          key: 't2',
+          model: 'gpt-5.4',
+          input: 8_000,
+          output: 2_000
+        }
+      ]
+    })
+    extKnown.orcaObserved = false
+    extKnown.provenanceSignals = { originator: 'Codex Desktop', source: 'vscode' }
+
+    const snapA = buildDashboardSnapshot(
+      [orcaUnknown, extKnown],
+      emptyJournal(),
+      pricing,
+      emptyRuntime(),
+      now
+    )
+    const htmlA = renderDashboardShellHtml({
+      snap: snapA,
+      tab: 'day',
+      scope: 'all',
+      statsBreakdown: 'agent',
+      locale: 'en',
+      nowMs: now
+    })
+    // Must fall back to token shares: Orca ~99% (—), Ext ~1%, NOT inverted Orca 1% / Ext 99%!
+    assert.ok(htmlA.includes('Orca 99% (—)'), `Expected Orca 99% (—) in provenance legend, got snippet: ${htmlA.slice(htmlA.indexOf('tp-prov-strip'), htmlA.indexOf('tp-prov-strip') + 800)}`)
+    assert.ok(htmlA.includes('Ext 1% ($0.032)'), `Expected Ext 1% ($0.032) in provenance legend`)
+    // Row tooltip for project (contains both Orca and Codex App) also uses token shares
+    const htmlProjA = renderDashboardShellHtml({
+      snap: snapA,
+      tab: 'day',
+      scope: 'all',
+      statsBreakdown: 'project',
+      locale: 'en',
+      nowMs: now
+    })
+    assert.ok(htmlProjA.includes('Orca: 99% (—'), 'Expected Orca: 99% in client breakdown tooltip')
+    assert.ok(htmlProjA.includes('Codex App: 1% ($0.032'), 'Expected Codex App: 1% in client breakdown tooltip')
+
+    // Case B: Single bucket (Orca) has mixed known + unknown (hasUnpricedCost: true): 10M unknown + 10k known vs External 100k known
+    const orcaMixed = makeTurnSession({
+      id: 'prov-orca-mixed',
+      agent: 'claude',
+      now,
+      turns: [
+        { key: 'tm1', model: 'custom/internal-70b', input: 8_000_000, output: 2_000_000 },
+        { key: 'tm2', model: 'gpt-5.4', input: 8_000, output: 2_000 }
+      ]
+    })
+    const extLargerKnown = makeTurnSession({
+      id: 'prov-ext-larger',
+      agent: 'codex',
+      now,
+      turns: [
+        { key: 'tm3', model: 'gpt-5.4', input: 80_000, output: 20_000 }
+      ]
+    })
+    extLargerKnown.orcaObserved = false
+    extLargerKnown.provenanceSignals = { originator: 'Codex Desktop', source: 'vscode' }
+
+    const snapB = buildDashboardSnapshot(
+      [orcaMixed, extLargerKnown],
+      emptyJournal(),
+      pricing,
+      emptyRuntime(),
+      now
+    )
+    const htmlB = renderDashboardShellHtml({
+      snap: snapB,
+      tab: 'day',
+      scope: 'all',
+      statsBreakdown: 'project',
+      locale: 'en',
+      nowMs: now
+    })
+    assert.ok(htmlB.includes('Orca 99% ($0.032*)'), 'Expected Orca 99% ($0.032*) under token-share fallback')
+    assert.ok(htmlB.includes('Ext 1% ($0.320)'), 'Expected Ext 1% ($0.320) under token-share fallback')
+    assert.ok(htmlB.includes('Orca: 99% ($0.032*'), 'Expected Orca: 99% in client tooltip for partial bucket')
+    assert.ok(htmlB.includes('Codex App: 1% ($0.320'), 'Expected Codex App: 1% in client tooltip for partial bucket')
   })
 })

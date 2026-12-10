@@ -250,13 +250,27 @@ function computeLargestRemainderPercents(
   return pcts
 }
 
+function hasAnyUnpricedProvenance(prov: ProvenanceSummary): boolean {
+  if (
+    prov.orca.costUnavailable ||
+    prov.orca.hasUnpricedCost ||
+    prov.external.costUnavailable ||
+    prov.external.hasUnpricedCost ||
+    prov.cli.costUnavailable ||
+    prov.cli.hasUnpricedCost
+  ) {
+    return true
+  }
+  return (prov.clients ?? []).some((c) => Boolean(c.costUnavailable || c.hasUnpricedCost))
+}
+
 function computeProvenanceBucketShares(prov: ProvenanceSummary): {
   pct: Record<ProvenanceBucket, number>
   barWidth: Record<ProvenanceBucket, number>
 } {
   const buckets: readonly ProvenanceBucket[] = ['orca', 'external', 'cli']
   const totalCost = prov.orca.costUsd + prov.external.costUsd + prov.cli.costUsd
-  const useCost = totalCost > 0
+  const useCost = totalCost > 0 && !hasAnyUnpricedProvenance(prov)
   const rawVals: Record<ProvenanceBucket, number> = {
     orca: useCost ? prov.orca.costUsd : prov.orca.tokens,
     external: useCost ? prov.external.costUsd : prov.external.tokens,
@@ -292,7 +306,7 @@ function computeProvenanceBucketShares(prov: ProvenanceSummary): {
 function buildProvenanceClientsTooltip(prov: ProvenanceSummary, msg: UiMessages): string {
   const clients = (prov.clients ?? []).filter((c) => c.tokens > 0)
   const totalCost = prov.orca.costUsd + prov.external.costUsd + prov.cli.costUsd
-  const useCost = totalCost > 0
+  const useCost = totalCost > 0 && !hasAnyUnpricedProvenance(prov)
   const parts: string[] = []
   if (clients.length > 0) {
     const clientPcts = computeLargestRemainderPercents(

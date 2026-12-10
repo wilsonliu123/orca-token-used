@@ -44,22 +44,61 @@ function referenceResolveRate(
   }
 
   const rawLower = (rawModel ?? '').trim().toLowerCase()
-  const bedrock = rawLower.match(/^(?:us|eu|apac)\.(anthropic|openai|google|deepseek)\./)
-  let explicitProvider: 'anthropic' | 'openai' | 'google' | 'deepseek' | 'other' | null = bedrock
-    ? (bedrock[1] as 'anthropic' | 'openai' | 'google' | 'deepseek')
-    : null
-  if (!explicitProvider && rawLower.includes('/')) {
-    const parts = rawLower.slice(0, rawLower.lastIndexOf('/')).split('/').filter(Boolean)
+  const bedrockRe = /^(?:(?:us|eu|apac|global|jp|au)\.)?(anthropic|openai|google|deepseek)\./
+  const hostNeutral = new Set(['google-vertex', 'vertex', 'vertex_ai', 'bedrock', 'amazon-bedrock', 'openrouter'])
+  const mapSingle = (seg: string): 'anthropic' | 'openai' | 'google' | 'deepseek' | null => {
+    if (seg === 'anthropic') return 'anthropic'
+    if (seg === 'openai' || seg === 'openai-codex') return 'openai'
+    if (seg === 'deepseek') return 'deepseek'
+    if (seg === 'google') return 'google'
+    return null
+  }
+  let explicitProvider: 'anthropic' | 'openai' | 'google' | 'deepseek' | 'other' | null = null
+  const slashIdx = rawLower.lastIndexOf('/')
+  if (slashIdx > 0) {
+    const parts = rawLower.slice(0, slashIdx).split('/').filter(Boolean)
     const parent = parts[parts.length - 1]
-    if (parent === 'anthropic' || parent === 'openai' || parent === 'deepseek') {
-      explicitProvider = parent
-    } else if (parent === 'google' || parent === 'google-vertex' || parent === 'vertex' || parent === 'models') {
-      explicitProvider = 'google'
+    const tail = rawLower.slice(slashIdx + 1)
+    const direct = mapSingle(parent)
+    if (direct) {
+      explicitProvider = direct
+    } else if (hostNeutral.has(parent)) {
+      const tb = tail.match(bedrockRe)
+      explicitProvider = tb ? (tb[1] as 'anthropic' | 'openai' | 'google' | 'deepseek') : null
+    } else if (parent === 'models') {
+      const prev = parts.length >= 2 ? parts[parts.length - 2] : null
+      if (!prev) explicitProvider = 'google'
+      else {
+        const pv = mapSingle(prev)
+        if (pv) explicitProvider = pv
+        else if (hostNeutral.has(prev)) {
+          const tb = tail.match(bedrockRe)
+          explicitProvider = tb ? (tb[1] as 'anthropic' | 'openai' | 'google' | 'deepseek') : null
+        } else explicitProvider = 'other'
+      }
     } else {
       explicitProvider = 'other'
     }
+  } else {
+    const bedrock = rawLower.match(bedrockRe)
+    if (bedrock) explicitProvider = bedrock[1] as 'anthropic' | 'openai' | 'google' | 'deepseek'
   }
   if (explicitProvider === 'other') return null
+
+  const inferVendor = (id: string): 'anthropic' | 'openai' | 'google' | 'deepseek' | null => {
+    if (id.startsWith('deepseek-') || id === 'deepseek') return 'deepseek'
+    if (id.startsWith('claude-') || /^(?:opus|sonnet|haiku|fable)(?:-|$)/.test(id)) return 'anthropic'
+    if (id.startsWith('gemini-') || id === 'gemini') return 'google'
+    if (id.startsWith('gpt-') || id.startsWith('chatgpt-') || id.startsWith('codex-') || /^o[134](?:-|$)/.test(id)) {
+      return 'openai'
+    }
+    return null
+  }
+
+  const normVendor = inferVendor(norm)
+  if (explicitProvider && normVendor && normVendor !== explicitProvider) {
+    return null
+  }
 
   if (Object.prototype.hasOwnProperty.call(rates, norm) && rates[norm]) {
     return rates[norm]
@@ -67,11 +106,16 @@ function referenceResolveRate(
   const sortedKnownIds = Object.keys(rates).sort((a, b) => b.length - a.length)
   for (const knownId of sortedKnownIds) {
     if (knownId.includes('/')) continue
-    if (norm.startsWith(`${knownId}-`) || knownId.startsWith(`${norm}-`)) {
+    if (explicitProvider) {
+      const kv = inferVendor(knownId)
+      if (kv && kv !== explicitProvider) continue
+    }
+    if (norm.startsWith(`${knownId}-`)) {
       return rates[knownId]
     }
   }
-  if (explicitProvider === 'deepseek' || norm.startsWith('deepseek-') || norm === 'deepseek') {
+  if (explicitProvider === 'deepseek' || (!explicitProvider && (norm.startsWith('deepseek-') || norm === 'deepseek'))) {
+    if (norm === 'deepseek') return rates['deepseek-chat'] || BUILTIN_MODEL_RATES['deepseek-chat']
     if (norm.includes('flash')) return rates['deepseek-flash'] || rates['deepseek-v4-flash'] || BUILTIN_MODEL_RATES['deepseek-flash']
     if (norm.includes('pro')) return rates['deepseek-v4-pro'] || BUILTIN_MODEL_RATES['deepseek-v4-pro']
     if (norm.includes('r1')) return rates['deepseek-r1'] || BUILTIN_MODEL_RATES['deepseek-r1']
@@ -79,13 +123,13 @@ function referenceResolveRate(
     if (norm.includes('chat') || norm.includes('v3')) return rates['deepseek-chat'] || BUILTIN_MODEL_RATES['deepseek-chat']
     return null
   }
-  if (explicitProvider === 'anthropic' || norm.startsWith('claude-') || /^(?:opus|sonnet|haiku|fable)(?:-|$)/.test(norm)) {
+  if (explicitProvider === 'anthropic' || (!explicitProvider && (norm.startsWith('claude-') || /^(?:opus|sonnet|haiku|fable)(?:-|$)/.test(norm)))) {
     if (norm.includes('opus')) return rates['claude-opus-5-5'] || BUILTIN_MODEL_RATES['claude-opus-5-5']
     if (norm.includes('fable') || norm.includes('sonnet')) return rates['claude-sonnet-4-6'] || BUILTIN_MODEL_RATES['claude-sonnet-4-6']
     if (norm.includes('haiku')) return rates['claude-haiku-4-5'] || BUILTIN_MODEL_RATES['claude-haiku-4-5']
     return null
   }
-  if (explicitProvider === 'google' || norm.startsWith('gemini-') || norm === 'gemini') {
+  if (explicitProvider === 'google' || (!explicitProvider && (norm.startsWith('gemini-') || norm === 'gemini'))) {
     if (norm.includes('lite')) return rates['gemini-3.5-flash-lite'] || rates['gemini-2.5-flash-lite'] || BUILTIN_MODEL_RATES['gemini-3.5-flash-lite']
     if (norm.includes('argon') || norm.includes('flash')) return rates['gemini-3-flash'] || BUILTIN_MODEL_RATES['gemini-3-flash']
     if (norm.includes('gemini') || norm.includes('pro') || norm.includes('carbon') || norm.includes('ultra')) {
@@ -93,7 +137,7 @@ function referenceResolveRate(
     }
     return null
   }
-  if (explicitProvider === 'openai' || norm.startsWith('gpt-') || norm.startsWith('chatgpt-') || norm.startsWith('codex-') || /^o[134](?:-|$)/.test(norm)) {
+  if (explicitProvider === 'openai' || (!explicitProvider && (norm.startsWith('gpt-') || norm.startsWith('chatgpt-') || norm.startsWith('codex-') || /^o[134](?:-|$)/.test(norm)))) {
     if (norm.includes('nano')) return rates['gpt-5.4-nano'] || rates['gpt-6-luna'] || BUILTIN_MODEL_RATES['gpt-5.4-nano']
     if (norm.includes('luna')) return rates['gpt-6-luna'] || BUILTIN_MODEL_RATES['gpt-6-luna']
     if (norm.includes('terra') || norm.includes('mini')) return rates['gpt-6.1-terra'] || BUILTIN_MODEL_RATES['gpt-6.1-terra']
@@ -170,6 +214,11 @@ describe('P0-1: PricingEngine memoization, pre-sorted index & cache invalidation
       ['codex', 'codex-v9'],
       ['claude', 'deepseek-flash'],
       ['codex', 'deepseek/deepseek-v4-pro'],
+      ['codex', 'openai-codex/gpt-6.1-sol'],
+      ['claude', 'google-vertex/claude-opus-4-1'],
+      ['claude', 'anthropic.claude-sonnet-4-5-20250929-v1:0'],
+      ['codex', 'o1-preview'],
+      ['claude', 'google/claude-opus-4-1'],
       ['claude', 'custom/internal-70b'],
       ['claude', null],
       ['codex', ''],
