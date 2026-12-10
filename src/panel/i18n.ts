@@ -35,6 +35,8 @@ export interface UiMessages {
   cacheShort: string
   outputShort: string
   costShort: string
+  costUnavailableTooltip: string
+  costPartialTooltip: string
   runningAgentsHeader: string
   liveRaceLabel: string
   raceThinking: (count: number) => string
@@ -185,6 +187,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     cacheShort: '快取',
     outputShort: '輸出',
     costShort: '費用',
+    costUnavailableTooltip: '該模型尚無公開費率，費用不可用',
+    costPartialTooltip: '部分估算：不含尚無公開費率的模型',
     runningAgentsHeader: '執行與待命中的 Agent',
     liveRaceLabel: '即時競速',
     raceThinking: (count) => `${count} 思考中`,
@@ -344,6 +348,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     cacheShort: '缓存',
     outputShort: '输出',
     costShort: '费用',
+    costUnavailableTooltip: '该模型暂无公开费率，费用不可用',
+    costPartialTooltip: '部分估算：不含暂无公开费率的模型',
     runningAgentsHeader: '运行与待命中的 Agent',
     liveRaceLabel: '实时竞速',
     raceThinking: (count) => `${count} 思考中`,
@@ -503,6 +509,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     cacheShort: 'Cache',
     outputShort: 'Out',
     costShort: 'Cost',
+    costUnavailableTooltip: 'Cost unavailable (unknown model rate)',
+    costPartialTooltip: 'Partial estimate: excludes models with unavailable pricing',
     runningAgentsHeader: 'ACTIVE & RECENT AGENTS',
     liveRaceLabel: 'LIVE RACE',
     raceThinking: (count) => `${count} thinking`,
@@ -662,6 +670,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     cacheShort: 'キャッシュ',
     outputShort: '出力',
     costShort: '費用',
+    costUnavailableTooltip: 'このモデルの料金情報が不明のため費用を計算できません',
+    costPartialTooltip: '一部推計：料金不明のモデルは含まれていません',
     runningAgentsHeader: '稼働中・待機中のエージェント',
     liveRaceLabel: 'ライブレース',
     raceThinking: (count) => `${count} 思考中`,
@@ -821,6 +831,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     cacheShort: '캐시',
     outputShort: '출력',
     costShort: '비용',
+    costUnavailableTooltip: '이 모델의 요금 정보가 없어 비용을 계산할 수 없습니다',
+    costPartialTooltip: '부분 추정치: 요금 정보가 없는 모델은 제외되었습니다',
     runningAgentsHeader: '실행 및 대기 중인 에이전트',
     liveRaceLabel: '실시간 레이스',
     raceThinking: (count) => `${count} 생각 중`,
@@ -980,6 +992,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     cacheShort: 'Cache',
     outputShort: 'Výstup',
     costShort: 'Cena',
+    costUnavailableTooltip: 'Náklady nejsou k dispozici (neznámá sazba modelu)',
+    costPartialTooltip: 'Částečný odhad: nezahrnuje modely bez známé sazby',
     runningAgentsHeader: 'AKTIVNÍ A NEDÁVNÍ AGENTI',
     liveRaceLabel: 'ŽIVÝ ZÁVOD',
     raceThinking: (count) => `${count} přemýšlí`,
@@ -1137,6 +1151,24 @@ export function formatUsd(usd: number): string {
   if (usd < 1) return `$${usd.toFixed(3)}`
   if (usd < 100) return `$${usd.toFixed(2)}`
   return `$${usd.toFixed(2)}`
+}
+
+export interface CostDisplayInput {
+  costUsd: number
+  costUnavailable?: boolean
+  hasUnpricedCost?: boolean
+}
+
+export function formatCostDisplay(cost: CostDisplayInput): string {
+  if (cost.costUnavailable) return '—'
+  const formatted = formatUsd(cost.costUsd)
+  return cost.hasUnpricedCost ? `${formatted}*` : formatted
+}
+
+export function getCostDisplayTooltip(cost: CostDisplayInput, msg: UiMessages): string | null {
+  if (cost.costUnavailable) return msg.costUnavailableTooltip
+  if (cost.hasUnpricedCost) return msg.costPartialTooltip
+  return null
 }
 
 export function formatRelativeTime(tsMs: number, nowMs: number, msg: UiMessages): string {

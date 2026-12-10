@@ -520,7 +520,7 @@ describe('Live Online Model Pricing Engine', () => {
     const engine = new PricingEngine(mockFetch)
     const status = await engine.syncOnline(2000)
     assert.equal(status.source, 'online')
-    assert.equal(engine.resolveRate('codex', 'gpt-5-mini-preview').input, 0.25)
+    assert.equal(engine.resolveRate('codex', 'gpt-5-mini-preview')?.input, 0.25)
 
     const cost = engine.computeCostUsd('claude', 'claude-fable-5', {
       input: 1_000_000,

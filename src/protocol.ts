@@ -23,13 +23,54 @@ export type ProvenanceClient =
   | 'external-other'
   | 'cli'
 
-export interface ProvenanceBucketMetrics {
+export interface CostAvailabilityFlags {
+  /** True when all token-bearing turns in this bucket used models without a known pricing rate. */
+  costUnavailable?: boolean
+  /** True when some (but not all) token-bearing turns lacked pricing rates; `costUsd` reflects priced turns only. */
+  hasUnpricedCost?: boolean
+}
+
+export function applyCostAvailabilityFlags<T extends CostAvailabilityFlags>(
+  target: T,
+  hasPriced: boolean,
+  hasUnpriced: boolean
+): T {
+  if (hasUnpriced && !hasPriced) {
+    target.costUnavailable = true
+    delete target.hasUnpricedCost
+  } else if (hasUnpriced && hasPriced) {
+    delete target.costUnavailable
+    target.hasUnpricedCost = true
+  } else {
+    delete target.costUnavailable
+    delete target.hasUnpricedCost
+  }
+  return target
+}
+
+export function mergeCostAvailabilityState(
+  items: ReadonlyArray<CostAvailabilityFlags & { totalTokens: number }>
+): CostAvailabilityFlags {
+  let hasPriced = false
+  let hasUnpriced = false
+  for (const item of items) {
+    if (item.costUnavailable || item.hasUnpricedCost) {
+      hasUnpriced = true
+    }
+    if (item.totalTokens > 0 && !item.costUnavailable) {
+      hasPriced = true
+    }
+  }
+  return applyCostAvailabilityFlags({}, hasPriced, hasUnpriced)
+}
+
+export interface ProvenanceBucketMetrics extends CostAvailabilityFlags {
   tokens: number
   costUsd: number
   sessionCount: number
 }
 
-export interface ProvenanceClientBreakdownEntry {
+export interface ProvenanceClientBreakdownEntry extends CostAvailabilityFlags {
   client: ProvenanceClient
   bucket: ProvenanceBucket
   label: string
@@ -55,7 +96,7 @@ export interface BackgroundTaskInfo {
   startedAt: number
 }
 
-export interface TokenBreakdown {
+export interface TokenBreakdown extends CostAvailabilityFlags {
   input: number
   output: number
   reasoning: number
@@ -152,7 +193,7 @@ export interface WorktreeSessionItem {
   tokens: TokenBreakdown
 }
 
-export interface TimeBucket {
+export interface TimeBucket extends CostAvailabilityFlags {
   key: string
   label: string
   startMs: number
@@ -279,7 +320,7 @@ export interface QuotaAccountSummary {
   error: string | null
 }
 
-export interface LocalQuotaUsageWindow {
+export interface LocalQuotaUsageWindow extends CostAvailabilityFlags {
   totalTokens: number
   inputTokens: number
   outputTokens: number
@@ -292,14 +333,14 @@ export interface LocalQuotaUsageWindow {
   rateLimitHits: number | null
 }
 
-export interface LocalActivityBucket {
+export interface LocalActivityBucket extends CostAvailabilityFlags {
   startMs: number
   totalTokens: number
   costUsd: number
   turnCount: number
 }
 
-export interface LocalDailyBucket {
+export interface LocalDailyBucket extends CostAvailabilityFlags {
   dayKey: string
   totalTokens: number
   costUsd: number

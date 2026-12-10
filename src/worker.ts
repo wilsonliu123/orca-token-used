@@ -23,15 +23,17 @@ import {
   parseOrcaWorktreeBots,
   runOrcaJson
 } from './orca-cli'
-import { formatTokens, formatUsd, getMessages } from './panel/i18n'
+import { formatCostDisplay, formatTokens, getCostDisplayTooltip, getMessages } from './panel/i18n'
 import type { SessionTranscriptState } from './parsers'
 import { PRICING_STORAGE_KEY, PricingEngine } from './pricing'
 import {
   type AgentKind,
+  applyCostAvailabilityFlags,
   type BotSummaryRow,
   classifyQuotaSeverity,
   type DashboardSnapshot,
   type LiveAgentCard,
+  mergeCostAvailabilityState,
   type ModelSummaryRow,
   type PeriodSummary,
   type ProjectSummaryRow,
@@ -110,6 +112,10 @@ function jsonUtf8ByteLength(value: unknown): number {
 }
 
 function sumTokensInto(target: TokenBreakdown, src: TokenBreakdown): void {
+  const targetPriced = target.total > 0 && !target.costUnavailable
+  const targetUnpriced = Boolean(target.costUnavailable || target.hasUnpricedCost)
+  const srcPriced = src.total > 0 && !src.costUnavailable
+  const srcUnpriced = Boolean(src.costUnavailable || src.hasUnpricedCost)
   target.input += src.input
   target.output += src.output
   target.reasoning += src.reasoning
@@ -117,6 +123,7 @@ function sumTokensInto(target: TokenBreakdown, src: TokenBreakdown): void {
   target.cacheWrite += src.cacheWrite
   target.total += src.total
   target.costUsd = +(target.costUsd + src.costUsd).toFixed(6)
+  applyCostAvailabilityFlags(target, targetPriced || srcPriced, targetUnpriced || srcUnpriced)
 }
 
 function mergeProvenanceSummaries(
@@ -130,38 +137,71 @@ function mergeProvenanceSummaries(
     cli: { tokens: 0, costUsd: 0, sessionCount: 0 },
     clients: []
   }
-  const clientMap = new Map<string, ProvenanceClientBreakdownEntry>()
+  const bucketFlags = {
+    orca: { hasPriced: false, hasUnpriced: false },
+    external: { hasPriced: false, hasUnpriced: false },
+    cli: { hasPriced: false, hasUnpriced: false }
+  }
+  const clientMap = new Map<
+    string,
+    { entry: ProvenanceClientBreakdownEntry; hasPriced: boolean; hasUnpriced: boolean }
+  >()
   for (const p of present) {
     for (const bucket of ['orca', 'external', 'cli'] as const) {
       out[bucket].tokens += p[bucket].tokens
       out[bucket].costUsd = +(out[bucket].costUsd + p[bucket].costUsd).toFixed(6)
       out[bucket].sessionCount += p[bucket].sessionCount
+      if (p[bucket].costUnavailable || p[bucket].hasUnpricedCost) {
+        bucketFlags[bucket].hasUnpriced = true
+      }
+      if (p[bucket].tokens > 0 && !p[bucket].costUnavailable) {
+        bucketFlags[bucket].hasPriced = true
+      }
     }
     for (const c of p.clients ?? []) {
       const key = `${c.client}:${c.label}`
+      const cUnpriced = Boolean(c.costUnavailable || c.hasUnpricedCost)
+      const cPriced = c.tokens > 0 && !c.costUnavailable
       const prev = clientMap.get(key)
       if (prev) {
-        prev.tokens += c.tokens
-        prev.costUsd = +(prev.costUsd + c.costUsd).toFixed(6)
-        prev.sessionCount += c.sessionCount
+        prev.entry.tokens += c.tokens
+        prev.entry.costUsd = +(prev.entry.costUsd + c.costUsd).toFixed(6)
+        prev.entry.sessionCount += c.sessionCount
+        prev.hasPriced = prev.hasPriced || cPriced
+        prev.hasUnpriced = prev.hasUnpriced || cUnpriced
       } else {
-        clientMap.set(key, { ...c })
+        clientMap.set(key, {
+          entry: { ...c },
+          hasPriced: cPriced,
+          hasUnpriced: cUnpriced
+        })
       }
     }
   }
-  const sortedClients = Array.from(clientMap.values()).sort(
-    (a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens || a.label.localeCompare(b.label)
-  )
+  for (const bucket of ['orca', 'external', 'cli'] as const) {
+    applyCostAvailabilityFlags(out[bucket], bucketFlags[bucket].hasPriced, bucketFlags[bucket].hasUnpriced)
+  }
+  const sortedClients = Array.from(clientMap.values())
+    .map((slot) => applyCostAvailabilityFlags(slot.entry, slot.hasPriced, slot.hasUnpriced))
+    .sort((a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens || a.label.localeCompare(b.label))
   out.clients = sortedClients.slice(0, 4)
   if (sortedClients.length > 4) {
     const rest = sortedClients.slice(4)
+    const restFlags = mergeCostAvailabilityState(
+      rest.map((r) => ({
+        totalTokens: r.tokens,
+        costUnavailable: r.costUnavailable,
+        hasUnpricedCost: r.hasUnpricedCost
+      }))
+    )
     out.clients.push({
       client: 'external-other',
       bucket: rest[0].bucket,
       label: 'Other',
       tokens: rest.reduce((s, r) => s + r.tokens, 0),
       costUsd: +rest.reduce((s, r) => s + r.costUsd, 0).toFixed(6),
-      sessionCount: rest.reduce((s, r) => s + r.sessionCount, 0)
+      sessionCount: rest.reduce((s, r) => s + r.sessionCount, 0),
+      ...restFlags
     })
   }
   return out
@@ -1372,7 +1412,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const anyWorking = snap.live.tps.liveTps > 0 || snap.live.agents.some((a) => a.state === 'working')
     const tpsVal = anyWorking ? snap.live.tps.liveTps : snap.periods.all.day.tps.avgTps
     const tokStr = formatTokens(dayTokens.total)
-    const costStr = formatUsd(dayTokens.costUsd)
+    const costStr = formatCostDisplay(dayTokens)
+    const costTip = getCostDisplayTooltip(dayTokens, msg)
     const tpsPart = tpsVal > 0 ? `${tpsVal.toFixed(1)} tok/s · ` : ''
     const text = `${tpsPart}${tokStr} (${costStr})${quotaAlert.suffix}`
 
@@ -1381,13 +1422,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       .map((a) => `${a.providerLabel} ${a.modelLabel} (${msg.states[a.state]})`)
       .join(' | ')
     const tooltipLines = [`${msg.appTitle} — ${msg.tabs.day}: ${tokStr} tok · ${costStr}`]
+    if (costTip) tooltipLines.push(costTip)
     if (activeModels) tooltipLines.push(activeModels)
     if (quotaAlert.summaryParts.length > 0) {
       tooltipLines.push(`${msg.navShort.quotas}: ${quotaAlert.summaryParts.join(' · ')}`)
     }
     const tooltip = tooltipLines.join('\n')
 
-    const budgetExceeded = dailyBudgetUsd > 0 && dayTokens.costUsd >= dailyBudgetUsd
+    const budgetExceeded =
+      dailyBudgetUsd > 0 && !dayTokens.costUnavailable && dayTokens.costUsd >= dailyBudgetUsd
     const tone: 'neutral' | 'accent' | 'warning' | 'danger' =
       budgetExceeded || quotaAlert.severity === 'crit'
         ? 'danger'
@@ -1835,7 +1878,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       await Promise.allSettled([syncPricingAndPersist(), refreshQuotasAndPersist(true)])
       const snap = await computeAndPublish(true)
       const dayTok = formatTokens(snap.periods.all.day.tokens.total)
-      const dayCost = formatUsd(snap.periods.all.day.tokens.costUsd)
+      const dayCost = formatCostDisplay(snap.periods.all.day.tokens)
       return `Token Pulse refreshed — Today: ${dayTok} tokens (${dayCost}), Live TPS: ${snap.live.tps.liveTps.toFixed(1)} tok/s`
     })
   )
