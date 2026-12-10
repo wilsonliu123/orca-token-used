@@ -2,6 +2,23 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.2.16] - 2026-12-10
+
+### Added
+
+- **DeepSeek online & offline model pricing**: Added `deepseek` catalog ingestion to both `models.dev` and OpenRouter sync parsers in `src/pricing.ts`, built-in offline baseline rates (`deepseek-v4-pro`, `deepseek-v4-flash`, `deepseek-flash`, `deepseek-chat`, `deepseek-reasoner`, `deepseek-v3.2`, `deepseek-r1`), and `DeepSeek` provider labeling (#36).
+- **Honest unavailable-cost display & mixed-source token-share fallback**: Propagated `costUnavailable` across turns, sessions, period summaries, quotas, and status-bar readouts so unpriced items display `—` instead of a misleading `$0.00` and partially priced aggregates display `$x.xx*` with 6-locale tooltips (`zh-TW`, `zh-CN`, `en`, `ja`, `ko`, `cs`); mixed-provenance breakdown bars automatically fall back to token share when cost coverage is incomplete (#36).
+
+### Fixed
+
+- **Vendor-isolated pricing heuristics (`deepseek-flash` mispricing)**: Scoped heuristic model-name fallbacks by vendor so `deepseek-flash` no longer cross-matches `gemini-3-flash` rates (#36).
+- **Multi-cloud gateway compatibility & `o1` offline baselines**: Normalized Vertex, Bedrock (regional/unprefixed qualifiers `us.`/`eu.`/`apac.`/`global.`/`jp.`/`au.` and `:0` suffixes), and `openai-codex` gateway model IDs, and added built-in offline baseline rates for `o1`, `o1-mini`, `o1-pro`, and `o3-mini` (#36).
+- **Non-standard pricing variant filtering & strict numeric rate parsing**: Excluded off-tier pricing variants (`:batch`, `:tee`, `:nitro`, `:floor`, `:free`, `:exacto`, `:extended`) during catalog sync and replaced permissive `Number(...)` parsing with strict finite numeric validation so `null` or empty strings never coerce to `$0` rates (#36).
+
+### Notes
+
+- **Rollback note**: No manifest capabilities (still 6) or persisted storage schemas changed in `v0.2.16`; rolling back is a clean `git revert`.
+
 ## [0.2.15] - 2026-12-08
 
 ### Fixed

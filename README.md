@@ -24,11 +24,11 @@ The plugin uses Orca's `trusted-worker` profile. Orca will show the requested ac
 - Antigravity background task tracking: Live cards keep sessions `working` while background tasks run and display a compact command strip with live elapsed time, with the full task list in the I/O detail view.
 - Nested subagent cards under parent sessions with parent status elevation while child subagents are active, unified status groups, and **Sessions** history with **All** / **Worktree** scope toggle, **Latest** / **Cost** sorting, and **Orcabot** attribution badges.
 - Orca agent and terminal titles from the host API, with decoupled Live card interactions: clicking a card opens its I/O detail view, while a dedicated `↗` button focuses the linked terminal.
-- Current model labels and provider-aware USD estimates, with one-click pricing sync in the footer.
+- Current model labels and provider-aware USD estimates (showing `—` when a model rate is unavailable and `$x.xx*` when an aggregate includes unpriced usage, with mixed-source breakdown bars falling back to token share when cost coverage is incomplete), with one-click pricing sync in the footer.
 - 5-hour and weekly (7-day) quota gauges across Codex, Antigravity (Gemini and Claude/GPT model pools, or a `Local only` card with 5h/7d sparkbars, 7d model mix breakdown, and cache hit rate charts when official pools are unavailable), and Claude, paired with local rolling 5h/7d token and USD usage.
 - Instant in-memory snapshot rendering on sidebar open (with non-blocking background staleness/focus refresh and full-scan manual Refresh), backed by memoized model pricing, a non-blocking two-phase background startup scan with time-sliced `.jsonl` reading, and a budgeted history cache (kept within Orca's 256 KiB single-key plugin storage limit via a 240 KiB cap, exponential backoff, circuit breaker, and helper/0-turn skip markers) so large transcript histories load without stalling activation or live telemetry.
 - Status-bar summary with quota waterlines in the tooltip, a compact quota badge appended when `quotaAlertPercent` triggers, and unified warning/danger severity thresholds synced across the status bar and Quotas dashboard gauges (plus configurable daily spend warnings).
-- Online pricing refresh from OpenRouter and models.dev, with offline built-in rates.
+- Online pricing refresh from OpenRouter and models.dev covering Anthropic, OpenAI, Google, and DeepSeek models (including Vertex, Bedrock, and `openai-codex` gateway IDs), with offline built-in rates and honest unavailable-cost indicators (`—` / `$x.xx*`).
 - Localized panel UI in Traditional Chinese, Simplified Chinese, English, Japanese, Korean, and Czech.
 - Light and dark Orca themes.
 
