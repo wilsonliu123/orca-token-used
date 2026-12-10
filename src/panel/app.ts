@@ -22,6 +22,7 @@ import {
   type LocalQuotaUsageWindow,
   mergeCostAvailabilityState,
   type PeriodSummary,
+  type PeriodTab,
   type ProvenanceBucket,
   type ProvenanceClient,
   type ProvenanceSummary,
@@ -65,12 +66,14 @@ const AGENT_COLORS: Record<AgentKind, string> = {
   gemini: '#38bdf8'
 }
 
-export const TAB_ORDER: readonly ViewTab[] = ['live', 'sessions', 'day', 'week', 'month', 'quotas']
+export const TAB_ORDER: readonly ViewTab[] = ['live', 'sessions', 'day', 'week', 'month', 'all', 'quotas']
+
+const PERIOD_TABS: readonly PeriodTab[] = ['day', 'week', 'month', 'all']
 
 const STATS_ICON_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>`
 
-function isPeriodTab(tab: ViewTab): tab is 'day' | 'week' | 'month' {
-  return tab === 'day' || tab === 'week' || tab === 'month'
+function isPeriodTab(tab: ViewTab): tab is PeriodTab {
+  return tab === 'day' || tab === 'week' || tab === 'month' || tab === 'all'
 }
 
 /** Pure SVG icons for the 6 view tabs */
@@ -85,6 +88,8 @@ export const TAB_ICONS_SVG: Record<ViewTab, string> = {
   week: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><path d="M8 14h8"/></svg>`,
   // Month (30-day grid calendar)
   month: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><circle cx="8" cy="14" r="1" fill="currentColor"/><circle cx="12" cy="14" r="1" fill="currentColor"/><circle cx="16" cy="14" r="1" fill="currentColor"/><circle cx="8" cy="18" r="1" fill="currentColor"/><circle cx="12" cy="18" r="1" fill="currentColor"/><circle cx="16" cy="18" r="1" fill="currentColor"/></svg>`,
+  // All Time (Cumulative history archive)
+  all: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>`,
   // Quotas (240-degree gauge arc + needle)
   quotas: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5.64 19.36a9 9 0 1 1 12.72 0"/><path d="M12 13l3.5-3.5"/><circle cx="12" cy="13" r="1.5" fill="currentColor" stroke="none"/></svg>`
 }
@@ -497,12 +502,13 @@ function emptyFallbackPeriod(): PeriodSummary {
 function resolvePeriodForSource(
   snap: DashboardSnapshot,
   scope: ScopeMode,
-  tab: 'day' | 'week' | 'month',
+  tab: PeriodTab,
   sourceFilter: SourceFilterMode
 ): PeriodSummary {
-  if (sourceFilter === 'all') return snap.periods[scope][tab]
+  const base = snap.periods[scope][tab] ?? emptyFallbackPeriod()
+  if (sourceFilter === 'all') return base
   if (sourceFilter === 'orca') {
-    return snap.periodsBySource?.orca[scope][tab] ?? snap.periods[scope][tab]
+    return snap.periodsBySource?.orca[scope][tab] ?? base
   }
   return snap.periodsBySource?.external[scope][tab] ?? emptyFallbackPeriod()
 }
@@ -1508,7 +1514,7 @@ function renderSessionsView(
 }
 
 function renderPeriodView(
-  periodKey: 'day' | 'week' | 'month',
+  periodKey: PeriodTab,
   period: PeriodSummary,
   snap: DashboardSnapshot,
   scope: ScopeMode,
@@ -1521,7 +1527,9 @@ function renderPeriodView(
       ? msg.chartHourHeader
       : periodKey === 'week'
         ? msg.chartWeekHeader
-        : msg.chartMonthHeader
+        : periodKey === 'month'
+          ? msg.chartMonthHeader
+          : msg.chartAllHeader
 
   let deltaHtml = ''
   if (period.deltaPercent !== null) {
@@ -1531,8 +1539,8 @@ function renderPeriodView(
   }
 
   const scopePeriods = snap.periods[scope]
-  const hasNonOrcaInScope = (['day', 'week', 'month'] as const).some((p) => {
-    const pr = scopePeriods[p].provenance
+  const hasNonOrcaInScope = PERIOD_TABS.some((p) => {
+    const pr = scopePeriods[p]?.provenance
     return Boolean(pr && (pr.external.tokens > 0 || pr.cli.tokens > 0))
   })
   const sourceFilterStripHtml =
@@ -1543,7 +1551,7 @@ function renderPeriodView(
   const periodSwitchHtml = `
     <div class="tp-period-controls">
       <div class="tp-scope-switch" role="tablist" aria-label="${escapeHtml(msg.navShort.stats)}">
-        ${(['day', 'week', 'month'] as const)
+        ${PERIOD_TABS
           .map(
             (p) => `
           <button type="button" class="tp-scope-btn ${periodKey === p ? 'active' : ''}" data-tab="${p}">
@@ -2402,7 +2410,7 @@ export function renderDashboardShellHtml(params: {
   tab: ViewTab
   scope: ScopeMode
   locale: string
-  lastPeriodTab?: 'day' | 'week' | 'month'
+  lastPeriodTab?: PeriodTab
   statsBreakdown?: StatsBreakdownMode
   sourceFilter?: SourceFilterMode
   sessionsScope?: ScopeMode
@@ -2818,7 +2826,7 @@ export interface PanelRenderSignatureInput {
   tab: ViewTab
   scope: ScopeMode
   locale: string
-  lastPeriodTab: 'day' | 'week' | 'month'
+  lastPeriodTab: PeriodTab
   statsBreakdown: StatsBreakdownMode
   sourceFilter: SourceFilterMode
   sessionsScope?: ScopeMode
@@ -2891,7 +2899,7 @@ export function initBrowserPanel(): void {
   if (!appRoot) return
 
   let currentTab: ViewTab = 'live'
-  let lastPeriodTab: 'day' | 'week' | 'month' = 'day'
+  let lastPeriodTab: PeriodTab = 'day'
   let statsBreakdown: StatsBreakdownMode = 'agent'
   let currentScope: ScopeMode = 'all'
   let currentSourceFilter: SourceFilterMode = 'all'

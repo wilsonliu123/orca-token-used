@@ -2,7 +2,9 @@ import type {} from 'orca'
 
 export type AgentKind = 'claude' | 'codex' | 'antigravity' | 'gemini'
 
-export type DashboardTab = 'live' | 'sessions' | 'day' | 'week' | 'month' | 'quotas'
+export type PeriodTab = 'day' | 'week' | 'month' | 'all'
+
+export type DashboardTab = 'live' | 'sessions' | PeriodTab | 'quotas'
 
 export type ViewTab = DashboardTab
 
@@ -260,11 +262,13 @@ export interface ScopedPeriodsSnapshot {
     day: PeriodSummary
     week: PeriodSummary
     month: PeriodSummary
+    all: PeriodSummary
   }
   worktree: {
     day: PeriodSummary
     week: PeriodSummary
     month: PeriodSummary
+    all: PeriodSummary
   }
 }
 

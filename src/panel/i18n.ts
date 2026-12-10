@@ -72,6 +72,7 @@ export interface UiMessages {
   chartHourHeader: string
   chartWeekHeader: string
   chartMonthHeader: string
+  chartAllHeader: string
   byAgentHeader: string
   byModelHeader: string
   byProjectHeader: string
@@ -135,6 +136,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: '今日統計',
       week: '本週統計',
       month: '本月統計',
+      all: '全部統計',
       quotas: '額度監控'
     },
     navShort: {
@@ -143,6 +145,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: '今日',
       week: '本週',
       month: '本月',
+      all: '全部',
       quotas: '額度',
       stats: '統計'
     },
@@ -158,6 +161,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: '今日 24 小時累計 Token 與費用',
       week: '近 7 天累計趨勢與 Agent 佔比',
       month: '近 30 天累計趨勢與 Agent 佔比',
+      all: '全部歷史累計趨勢與 Agent 佔比',
       quotas: 'Codex、Antigravity 與 Claude 的 5 小時與每週額度'
     },
     scopeAll: '全機',
@@ -224,6 +228,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     chartHourHeader: '今日各小時分佈（00:00–24:00）',
     chartWeekHeader: '近 7 天分佈趨勢',
     chartMonthHeader: '近 30 天分佈趨勢',
+    chartAllHeader: '全部歷史按月分佈趨勢',
     byAgentHeader: '各 Agent 消耗、費用與 TPS',
     byModelHeader: '各模型消耗、費用與 TPS',
     byProjectHeader: '各專案消耗與費用',
@@ -296,6 +301,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: '今日统计',
       week: '本周统计',
       month: '本月统计',
+      all: '全部统计',
       quotas: '额度监控'
     },
     navShort: {
@@ -304,6 +310,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: '今日',
       week: '本周',
       month: '本月',
+      all: '全部',
       quotas: '额度',
       stats: '统计'
     },
@@ -319,6 +326,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: '今日 24 小时累计 Token 与费用',
       week: '近 7 天累计趋势与 Agent 占比',
       month: '近 30 天累计趋势与 Agent 占比',
+      all: '全部历史累计趋势与 Agent 占比',
       quotas: 'Codex、Antigravity 与 Claude 的 5 小时及每周额度'
     },
     scopeAll: '全机',
@@ -385,6 +393,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     chartHourHeader: '今日各小时分布（00:00–24:00）',
     chartWeekHeader: '近 7 天分布趋势',
     chartMonthHeader: '近 30 天分布趋势',
+    chartAllHeader: '全部历史按月分布趋势',
     byAgentHeader: '各 Agent 消耗、费用与 TPS',
     byModelHeader: '各模型消耗、费用与 TPS',
     byProjectHeader: '各项目消耗与费用',
@@ -457,6 +466,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: 'Today',
       week: 'This Week',
       month: 'This Month',
+      all: 'All Time',
       quotas: 'Quotas & Limits'
     },
     navShort: {
@@ -465,6 +475,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: 'Today',
       week: 'Week',
       month: 'Month',
+      all: 'All',
       quotas: 'Quotas',
       stats: 'Stats'
     },
@@ -480,6 +491,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: '24-hour token consumption & estimated spend',
       week: 'Last 7 days trend & agent breakdown',
       month: 'Last 30 days trend & agent breakdown',
+      all: 'All-time cumulative trend & agent breakdown',
       quotas: '5-hour & weekly plan limits across Codex, Antigravity & Claude'
     },
     scopeAll: 'All Machine',
@@ -546,6 +558,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     chartHourHeader: 'TODAY BY HOUR (00:00–24:00)',
     chartWeekHeader: 'LAST 7 DAYS',
     chartMonthHeader: 'LAST 30 DAYS',
+    chartAllHeader: 'ALL TIME BY MONTH',
     byAgentHeader: 'BY AGENT · TOKENS, COST & TPS',
     byModelHeader: 'BY MODEL · TOKENS, COST & TPS',
     byProjectHeader: 'BY PROJECT · TOKENS & COST',
@@ -618,6 +631,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: '今日',
       week: '週間',
       month: '月間',
+      all: '全期間',
       quotas: 'クォータ'
     },
     navShort: {
@@ -626,6 +640,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: '今日',
       week: '週間',
       month: '月間',
+      all: '全期間',
       quotas: '枠',
       stats: '統計'
     },
@@ -641,6 +656,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: '過去24時間のトークン消費と推定コスト',
       week: '過去7日間の推移とエージェント別内訳',
       month: '過去30日間の推移とエージェント別内訳',
+      all: '全期間の累計推移とエージェント別内訳',
       quotas: 'Codex・Antigravity・Claude の5時間／週間利用枠'
     },
     scopeAll: 'マシン全体',
@@ -707,6 +723,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     chartHourHeader: '時間帯別推移（00:00–24:00）',
     chartWeekHeader: '過去7日間の推移',
     chartMonthHeader: '過去30日間の推移',
+    chartAllHeader: '全期間の月別推移',
     byAgentHeader: 'エージェント別内訳・費用・TPS',
     byModelHeader: 'モデル別内訳・費用・TPS',
     byProjectHeader: 'プロジェクト別内訳・費用',
@@ -779,6 +796,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: '오늘',
       week: '주간',
       month: '월간',
+      all: '전체',
       quotas: '할당량'
     },
     navShort: {
@@ -787,6 +805,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: '오늘',
       week: '주간',
       month: '월간',
+      all: '전체',
       quotas: '한도',
       stats: '통계'
     },
@@ -802,6 +821,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: '오늘 24시간 토큰 사용량 및 예상 비용',
       week: '최근 7일 추이 및 에이전트별 비중',
       month: '최근 30일 추이 및 에이전트별 비중',
+      all: '전체 기간 누적 추이 및 에이전트별 비중',
       quotas: 'Codex, Antigravity, Claude의 5시간 및 주간 한도'
     },
     scopeAll: '전체 기기',
@@ -868,6 +888,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     chartHourHeader: '시간대별 분포 (00:00–24:00)',
     chartWeekHeader: '최근 7일 추이',
     chartMonthHeader: '최근 30일 추이',
+    chartAllHeader: '전체 기간 월별 추이',
     byAgentHeader: '에이전트별 토큰 · 비용 · TPS',
     byModelHeader: '모델별 토큰 · 비용 · TPS',
     byProjectHeader: '프로젝트별 토큰 · 비용',
@@ -940,6 +961,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: 'Dnes',
       week: 'Tento týden',
       month: 'Tento měsíc',
+      all: 'Celkem',
       quotas: 'Kvóty a limity'
     },
     navShort: {
@@ -948,6 +970,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: 'Dnes',
       week: 'Týden',
       month: 'Měsíc',
+      all: 'Vše',
       quotas: 'Kvóty',
       stats: 'Statistiky'
     },
@@ -963,6 +986,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       day: 'Spotřeba tokenů a odhad nákladů za 24 hodin',
       week: 'Trend za posledních 7 dní a rozpad podle agentů',
       month: 'Trend za posledních 30 dní a rozpad podle agentů',
+      all: 'Celkový trend a rozpad podle agentů',
       quotas: '5hodinové a týdenní limity plánů Codex, Antigravity a Claude'
     },
     scopeAll: 'Celý počítač',
@@ -1029,6 +1053,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     chartHourHeader: 'DNES PO HODINÁCH (00:00–24:00)',
     chartWeekHeader: 'POSLEDNÍCH 7 DNÍ',
     chartMonthHeader: 'POSLEDNÍCH 30 DNÍ',
+    chartAllHeader: 'CELKEM PO MĚSÍCÍCH',
     byAgentHeader: 'PODLE AGENTA · TOKENY, NÁKLADY A TPS',
     byModelHeader: 'PODLE MODELU · TOKENY, NÁKLADY A TPS',
     byProjectHeader: 'PODLE PROJEKTU · TOKENY A NÁKLADY',

@@ -56,7 +56,7 @@ import {
 } from './scanner'
 
 const LOCALE_STORAGE_KEY = 'lastLocale.v1'
-const VALID_TABS: readonly ViewTab[] = ['live', 'sessions', 'day', 'week', 'month', 'quotas']
+const VALID_TABS: readonly ViewTab[] = ['live', 'sessions', 'day', 'week', 'month', 'all', 'quotas']
 export const MAX_TAB_TITLE_CONCURRENCY = 3
 export const BOT_OWNERSHIP_TTL_MS = 60_000
 export const WORKTREE_PS_ARGS = ['worktree', 'ps', '--environment', 'local', '--limit', '500', '--json'] as const
@@ -347,9 +347,11 @@ function collectScopedPeriods(scoped: ScopedPeriodsSnapshot): PeriodSummary[] {
     scoped.all.day,
     scoped.all.week,
     scoped.all.month,
+    scoped.all.all,
     scoped.worktree.day,
     scoped.worktree.week,
-    scoped.worktree.month
+    scoped.worktree.month,
+    scoped.worktree.all
   ]
 }
 
@@ -467,9 +469,20 @@ export function boundDashboardSnapshotForIpc(
   }
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
+  // Stage 6b: drop per-source trend buckets before dropping periodsBySource entirely
+  for (const p of allSourcePeriods()) {
+    p.buckets = []
+  }
+  if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
+
   // Stage 7 (emergency floor): drop periodsBySource, worktree byProject & byBot, done subagents, dual-axis trim sessions (2+2) & sessionsAll (3+3)
   delete clean.periodsBySource
-  for (const p of [clean.periods.worktree.day, clean.periods.worktree.week, clean.periods.worktree.month]) {
+  for (const p of [
+    clean.periods.worktree.day,
+    clean.periods.worktree.week,
+    clean.periods.worktree.month,
+    clean.periods.worktree.all
+  ]) {
     p.byProject = []
     p.byBot = []
   }
@@ -481,13 +494,23 @@ export function boundDashboardSnapshotForIpc(
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
 
   // Final hard floor if caller passed an unusually small budget or gigantic live/quota payload
-  for (const p of [clean.periods.worktree.day, clean.periods.worktree.week, clean.periods.worktree.month]) {
+  for (const p of [
+    clean.periods.worktree.day,
+    clean.periods.worktree.week,
+    clean.periods.worktree.month,
+    clean.periods.worktree.all
+  ]) {
     p.buckets = []
   }
   clean.sessions = []
   if (clean.sessionsAll) clean.sessionsAll = []
   if (jsonUtf8ByteLength(clean) <= maxBytes) return clean
-  for (const p of [clean.periods.all.month, clean.periods.all.day, clean.periods.all.week]) {
+  for (const p of [
+    clean.periods.all.all,
+    clean.periods.all.month,
+    clean.periods.all.day,
+    clean.periods.all.week
+  ]) {
     p.byProject = []
     p.byBot = []
     p.buckets = []
@@ -826,7 +849,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const disposables: Disposable[] = []
   const pricing = new PricingEngine()
   const quotas = new QuotaEngine(customQuotaEngineOptionsForTests ?? undefined)
-  const scanner = new TranscriptScanner()
+  const scanner = new TranscriptScanner({ lookbackDays: 3650 })
 
   let pricingSyncHours = 6
   let livePollSeconds = 2
