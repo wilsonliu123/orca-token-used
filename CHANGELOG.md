@@ -2,6 +2,24 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.3.0] - 2026-12-11
+
+### Changed
+
+- **Full 4-tab de-carded hairline telemetry redesign (`Live`, `Sessions`, `Stats`, `Quotas` & Live I/O detail)**: Replaced nested rounded boxes and metadata pill clutter with flat full-bleed layouts, `1px` hairline dividers, `2px` left status/agent accent rails, compact `34px` sticky 4-tab navigation, right-aligned `tabular-nums` metrics, native block-level `…` metadata truncation at 360px narrow width, and full native dark + `html.light` Orca CSS variable support (#39).
+- **Frameless top-down F1 Live Race track & 4-phase checkered finish animation**: Upgraded the Live Race strip in `src/panel/race.ts` to a borderless asphalt track with top-down F1 formula race car SVGs, miniature F1 subagent wingmen (up to 3 + `+N` overflow), distinct `working` / `thinking` (violet radar halo) / `waiting` / `blocked` indicators, text-underline Orcabot filters, and a dedicated scale ruler below the track. Added a data-driven 4-phase checkered finish state machine (`boost` → `flash` + sparks → `coast` → `fadeout`, 5.2s TTL) with `prefers-reduced-motion` support and `document.hidden` / `pagehide` timer cleanup (#39).
+- **Sessions cost-focus layout & `TODAY` / `EARLIER` time grouping**: Redesigned the Sessions tab with a frameless workspace cost header, single-line text-underline scope/sort/source switches, `TODAY` and `EARLIER` grouping under `Newest` sort (preserving global cost ordering under `Cost` sort), inline 3-color micro-bars, and non-truncating relative timestamps (#39).
+- **Stats chart-first layout, 50/50 mix split & horizontal ranked bars**: Reordered Stats to surface the dual-focus Cost/Token header directly above the frameless hourly/daily stacked bar chart, followed by a 50/50 `TOKEN MIX` / `SOURCE MIX` split band (expanding `TOKEN MIX` full width when single-source) and horizontal ranked breakdown bars across `Agent`, `Model`, `Project`, and `Orcabot` (#39).
+- **Quotas unified compact horizontal 240° micro-arc gauges**: Unified Codex, Antigravity model pools, and Claude onto frameless horizontal 240° micro-arc gauge modules with severity-colored percentages and reset countdowns, clean separate `Local 5h` / `7d` and `Accounts` rows, and frameless degraded `Local only` charts and reset credits (#39).
+
+### Added
+
+- **6-locale i18n parity & UI redesign test suite**: Localized all 10 new UI strings (`TODAY`/`EARLIER`, `TOKEN MIX`/`SOURCE MIX`, F1 race ruler and state badges) across `zh-TW`, `zh-CN`, `en`, `ja`, `ko`, and `cs`, and added `src/ui-redesign-f1.test.ts` covering F1 SVGs, 4-phase finish state transitions, TTL cleanup, Sessions grouping, Quotas gauges, and 6-locale parity (#39).
+
+### Notes
+
+- **Rollback note**: No manifest capabilities (still 6) or persisted storage schemas changed in `v0.3.0`; rolling back is a clean `git revert`.
+
 ## [0.2.16] - 2026-12-10
 
 ### Added
