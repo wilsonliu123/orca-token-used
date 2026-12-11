@@ -1,12 +1,16 @@
 import type {} from 'orca/frame'
 import {
+  type ActiveRaceSnapshotEntry,
   buildActiveRaceSquads,
+  buildFinishingSignature,
+  type FinishingRacerEntry,
   getBotToneIndex,
   type LiveBotFilter,
   matchesLiveBotFilter,
   normalizeBotName,
+  reconcileFinishingRacers,
   renderBotPillHtml,
-  renderMascotSvg,
+  renderF1CarSvg,
   renderSessionRaceTrackHtml,
   resolveEffectiveLiveBotFilter
 } from './race'
@@ -408,8 +412,11 @@ function renderPeriodProvenanceStripHtml(
 
   return `
     <div class="tp-prov-strip" data-provenance-summary="1">
+      <div class="tp-mix-head">
+        <span class="tp-kpi-label">${escapeHtml(msg.statsSourceMixLabel)}</span>
+      </div>
       <div class="tp-prov-bar">${segmentsHtml}</div>
-      <div class="tp-prov-legend">${items.join('<span class="tp-prov-sep" aria-hidden="true">·</span>')}</div>
+      <div class="tp-prov-legend">${items.join('')}</div>
     </div>
   `
 }
@@ -1105,13 +1112,62 @@ export function renderStackedChartSvg(buckets: TimeBucket[], msg: UiMessages): s
   `
 }
 
+function renderHeroTpsWaveSvg(agents: readonly LiveAgentCard[]): string {
+  const sampleCount = 16
+  const sums = new Array<number>(sampleCount).fill(0)
+  let hasActive = false
+  for (const agent of agents) {
+    if (agent.state === 'done') continue
+    const series = agent.outSeries
+    if (!Array.isArray(series) || series.length === 0) continue
+    const tail = series.slice(-sampleCount)
+    const offset = sampleCount - tail.length
+    for (let i = 0; i < tail.length; i++) {
+      const v = Number(tail[i])
+      if (Number.isFinite(v) && v > 0) {
+        sums[offset + i] += v
+        hasActive = true
+      }
+    }
+  }
+
+  const w = 196
+  const h = 26
+  const maxVal = Math.max(...sums, 10)
+  const xs: number[] = new Array(sampleCount)
+  const ys: number[] = new Array(sampleCount)
+  for (let i = 0; i < sampleCount; i++) {
+    xs[i] = (i / (sampleCount - 1)) * w
+    const ratio = hasActive ? Math.min(1, sums[i] / maxVal) : 0
+    ys[i] = hasActive ? 22 - ratio * 18 : 22
+  }
+  const dLine = buildSmoothSplinePath(xs, ys, 3, 23)
+  const dArea = `${dLine} L ${w},26 L 0,26 Z`
+  const lastY = ys[sampleCount - 1].toFixed(1)
+
+  return `
+    <svg class="tp-hero-wave" viewBox="0 0 200 26" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="tp-hero-wave-fill" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--tp-accent)" stop-opacity="0.28"/>
+          <stop offset="100%" stop-color="var(--tp-accent)" stop-opacity="0"/>
+        </linearGradient>
+      </defs>
+      <path fill="url(#tp-hero-wave-fill)" d="${dArea}"/>
+      <path fill="none" stroke="var(--tp-accent)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="${dLine}"/>
+      <circle cx="${w}" cy="${lastY}" r="2.4" fill="var(--tp-accent)" opacity="${hasActive ? '1' : '0.45'}"/>
+    </svg>
+  `
+}
+
 function renderLiveView(
   snap: DashboardSnapshot,
   msg: UiMessages,
   collapsedGroups: CollapsedGroups = {},
   nowMs = Date.now(),
   liveBotFilter: LiveBotFilter = { kind: 'all' },
-  pinnedTipSessionKey: string | null = null
+  pinnedTipSessionKey: string | null = null,
+  finishingEntries: readonly FinishingRacerEntry[] = []
 ): string {
   const { tokens, tps, agents, subagents = [] } = snap.live
   const todayTokens = snap.periods.all.day.tokens
@@ -1124,7 +1180,9 @@ function renderLiveView(
     formatRateTokPerSec,
     msg,
     effectiveBotFilter,
-    pinnedTipSessionKey
+    pinnedTipSessionKey,
+    finishingEntries,
+    nowMs
   )
 
   const squadLeadByKey = new Map<string, string>()
@@ -1135,19 +1193,34 @@ function renderLiveView(
     }
   }
 
+  const liveCacheHit = computeCacheHitPercent(tokens)
+  const liveCacheHtml =
+    liveCacheHit !== null
+      ? ` <span class="tp-hero-sep">·</span> <span class="tp-cache-hit${liveCacheHit < 50 ? ' tp-cache-hit-low' : ''}">${liveCacheHit}%</span>`
+      : ''
+
   const kpiHtml = `
     <div class="tp-live-kpi-sticky">
-      <div class="tp-kpi-grid">
-        <div class="tp-card">
+      <div class="tp-live-hero">
+        <div class="tp-hero-left">
           <div class="tp-kpi-label">${escapeHtml(msg.liveTpsLabel)}</div>
-          <div class="tp-kpi-value tp-kpi-tps">${tps.liveTps.toFixed(1)} <span style="font-size:12px;font-weight:600">tok/s</span></div>
+          <div class="tp-hero-tps">
+            <span class="tp-kpi-value tp-kpi-tps">${tps.liveTps.toFixed(1)}</span>
+            <span class="tp-hero-unit">tok/s</span>
+          </div>
+          ${renderHeroTpsWaveSvg([...agents, ...subagents])}
           <div class="tp-kpi-meta">${escapeHtml(msg.peakLabel)} ${tps.peakTps.toFixed(1)} · ${escapeHtml(msg.avgLabel)} ${tps.avgTps.toFixed(1)}</div>
         </div>
-        <div class="tp-card">
-          <div class="tp-kpi-label">${escapeHtml(msg.liveCostLabel)}</div>
-          ${renderCostKpiHtml(tokens, msg)}
-          <div class="tp-kpi-meta">${escapeHtml(msg.todayCostLabel)}: ${renderCostInlineHtml(todayTokens, msg)}</div>
-          <div class="tp-kpi-meta">${escapeHtml(msg.activeTokensLabel)}: ${formatTokens(tokens.total)}</div>
+        <div class="tp-hero-right">
+          <div class="tp-hero-metric">
+            <div class="tp-kpi-label">${escapeHtml(msg.liveCostLabel)}</div>
+            ${renderCostKpiHtml(tokens, msg)}
+            <div class="tp-kpi-meta">${escapeHtml(msg.todayCostLabel)} ${renderCostInlineHtml(todayTokens, msg)}</div>
+          </div>
+          <div class="tp-hero-metric">
+            <div class="tp-kpi-label">${escapeHtml(msg.activeTokensLabel)}</div>
+            <div class="tp-hero-tok-val">${formatTokens(tokens.total)}${liveCacheHtml}</div>
+          </div>
         </div>
       </div>
       <div class="tp-live-token-bar">
@@ -1165,13 +1238,55 @@ function renderLiveView(
     const botName = normalizeBotName(a.botName)
     const botTone = botName ? getBotToneIndex(botName) : null
     const botPillHtml = botName ? renderBotPillHtml(botName) : ''
+    const provBadgeHtml = renderProvenanceBadgeHtml(
+      a.provenanceBucket,
+      a.provenanceClient,
+      a.provenanceLabel,
+      msg
+    )
     const squadLeadKey = squadLeadByKey.get(a.sessionKey) ?? a.sessionKey
+    const isThinking = a.state === 'working' && a.liveOutRate <= 0
+    const railColor = isThinking
+      ? 'var(--tp-antigravity)'
+      : a.state === 'working'
+        ? 'var(--tp-status-working)'
+        : a.state === 'waiting'
+          ? 'var(--tp-status-waiting)'
+          : a.state === 'blocked'
+            ? 'var(--tp-status-blocked)'
+            : 'var(--tp-status-done)'
+    const rateColor = isThinking
+      ? 'var(--tp-antigravity)'
+      : a.state === 'working'
+        ? 'var(--tp-status-working)'
+        : 'var(--tp-muted)'
     const avatarHtml = mascot
-      ? `<span class="tp-racer-avatar${nested ? ' tp-racer-avatar-sub' : ''}" style="background:${mascot.palette.tint}" aria-hidden="true">${renderMascotSvg(mascot, 'tp-racer-avatar-svg')}</span>`
+      ? `<span class="tp-racer-avatar${nested ? ' tp-racer-avatar-sub' : ''}" aria-hidden="true">${renderF1CarSvg(mascot, 'tp-racer-avatar-svg', { agent: a.agent, small: true })}</span>`
       : ''
+    const cacheHit = computeCacheHitPercent(a.tokens)
+    const cacheHtml =
+      cacheHit !== null && a.tokens.total >= 5000
+        ? `<span class="tp-cache-hit${cacheHit < 50 ? ' tp-cache-hit-low' : ''}">${escapeHtml(msg.cacheShort)} ${cacheHit}%</span>`
+        : ''
+    const avgHtml =
+      a.tps.avgTps > 0
+        ? `<span class="tp-session-avg">${escapeHtml(msg.avgLabel)} ${formatRateTokPerSec(a.tps.avgTps)}</span>`
+        : ''
+    const subMetricsHtml = [cacheHtml, avgHtml]
+      .filter(Boolean)
+      .join('<span class="tp-meta-sep" aria-hidden="true">·</span>')
+    const metaParts = [
+      `<span class="tp-agent-inline tp-agent-txt-${a.agent}">${escapeHtml(msg.agentNames[a.agent])}</span>`,
+      botPillHtml,
+      provBadgeHtml,
+      `<span class="tp-model-inline-txt" title="${escapeHtml(providerModel)}">${escapeHtml(a.modelLabel)}</span>`,
+      reasoningBadgeHtml(a.reasoningLevels, msg)
+    ].filter(Boolean)
+
     return `
       <div
-        class="tp-item-card tp-live-card-clickable${nested ? ' tp-subagent-card' : ''}${botTone !== null ? ` tp-bot-tone-${botTone}` : ''}"
+        class="tp-item-card tp-live-card-clickable tp-row-state-${a.state}${isThinking ? ' tp-row-thinking' : ''}${nested ? ' tp-subagent-card' : ''}${botTone !== null ? ` tp-bot-tone-${botTone}` : ''}"
+        style="--tp-rail:${railColor}"
         role="button"
         tabindex="0"
         data-live-agent-key="${escapeHtml(a.sessionKey)}"
@@ -1180,48 +1295,36 @@ function renderLiveView(
         data-bot="${escapeHtml(botName ?? '')}"
         aria-label="${escapeHtml(`${nested ? `${msg.subagentsHeader} · ` : ''}${botName ? `${botName} · ` : ''}${msg.agentNames[a.agent]} · ${a.title}`)}"
       >
-        <div class="tp-row-between">
-          <div class="tp-row-left">
+        <div class="tp-live-row-l1">
+          <div class="tp-live-title-wrap">
             ${nested ? '<span class="tp-subagent-marker" aria-hidden="true">↳</span>' : ''}
-            ${avatarHtml}
-            <span class="tp-agent-badge tp-agent-${a.agent}">${escapeHtml(msg.agentNames[a.agent])}</span>
-            ${botPillHtml}
-            ${renderProvenanceBadgeHtml(a.provenanceBucket, a.provenanceClient, a.provenanceLabel, msg)}
-            <span class="tp-state tp-state-${a.state}">
-              <span class="tp-state-dot"></span>${escapeHtml(msg.states[a.state])}
-            </span>
+            <div class="tp-session-title tp-title-${a.state}" title="${escapeHtml(a.title)}">${escapeHtml(a.title)}</div>
           </div>
           <div class="tp-live-card-right">
-            <span class="tp-mono-stat" style="color:${color}">
-              ${formatRateTokPerSec(a.liveOutRate)}<span class="tp-expand-chevron">›</span>
+            <span class="tp-mono-stat${isThinking ? ' tp-rate-thinking' : ''}" style="color:${rateColor}">
+              ${isThinking ? '<span class="tp-think-dots" aria-hidden="true">•••</span> ' : ''}${formatRateTokPerSec(a.liveOutRate)}<span class="tp-expand-chevron">›</span>
             </span>
             ${renderFocusTerminalBtnHtml(a.terminalId, msg)}
           </div>
         </div>
-        <div class="tp-row-between">
-          <div class="tp-row-left">
-            <span class="tp-model-chip" title="${escapeHtml(providerModel)}">${providerLogoHtml(a.providerLabel, a.agent)}<span>${escapeHtml(a.modelLabel)}</span></span>
-            ${reasoningBadgeHtml(a.reasoningLevels, msg)}
+        <div class="tp-live-row-l2">
+          <div class="tp-meta-inline">
+            <i class="tp-agent-dot" style="background:${color}" aria-hidden="true"></i>
+            ${avatarHtml}
+            ${metaParts.join('<span class="tp-meta-sep" aria-hidden="true">·</span>')}
           </div>
-          ${renderSparklineSvg(a.sparkline, color)}
+          <div class="tp-meta-right">
+            ${renderCostPillHtml(a.tokens, msg)}
+            <span class="tp-meta-sep" aria-hidden="true">·</span>
+            <span class="tp-meta-tok">${formatTokens(a.tokens.total)}</span>
+            ${renderSparklineSvg(a.sparkline, isThinking ? 'var(--tp-antigravity)' : color)}
+          </div>
         </div>
-        <div class="tp-row-between">
-          <div class="tp-session-title tp-title-${a.state}" title="${escapeHtml(a.title)}">${escapeHtml(a.title)}</div>
-          <span class="tp-session-avg">${escapeHtml(msg.avgLabel)} ${formatRateTokPerSec(a.tps.avgTps)}</span>
+        <div class="tp-live-row-l3">
+          <span class="tp-project-inline" title="${escapeHtml(a.workspacePath || projWt)}">${escapeHtml(projWt)}</span>
+          ${subMetricsHtml ? `<span class="tp-live-l3-right">${subMetricsHtml}</span>` : ''}
         </div>
         ${renderBgTaskStripHtml(a.backgroundTasks, nowMs)}
-        <div class="tp-row-between" style="font-size:11px;color:var(--tp-muted)">
-          <span class="tp-project-tag" title="${escapeHtml(a.workspacePath || projWt)}">${escapeHtml(projWt)}</span>
-          <span>
-            ${(() => {
-              const hit = computeCacheHitPercent(a.tokens)
-              return hit !== null && a.tokens.total >= 5000
-                ? `<span class="tp-cache-hit${hit < 50 ? ' tp-cache-hit-low' : ''}">${escapeHtml(msg.cacheShort)} ${hit}%</span> · `
-                : ''
-            })()}<strong style="color:var(--tp-fg);font-family:var(--tp-font-mono)">${formatTokens(a.tokens.total)}</strong> tok ·
-            ${renderCostPillHtml(a.tokens, msg)}
-          </span>
-        </div>
       </div>
     `
   }
@@ -1441,15 +1544,19 @@ function renderSessionsView(
       : ''
 
   const summaryStrip = `
+    <div class="tp-sessions-hero">
+      <div class="tp-sessions-hero-left">
+        ${renderCostKpiHtml(sessionsCostSummary, msg)}
+        <div class="tp-sessions-hero-sub" title="${escapeHtml(summaryTitle)}">${escapeHtml(summaryTitle)} · ${list.length} ${escapeHtml(msg.sessionsCountSuffix)}</div>
+        <div class="tp-sessions-hero-hint">${escapeHtml(sortHint)}</div>
+      </div>
+      <div class="tp-sessions-hero-right">
+        <div class="tp-sessions-hero-count">${list.length} ${escapeHtml(msg.sessionsCountSuffix)}</div>
+        <div class="tp-sessions-hero-tok">${formatTokens(totalTok)} tok</div>
+      </div>
+    </div>
     ${controlsHtml}
     ${filterHtml}
-    <div class="tp-card">
-      <div class="tp-row-between">
-        <span class="tp-kpi-label">${escapeHtml(summaryTitle)} · ${list.length} ${escapeHtml(msg.sessionsCountSuffix)}</span>
-        ${renderCostPillHtml(sessionsCostSummary, msg)}
-      </div>
-      <div class="tp-kpi-meta">${escapeHtml(sortHint)} · ${escapeHtml(msg.totalTokensLabel)}: ${formatTokens(totalTok)} tok</div>
-    </div>
   `
 
   if (list.length === 0) {
@@ -1457,54 +1564,84 @@ function renderSessionsView(
     return `${summaryStrip}<div class="tp-empty">${escapeHtml(emptyMsg)}</div>`
   }
 
-  const renderSessionItems = (items: WorktreeSessionItem[]): string =>
-    `<div class="tp-list">${items
-      .map((s) => {
-      const rel = formatRelativeTime(s.updatedAt, nowMs, msg)
-      const providerModel = `${s.providerLabel} · ${s.modelLabel}`
-      const projWt = formatProjectWorktreeLabel(s.projectName, s.workspaceName)
-      const botPillHtml = renderBotPillHtml(s.botName)
-      const provBadgeHtml = renderProvenanceBadgeHtml(
-        s.provenanceBucket,
-        s.provenanceClient,
-        s.provenanceLabel,
-        msg
-      )
-      return `
-        <div class="tp-item-card">
-          <div class="tp-session-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</div>
-          <div class="tp-row-between">
-            <div class="tp-row-left">
-              <span class="tp-agent-badge tp-agent-${s.agent}">${escapeHtml(msg.agentNames[s.agent])}</span>
-              ${botPillHtml}
-              ${provBadgeHtml}
-            <span class="tp-model-chip" title="${escapeHtml(providerModel)}">${providerLogoHtml(s.providerLabel, s.agent)}<span>${escapeHtml(s.modelLabel)}</span></span>
-            ${reasoningBadgeHtml(s.reasoningLevels, msg)}
-            </div>
-            <span class="tp-mono-stat">${s.tps.avgTps.toFixed(1)} tok/s</span>
-          </div>
-          <div class="tp-row-between" style="font-size:11px;color:var(--tp-muted)">
-            <span class="tp-row-left" style="gap:5px">
-              <span class="tp-project-tag" title="${escapeHtml(s.workspacePath || projWt)}">${escapeHtml(projWt)}</span>
-              <span>${escapeHtml(rel)}${s.active ? ` · <strong style="color:#10b981">${escapeHtml(msg.activeBadge)}</strong>` : ''}</span>
-            </span>
-            <span>
-              ${(() => {
-                const hit = computeCacheHitPercent(s.tokens)
-                return hit !== null && s.tokens.total >= 5000
-                  ? `<span class="tp-cache-hit${hit < 50 ? ' tp-cache-hit-low' : ''}">${escapeHtml(msg.cacheShort)} ${hit}%</span> · `
-                  : ''
-              })()}<strong style="color:var(--tp-fg);font-family:var(--tp-font-mono)">${formatTokens(s.tokens.total)} tok</strong> ·
-              ${renderCostPillHtml(s.tokens, msg)}
-            </span>
-          </div>
-          ${renderTricolorBar(s.tokens, msg, false)}
-        </div>
-      `
-      })
-      .join('')}</div>`
+  const renderSessionRow = (s: WorktreeSessionItem): string => {
+    const rel = formatRelativeTime(s.updatedAt, nowMs, msg)
+    const color = AGENT_COLORS[s.agent]
+    const providerModel = `${s.providerLabel} · ${s.modelLabel}`
+    const projWt = formatProjectWorktreeLabel(s.projectName, s.workspaceName)
+    const botPillHtml = renderBotPillHtml(s.botName)
+    const provBadgeHtml = renderProvenanceBadgeHtml(
+      s.provenanceBucket,
+      s.provenanceClient,
+      s.provenanceLabel,
+      msg
+    )
+    const cacheHit = computeCacheHitPercent(s.tokens)
+    const cacheHtml =
+      cacheHit !== null && s.tokens.total >= 5000
+        ? `<span class="tp-cache-hit${cacheHit < 50 ? ' tp-cache-hit-low' : ''}">${escapeHtml(msg.cacheShort)} ${cacheHit}%</span>`
+        : ''
+    const metaParts = [
+      `<span class="tp-agent-inline tp-agent-txt-${s.agent}">${escapeHtml(msg.agentNames[s.agent])}</span>`,
+      botPillHtml,
+      provBadgeHtml,
+      `<span class="tp-model-inline-txt" title="${escapeHtml(providerModel)}">${escapeHtml(s.modelLabel)}</span>`,
+      reasoningBadgeHtml(s.reasoningLevels, msg),
+      sessionsScope === 'all'
+        ? `<span class="tp-project-inline" title="${escapeHtml(s.workspacePath || projWt)}">${escapeHtml(projWt)}</span>`
+        : ''
+    ].filter(Boolean)
 
-  return `${summaryStrip}${renderSessionItems(list)}`
+    return `
+      <div class="tp-item-card tp-session-row" style="--tp-rail:${color}">
+        <div class="tp-session-main">
+          <div class="tp-session-l1">
+            <div class="tp-session-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</div>
+            ${s.active ? `<span class="tp-session-active-tag"><i class="tp-dot" style="background:#10b981;margin-right:3px" aria-hidden="true"></i>${escapeHtml(msg.activeBadge)}</span>` : ''}
+          </div>
+          <div class="tp-session-l2">
+            <div class="tp-meta-inline">
+              ${metaParts.join('<span class="tp-meta-sep" aria-hidden="true">·</span>')}
+            </div>
+            ${rel ? `<span class="tp-meta-sep tp-session-rel-sep" aria-hidden="true">·</span><span class="tp-session-rel">${escapeHtml(rel)}</span>` : ''}
+          </div>
+          <div class="tp-session-l3">
+            <div class="tp-session-microbar">${renderTricolorBar(s.tokens, msg, false)}</div>
+            ${cacheHtml}
+            ${cacheHtml && s.tps.avgTps > 0 ? '<span class="tp-meta-sep" aria-hidden="true">·</span>' : ''}
+            ${s.tps.avgTps > 0 ? `<span class="tp-session-tps">${s.tps.avgTps.toFixed(1)} tok/s</span>` : ''}
+          </div>
+        </div>
+        <div class="tp-session-cost-col">
+          ${renderCostPillHtml(s.tokens, msg)}
+          <span class="tp-session-tok-val">${formatTokens(s.tokens.total)}</span>
+        </div>
+      </div>
+    `
+  }
+
+  if (sessionsSort === 'newest') {
+    const startOfToday = new Date(nowMs)
+    startOfToday.setHours(0, 0, 0, 0)
+    const todayCutoffMs = startOfToday.getTime()
+    const todayItems = list.filter((s) => s.updatedAt >= todayCutoffMs)
+    const earlierItems = list.filter((s) => s.updatedAt < todayCutoffMs)
+
+    const groupsHtml: string[] = []
+    if (todayItems.length > 0) {
+      groupsHtml.push(
+        `<div class="tp-time-group" data-session-time-group="today"><div class="tp-time-group-hdr">${escapeHtml(msg.sessionsGroupToday)}</div><div class="tp-list">${todayItems.map(renderSessionRow).join('')}</div></div>`
+      )
+    }
+    if (earlierItems.length > 0) {
+      groupsHtml.push(
+        `<div class="tp-time-group" data-session-time-group="earlier"><div class="tp-time-group-hdr">${escapeHtml(msg.sessionsGroupEarlier)}</div><div class="tp-list">${earlierItems.map(renderSessionRow).join('')}</div></div>`
+      )
+    }
+    return `${summaryStrip}${groupsHtml.join('')}`
+  }
+
+  return `${summaryStrip}<div class="tp-list">${list.map(renderSessionRow).join('')}</div>`
 }
 
 function renderPeriodView(
@@ -1572,38 +1709,58 @@ function renderPeriodView(
   `
 
   const provenanceStripHtml = renderPeriodProvenanceStripHtml(period, sourceFilter, msg)
+  const periodCacheHit = computeCacheHitPercent(period.tokens)
 
   const kpiHtml = `
     ${periodSwitchHtml}
-    <div class="tp-kpi-grid">
-      <div class="tp-card">
-        <div class="tp-kpi-label">${escapeHtml(msg.totalTokensLabel)}</div>
-        <div class="tp-kpi-value">${formatTokens(period.tokens.total)}</div>
-        <div class="tp-kpi-meta">${deltaHtml || `${escapeHtml(msg.avgLabel)} ${period.tps.avgTps.toFixed(1)} tok/s`}</div>
-      </div>
-      <div class="tp-card">
-        <div class="tp-kpi-label">${escapeHtml(msg.periodCostLabel)}</div>
+    <div class="tp-stats-hero">
+      <div class="tp-stats-hero-left">
         ${renderCostKpiHtml(period.tokens, msg)}
-        <div class="tp-kpi-meta">${escapeHtml(msg.avgLabel)} ${period.tps.avgTps.toFixed(1)} · ${escapeHtml(msg.peakLabel)} ${period.tps.peakTps.toFixed(1)} tok/s</div>
+        <div class="tp-kpi-meta">${escapeHtml(msg.periodCostLabel)} · ${escapeHtml(msg.avgLabel)} ${period.tps.avgTps.toFixed(1)} · ${escapeHtml(msg.peakLabel)} ${period.tps.peakTps.toFixed(1)} tok/s</div>
+      </div>
+      <div class="tp-stats-hero-right">
+        <div class="tp-kpi-value">${formatTokens(period.tokens.total)}</div>
+        <div class="tp-kpi-meta">${deltaHtml || escapeHtml(msg.totalTokensLabel)}</div>
       </div>
     </div>
-    ${provenanceStripHtml}
-    <div class="tp-card">
-      ${(() => {
-        const hit = computeCacheHitPercent(period.tokens)
-        return hit !== null
-          ? `<div class="tp-row-between" style="margin-bottom:4px"><span class="tp-kpi-label">${escapeHtml(msg.cacheShort)}</span><span class="tp-cache-hit${hit < 50 ? ' tp-cache-hit-low' : ''}">${hit}%</span></div>`
-          : ''
-      })()}${renderTricolorBar(period.tokens, msg, true)}
+  `
+
+  const chartLegendHtml = `
+    <div class="tp-chart-agent-legend" aria-hidden="true">
+      <span><i class="tp-dot" style="background:var(--tp-claude)"></i>Claude</span>
+      <span><i class="tp-dot" style="background:var(--tp-antigravity)"></i>AGY</span>
+      <span><i class="tp-dot" style="background:var(--tp-codex)"></i>Codex</span>
+      <span><i class="tp-dot" style="background:var(--tp-gemini)"></i>Gemini</span>
     </div>
   `
 
   const chartCard = `
-    <div class="tp-card">
-      <div class="tp-kpi-label">${escapeHtml(chartHeader)}</div>
+    <div class="tp-stats-chart-sec">
+      <div class="tp-stats-chart-hdr">
+        <div class="tp-kpi-label">${escapeHtml(chartHeader)}</div>
+        ${chartLegendHtml}
+      </div>
       ${renderStackedChartSvg(period.buckets, msg)}
     </div>
   `
+
+  const tokenMixHtml = `
+    <div class="tp-mix-cell">
+      <div class="tp-mix-head">
+        <span class="tp-kpi-label">${escapeHtml(msg.statsTokenMixLabel)}</span>
+        ${
+          periodCacheHit !== null
+            ? `<span class="tp-cache-hit${periodCacheHit < 50 ? ' tp-cache-hit-low' : ''}">${periodCacheHit}%</span>`
+            : ''
+        }
+      </div>
+      ${renderTricolorBar(period.tokens, msg, true)}
+    </div>
+  `
+
+  const mixBandHtml = provenanceStripHtml
+    ? `<div class="tp-stats-mix-grid">${tokenMixHtml}${provenanceStripHtml}</div>`
+    : `<div class="tp-stats-mix-grid tp-stats-mix-single">${tokenMixHtml}</div>`
 
   const hasBotUsage = (period.byBot ?? []).some((row) => !row.isManual && row.tokens.total > 0)
   const effectiveBreakdown: StatsBreakdownMode =
@@ -1621,7 +1778,7 @@ function renderPeriodView(
           : msg.byAgentHeader
 
   const breakdownSwitchHtml = `
-    <div class="tp-row-between" style="margin-bottom:6px">
+    <div class="tp-stats-breakdown-hdr">
       <div class="tp-kpi-label">${escapeHtml(breakdownHeader)}</div>
       <div class="tp-scope-switch">
         ${breakdownModes
@@ -1640,7 +1797,7 @@ function renderPeriodView(
   if (effectiveBreakdown === 'model') {
     const models = period.byModel ?? []
     rowsHtml = models
-      .map((row) => {
+      .map((row, idx) => {
         const color = AGENT_COLORS[row.agent]
         const providerModel = `${row.providerLabel} · ${row.modelLabel}`
         const provParts = renderRowProvenanceParts(
@@ -1651,20 +1808,22 @@ function renderPeriodView(
           msg
         )
         return `
-          <div class="tp-agent-row"${provParts.rowTooltip ? ` title="${escapeHtml(provParts.rowTooltip)}"` : ''}>
+          <div class="tp-agent-row"${provParts.rowTooltip ? ` title="${escapeHtml(provParts.rowTooltip)}"` : ''} style="--tp-rail:${color}">
             <div class="tp-row-between">
               <div class="tp-row-left" style="min-width:0">
-                <span class="tp-model-inline" title="${escapeHtml(providerModel)}">${providerLogoHtml(row.providerLabel, row.agent)}<strong style="font-size:11.5px;color:var(--tp-fg)">${escapeHtml(row.modelLabel)}</strong></span>
-                <span style="font-size:11px;color:var(--tp-muted);font-family:var(--tp-font-mono)">${row.sharePercent.toFixed(0)}%</span>
+                <span class="tp-rank-num">${idx + 1}.</span>
+                <span class="tp-model-inline" title="${escapeHtml(providerModel)}">${providerLogoHtml(row.providerLabel, row.agent)}<strong class="tp-rank-title">${escapeHtml(row.modelLabel)}</strong></span>
               </div>
-              <div class="tp-row-left" style="gap:8px;flex-shrink:0">
-                <span class="tp-mono-stat">${formatTokens(row.tokens.total)}</span>
+              <div class="tp-row-left" style="gap:6px;flex-shrink:0">
                 ${renderCostPillHtml(row.tokens, msg)}
               </div>
             </div>
-            ${provParts.barHtml}
+            <div class="tp-rank-bar-line">
+              ${provParts.barHtml}
+              <span class="tp-rank-metrics">${row.sharePercent.toFixed(0)}% · ${formatTokens(row.tokens.total)}</span>
+            </div>
             ${provParts.sublineHtml}
-            <div class="tp-row-between" style="font-size:10.5px;color:var(--tp-muted);font-family:var(--tp-font-mono)">
+            <div class="tp-rank-subline">
               <span>${escapeHtml(msg.agentNames[row.agent])}</span>
               <span>${escapeHtml(msg.avgLabel)} ${row.tps.avgTps.toFixed(1)} · ${escapeHtml(msg.peakLabel)} ${row.tps.peakTps.toFixed(1)} tok/s</span>
             </div>
@@ -1675,7 +1834,7 @@ function renderPeriodView(
   } else if (effectiveBreakdown === 'project') {
     const projects = period.byProject ?? []
     rowsHtml = projects
-      .map((row) => {
+      .map((row, idx) => {
         const provParts = renderRowProvenanceParts(
           row.provenance,
           row.sharePercent,
@@ -1684,20 +1843,22 @@ function renderPeriodView(
           msg
         )
         return `
-        <div class="tp-agent-row"${provParts.rowTooltip ? ` title="${escapeHtml(provParts.rowTooltip)}"` : ''}>
+        <div class="tp-agent-row"${provParts.rowTooltip ? ` title="${escapeHtml(provParts.rowTooltip)}"` : ''} style="--tp-rail:var(--tp-accent)">
           <div class="tp-row-between">
             <div class="tp-row-left" style="min-width:0">
-              <strong style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(row.label)}">${escapeHtml(row.label)}</strong>
-              <span style="font-size:11px;color:var(--tp-muted);font-family:var(--tp-font-mono)">${row.sharePercent.toFixed(0)}%</span>
+              <span class="tp-rank-num">${idx + 1}.</span>
+              <strong class="tp-rank-title" title="${escapeHtml(row.label)}">${escapeHtml(row.label)}</strong>
             </div>
-            <div class="tp-row-left" style="gap:8px;flex-shrink:0">
-              <span class="tp-mono-stat">${formatTokens(row.tokens.total)}</span>
+            <div class="tp-row-left" style="gap:6px;flex-shrink:0">
               ${renderCostPillHtml(row.tokens, msg)}
             </div>
           </div>
-          ${provParts.barHtml}
+          <div class="tp-rank-bar-line">
+            ${provParts.barHtml}
+            <span class="tp-rank-metrics">${row.sharePercent.toFixed(0)}% · ${formatTokens(row.tokens.total)}</span>
+          </div>
           ${provParts.sublineHtml}
-          <div class="tp-row-between" style="font-size:10.5px;color:var(--tp-muted);font-family:var(--tp-font-mono)">
+          <div class="tp-rank-subline">
             <span>${row.sessionCount} ${escapeHtml(msg.sessionsCountSuffix)}</span>
             <span>${escapeHtml(msg.outputShort)} ${formatTokens(row.tokens.output + row.tokens.reasoning)}</span>
           </div>
@@ -1708,7 +1869,7 @@ function renderPeriodView(
   } else if (effectiveBreakdown === 'bot') {
     const bots = period.byBot ?? []
     rowsHtml = bots
-      .map((row) => {
+      .map((row, idx) => {
         const isOther = row.botKey === '__other__'
         const fallbackColor =
           row.isManual || isOther
@@ -1717,7 +1878,7 @@ function renderPeriodView(
         const labelHtml = row.isManual
           ? `<span class="tp-bot-pill tp-bot-pill-manual" title="${escapeHtml(msg.raceManualWorkspace)}"><i class="tp-bot-dot tp-bot-dot-manual" aria-hidden="true"></i><span class="tp-bot-name">${escapeHtml(msg.raceManualWorkspace)}</span></span>`
           : isOther
-            ? `<strong style="font-size:11.5px;color:var(--tp-muted)">${escapeHtml(row.label)}</strong>`
+            ? `<strong class="tp-rank-title" style="color:var(--tp-muted)">${escapeHtml(row.label)}</strong>`
             : renderBotPillHtml(row.label)
         const provParts = renderRowProvenanceParts(
           row.provenance,
@@ -1727,20 +1888,22 @@ function renderPeriodView(
           msg
         )
         return `
-        <div class="tp-agent-row"${provParts.rowTooltip ? ` title="${escapeHtml(provParts.rowTooltip)}"` : ''}>
+        <div class="tp-agent-row"${provParts.rowTooltip ? ` title="${escapeHtml(provParts.rowTooltip)}"` : ''} style="--tp-rail:${fallbackColor}">
           <div class="tp-row-between">
             <div class="tp-row-left" style="min-width:0">
+              <span class="tp-rank-num">${idx + 1}.</span>
               ${labelHtml}
-              <span style="font-size:11px;color:var(--tp-muted);font-family:var(--tp-font-mono)">${row.sharePercent.toFixed(0)}%</span>
             </div>
-            <div class="tp-row-left" style="gap:8px;flex-shrink:0">
-              <span class="tp-mono-stat">${formatTokens(row.tokens.total)}</span>
+            <div class="tp-row-left" style="gap:6px;flex-shrink:0">
               ${renderCostPillHtml(row.tokens, msg)}
             </div>
           </div>
-          ${provParts.barHtml}
+          <div class="tp-rank-bar-line">
+            ${provParts.barHtml}
+            <span class="tp-rank-metrics">${row.sharePercent.toFixed(0)}% · ${formatTokens(row.tokens.total)}</span>
+          </div>
           ${provParts.sublineHtml}
-          <div class="tp-row-between" style="font-size:10.5px;color:var(--tp-muted);font-family:var(--tp-font-mono)">
+          <div class="tp-rank-subline">
             <span>${row.sessionCount} ${escapeHtml(msg.sessionsCountSuffix)}</span>
             <span>${escapeHtml(msg.outputShort)} ${formatTokens(row.tokens.output + row.tokens.reasoning)}</span>
           </div>
@@ -1750,7 +1913,7 @@ function renderPeriodView(
       .join('')
   } else {
     rowsHtml = period.byAgent
-      .map((row) => {
+      .map((row, idx) => {
         const color = AGENT_COLORS[row.agent]
         const providerModel = `${row.providerLabel} · ${row.topModel}`
         const provParts = renderRowProvenanceParts(
@@ -1761,21 +1924,22 @@ function renderPeriodView(
           msg
         )
         return `
-          <div class="tp-agent-row"${provParts.rowTooltip ? ` title="${escapeHtml(provParts.rowTooltip)}"` : ''}>
+          <div class="tp-agent-row"${provParts.rowTooltip ? ` title="${escapeHtml(provParts.rowTooltip)}"` : ''} style="--tp-rail:${color}">
             <div class="tp-row-between">
-              <div class="tp-row-left">
-                <i class="tp-dot" style="background:${color}"></i>
-                <strong style="font-size:12px">${escapeHtml(msg.agentNames[row.agent])}</strong>
-                <span style="font-size:11px;color:var(--tp-muted);font-family:var(--tp-font-mono)">${row.sharePercent.toFixed(0)}%</span>
+              <div class="tp-row-left" style="min-width:0">
+                <span class="tp-rank-num">${idx + 1}.</span>
+                <strong class="tp-rank-title">${escapeHtml(msg.agentNames[row.agent])}</strong>
               </div>
-              <div class="tp-row-left" style="gap:8px">
-                <span class="tp-mono-stat">${formatTokens(row.tokens.total)}</span>
+              <div class="tp-row-left" style="gap:6px;flex-shrink:0">
                 ${renderCostPillHtml(row.tokens, msg)}
               </div>
             </div>
-            ${provParts.barHtml}
+            <div class="tp-rank-bar-line">
+              ${provParts.barHtml}
+              <span class="tp-rank-metrics">${row.sharePercent.toFixed(0)}% · ${formatTokens(row.tokens.total)}</span>
+            </div>
             ${provParts.sublineHtml}
-            <div class="tp-row-between" style="font-size:10.5px;color:var(--tp-muted);font-family:var(--tp-font-mono)">
+            <div class="tp-rank-subline">
               <span class="tp-model-inline" title="${escapeHtml(providerModel)}">${providerLogoHtml(row.providerLabel, row.agent)}<span>${escapeHtml(row.topModel)}</span></span>
               <span>${escapeHtml(msg.avgLabel)} ${row.tps.avgTps.toFixed(1)} · ${escapeHtml(msg.peakLabel)} ${row.tps.peakTps.toFixed(1)} tok/s</span>
             </div>
@@ -1788,7 +1952,8 @@ function renderPeriodView(
   return `
     ${kpiHtml}
     ${chartCard}
-    <div class="tp-card">
+    ${mixBandHtml}
+    <div class="tp-stats-breakdown-sec">
       ${breakdownSwitchHtml}
       ${period.tokens.total <= 0 || !rowsHtml ? `<div class="tp-empty" style="margin-top:6px">${escapeHtml(msg.noPeriodData)}</div>` : rowsHtml}
     </div>
@@ -1817,12 +1982,12 @@ export function renderQuotaGaugeSvg(
   const dashOffset = QUOTA_ARC_LEN * (1 - pct / 100)
   const fillPath =
     pct > 0
-      ? `<path class="tp-quota-arc-fill tp-quota-arc-${severity}" d="${QUOTA_ARC_PATH}" fill="none" stroke-width="7.5" stroke-linecap="round" stroke-dasharray="${QUOTA_ARC_LEN.toFixed(2)} ${QUOTA_ARC_LEN.toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}"/>`
+      ? `<path class="tp-quota-arc-fill tp-quota-arc-${severity}" d="${QUOTA_ARC_PATH}" fill="none" stroke-width="10" stroke-linecap="round" stroke-dasharray="${QUOTA_ARC_LEN.toFixed(2)} ${QUOTA_ARC_LEN.toFixed(2)}" stroke-dashoffset="${dashOffset.toFixed(2)}"/>`
       : ''
 
   return `
     <svg class="tp-quota-gauge-svg" viewBox="0 0 100 86" role="img" aria-label="${pctDisplay}% ${escapeHtml(usedLabel)}">
-      <path class="tp-quota-arc-track" d="${QUOTA_ARC_PATH}" fill="none" stroke-width="7.5" stroke-linecap="round"/>
+      <path class="tp-quota-arc-track" d="${QUOTA_ARC_PATH}" fill="none" stroke-width="10" stroke-linecap="round"/>
       ${fillPath}
       <text class="tp-quota-pct-text tp-quota-pct-${severity}" x="50" y="52" text-anchor="middle" dominant-baseline="central">${pctDisplay}%</text>
       <text class="tp-quota-pct-sub" x="50" y="69" text-anchor="middle">${escapeHtml(usedLabel)}</text>
@@ -1858,18 +2023,22 @@ function renderQuotaWindowTile(
   nowMs: number,
   alertPercent?: number | null
 ): string {
+  const pct = Math.max(0, Math.min(100, Number.isFinite(windowData.usedPercent) ? windowData.usedPercent : 0))
+  const severity = getQuotaSeverity(pct, alertPercent)
+  const pctDisplay = Math.round(pct)
   const countdown = formatCountdown(windowData.resetsAt, nowMs, msg)
   const desc = windowData.resetDescription?.trim() || ''
   const primaryMeta = countdown || desc || '—'
-  const secondaryMeta = countdown && desc ? desc : ''
   const metaTitle = [countdown, desc].filter(Boolean).join(' · ')
 
   return `
     <div class="tp-quota-gauge-tile">
       ${renderQuotaGaugeSvg(windowData.usedPercent, msg.quotaUsedLabel, alertPercent)}
-      <div class="tp-quota-window-title">${escapeHtml(windowLabel)}</div>
-      <div class="tp-quota-reset-meta" title="${escapeHtml(metaTitle)}">${escapeHtml(primaryMeta)}</div>
-      ${secondaryMeta ? `<div class="tp-quota-reset-meta" title="${escapeHtml(secondaryMeta)}">${escapeHtml(secondaryMeta)}</div>` : ''}
+      <div class="tp-quota-gauge-info">
+        <div class="tp-quota-window-title">${escapeHtml(windowLabel)}</div>
+        <div class="tp-quota-gauge-pct tp-quota-val-${severity}">${pctDisplay}%</div>
+        <div class="tp-quota-reset-meta" title="${escapeHtml(metaTitle)}">${escapeHtml(primaryMeta)}</div>
+      </div>
     </div>
   `
 }
@@ -2411,6 +2580,7 @@ export function renderDashboardShellHtml(params: {
   liveDetailAgent?: LiveAgentCard | null
   liveBotFilter?: LiveBotFilter
   pinnedTipSessionKey?: string | null
+  finishingEntries?: readonly FinishingRacerEntry[]
   isRefreshing?: boolean
   isRefreshingQuotas?: boolean
   isSyncingPricing?: boolean
@@ -2432,6 +2602,7 @@ export function renderDashboardShellHtml(params: {
     liveDetailAgent = null,
     liveBotFilter = { kind: 'all' },
     pinnedTipSessionKey = null,
+    finishingEntries = [],
     isRefreshing = false,
     isRefreshingQuotas = false,
     isSyncingPricing = false,
@@ -2514,7 +2685,8 @@ export function renderDashboardShellHtml(params: {
           collapsedGroups,
           nowMs,
           liveBotFilter,
-          pinnedTipSessionKey
+          pinnedTipSessionKey,
+          finishingEntries
         )
       }
     } else if (tab === 'sessions') {
@@ -2602,7 +2774,7 @@ export function renderDashboardShellHtml(params: {
       </nav>
     </div>
 
-    <main style="display:flex;flex-direction:column;gap:8px">
+    <main class="tp-main">
       ${mainBodyHtml}
     </main>
 
@@ -2828,6 +3000,7 @@ export interface PanelRenderSignatureInput {
   liveDetailGeneratedAt: number
   liveBotFilter: LiveBotFilter
   pinnedTipSessionKey: string | null
+  finishingSig?: string
   isRefreshing: boolean
   isRefreshingQuotas: boolean
   isSyncingPricing: boolean
@@ -2872,6 +3045,7 @@ export function computePanelRenderSignature(input: PanelRenderSignatureInput): s
     input.liveDetailGeneratedAt,
     botFilterSig,
     input.pinnedTipSessionKey,
+    input.finishingSig ?? '',
     input.isRefreshing,
     input.isRefreshingQuotas,
     input.isSyncingPricing,
@@ -2908,6 +3082,9 @@ export function initBrowserPanel(): void {
   let livePollTimer: ReturnType<typeof setInterval> | null = null
   let bgElapsedTimer: ReturnType<typeof setInterval> | null = null
   let localeSyncTimer: ReturnType<typeof setInterval> | null = null
+  let finishAnimTimer: ReturnType<typeof setTimeout> | null = null
+  let prevRaceActive = new Map<string, ActiveRaceSnapshotEntry>()
+  let finishingRacers = new Map<string, FinishingRacerEntry>()
   let localeSyncInFlight = false
   let livePollInFlight = false
   let collapsedGroups: Record<string, boolean> = {}
@@ -2969,9 +3146,64 @@ export function initBrowserPanel(): void {
   let themeRevision = 0
   let quotasRevision = 0
 
+  function prefersReducedMotion(): boolean {
+    try {
+      return typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    } catch {
+      return false
+    }
+  }
+
+  function stopFinishAnimTimer(): void {
+    if (finishAnimTimer !== null) {
+      clearTimeout(finishAnimTimer)
+      finishAnimTimer = null
+    }
+  }
+
+  function syncRaceFinishAnimations(nextSnap: DashboardSnapshot | null, nowMs = Date.now()): void {
+    stopFinishAnimTimer()
+    if (!nextSnap) {
+      prevRaceActive = new Map()
+      finishingRacers = new Map()
+      return
+    }
+    const { squads, mascotByKey } = buildActiveRaceSquads(
+      nextSnap.live.agents,
+      nextSnap.live.subagents ?? []
+    )
+    const result = reconcileFinishingRacers({
+      prevActive: prevRaceActive,
+      nextSquads: squads,
+      nextMascotByKey: mascotByKey,
+      nextAllAgents: [...nextSnap.live.agents, ...(nextSnap.live.subagents ?? [])],
+      disabledAgents: nextSnap.disabledAgents,
+      existingFinishing: finishingRacers,
+      nowMs,
+      reducedMotion: prefersReducedMotion(),
+      documentHidden: typeof document !== 'undefined' && Boolean(document.hidden)
+    })
+    prevRaceActive = result.nextActive
+    finishingRacers = result.finishing
+    if (
+      result.nextTransitionDelayMs !== null &&
+      currentTab === 'live' &&
+      !selectedLiveAgentKey &&
+      !(typeof document !== 'undefined' && document.hidden)
+    ) {
+      const waitMs = Math.max(40, Math.min(2500, result.nextTransitionDelayMs + 20))
+      finishAnimTimer = setTimeout(() => {
+        finishAnimTimer = null
+        syncRaceFinishAnimations(snapshot, Date.now())
+        renderApp()
+      }, waitMs)
+    }
+  }
+
   function acceptSnapshot(nextSnap: DashboardSnapshot): boolean {
     if (snapshot && nextSnap.generatedAt < snapshot.generatedAt) return false
     snapshot = nextSnap
+    syncRaceFinishAnimations(nextSnap, Date.now())
     return true
   }
 
@@ -3467,6 +3699,10 @@ export function initBrowserPanel(): void {
       ingestStreamAgent(activeExpandedAgent, snapshot?.generatedAt)
     }
 
+    const renderNowMs = Date.now()
+    const activeFinishingList = Array.from(finishingRacers.values())
+    const finishingSig = buildFinishingSignature(activeFinishingList, renderNowMs)
+
     const nextRenderSignature = computePanelRenderSignature({
       snap: snapshot,
       tab: currentTab,
@@ -3482,6 +3718,7 @@ export function initBrowserPanel(): void {
       liveDetailGeneratedAt,
       liveBotFilter: activeBotFilter,
       pinnedTipSessionKey,
+      finishingSig,
       isRefreshing,
       isRefreshingQuotas,
       isSyncingPricing,
@@ -3509,11 +3746,13 @@ export function initBrowserPanel(): void {
       liveDetailAgent,
       liveBotFilter: activeBotFilter,
       pinnedTipSessionKey,
+      finishingEntries: activeFinishingList,
       isRefreshing,
       isRefreshingQuotas,
       isSyncingPricing,
       quotasError,
-      collapsedGroups
+      collapsedGroups,
+      nowMs: renderNowMs
     })
 
     let restoredFocusEl: HTMLElement | null = null
@@ -3606,12 +3845,14 @@ export function initBrowserPanel(): void {
     }
     hoveredSpotlight = null
     selectedLiveAgentKey = sessionKey
-    if (!sessionKey) {
-      liveDetailAgent = null
-      liveDetailGeneratedAt = 0
-    } else {
+    if (sessionKey) {
+      stopFinishAnimTimer()
       liveDetailAgent = snapshot ? findLiveAgent(snapshot, sessionKey) : null
       liveDetailGeneratedAt = liveDetailAgent && snapshot ? snapshot.generatedAt : 0
+    } else {
+      liveDetailAgent = null
+      liveDetailGeneratedAt = 0
+      syncRaceFinishAnimations(snapshot, Date.now())
     }
     syncLiveStreamEngines()
     renderApp()
@@ -3716,9 +3957,12 @@ export function initBrowserPanel(): void {
         currentTab = nextTab
         if (isPeriodTab(nextTab)) lastPeriodTab = nextTab
         if (currentTab !== 'live') {
+          stopFinishAnimTimer()
           selectedLiveAgentKey = null
           liveDetailAgent = null
           hoveredSpotlight = null
+        } else {
+          syncRaceFinishAnimations(snapshot, Date.now())
         }
         try {
           localStorage.setItem('tp.activeTab', currentTab)
@@ -4042,15 +4286,21 @@ export function initBrowserPanel(): void {
   document.addEventListener('visibilitychange', () => {
     syncLiveStreamEngines()
     syncBgElapsedTimer()
-    if (!document.hidden) {
+    if (document.hidden) {
+      stopFinishAnimTimer()
+      finishingRacers = new Map()
+    } else {
+      syncRaceFinishAnimations(snapshot, Date.now())
       tickBgElapsedTimers()
       if (currentTab === 'live' && selectedLiveAgentKey) {
         void pollSelectedAgentOnce()
       }
+      renderApp()
     }
   })
 
   window.addEventListener('pagehide', () => {
+    stopFinishAnimTimer()
     if (livePollTimer !== null) {
       clearInterval(livePollTimer)
       livePollTimer = null
@@ -4163,8 +4413,11 @@ export function initBrowserPanel(): void {
         liveDetailAgent = null
       }
       if (currentTab !== 'live' || selectedLiveAgentKey !== null) {
+        stopFinishAnimTimer()
         hoveredSpotlight = null
         lastPointerPos = null
+      } else {
+        syncRaceFinishAnimations(snapshot, Date.now())
       }
       dropDisabledLiveDetail()
       if (prevKey !== selectedLiveAgentKey) {
