@@ -416,7 +416,7 @@ function renderPeriodProvenanceStripHtml(
         <span class="tp-kpi-label">${escapeHtml(msg.statsSourceMixLabel)}</span>
       </div>
       <div class="tp-prov-bar">${segmentsHtml}</div>
-      <div class="tp-prov-legend">${items.join('<span class="tp-prov-sep" aria-hidden="true">·</span>')}</div>
+      <div class="tp-prov-legend">${items.join('')}</div>
     </div>
   `
 }

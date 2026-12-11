@@ -853,7 +853,7 @@ body {
 .tp-race-road {
   position: absolute;
   left: 0;
-  right: 14%;
+  right: 17%;
   top: 50%;
   height: 1px;
   background-image: repeating-linear-gradient(
@@ -882,13 +882,13 @@ body {
   }
 }
 
-/* Checkered Finish Line at 86% */
+/* Checkered Finish Line at 83% (leaves clean runoff buffer for finishing car & ✓ DONE badge) */
 .tp-race-finish {
   position: absolute;
-  left: 86%;
+  left: 83%;
   top: 0;
   bottom: 0;
-  width: 7px;
+  width: 6px;
   background-image:
     linear-gradient(45deg, var(--tp-track-finish) 25%, transparent 25%),
     linear-gradient(-45deg, var(--tp-track-finish) 25%, transparent 25%),
@@ -908,7 +908,7 @@ body {
 
 .tp-race-runoff {
   position: absolute;
-  left: 88.2%;
+  left: 85%;
   right: 0;
   top: 0;
   bottom: 0;
@@ -1217,21 +1217,25 @@ html.light .tp-race-emote-blocked {
 }
 
 .tp-race-emote-done {
-  background: rgba(16, 185, 129, 0.24);
+  left: auto;
+  right: -2px;
+  transform: none;
+  z-index: 10;
+  background: #0d1f19;
   color: #34d399;
-  border: 1px solid rgba(16, 185, 129, 0.56);
+  border: 1px solid rgba(16, 185, 129, 0.62);
 }
 
 html.light .tp-race-emote-done {
-  background: rgba(5, 150, 105, 0.14);
+  background: #ecfdf5;
   color: #047857;
-  border-color: rgba(5, 150, 105, 0.4);
+  border-color: rgba(5, 150, 105, 0.45);
 }
 
 /* 4-Phase Checkered Finish Keyframes (5.2s TTL, resilient across re-renders) */
 .tp-race-finishing {
   pointer-events: none;
-  z-index: 7;
+  z-index: 9;
   transition: none;
   animation: tp-f1-finish-run 5.2s linear var(--tp-finish-delay, 0ms) forwards;
 }
@@ -1242,45 +1246,45 @@ html.light .tp-race-emote-done {
 
 @keyframes tp-f1-finish-run {
   0% {
-    left: var(--tp-finish-start, 72%);
+    left: var(--tp-finish-start, 68%);
     opacity: 1;
     transform: translate(-50%, -50%);
   }
   11.5% {
-    left: 88.5%;
-    opacity: 1;
-    transform: translate(-50%, -50%);
-  }
-  21.2% {
     left: 90%;
     opacity: 1;
     transform: translate(-50%, -50%);
   }
+  21.2% {
+    left: 92.5%;
+    opacity: 1;
+    transform: translate(-50%, -50%);
+  }
   63.5% {
-    left: 94.5%;
+    left: 94%;
     opacity: 1;
     transform: translate(-50%, -50%);
   }
   100% {
-    left: 96%;
+    left: 95.5%;
     opacity: 0;
-    transform: translate(-34%, -50%);
+    transform: translate(-36%, -50%);
   }
 }
 
 @keyframes tp-f1-finish-reduced {
   0% {
-    left: 91%;
+    left: 92.5%;
     opacity: 1;
     transform: translate(-50%, -50%);
   }
   28% {
-    left: 91%;
+    left: 92.5%;
     opacity: 1;
     transform: translate(-50%, -50%);
   }
   100% {
-    left: 92%;
+    left: 94%;
     opacity: 0;
     transform: translate(-50%, -50%);
   }
@@ -1288,7 +1292,7 @@ html.light .tp-race-emote-done {
 
 .tp-race-spark {
   position: absolute;
-  left: 86.5%;
+  left: 83.8%;
   width: 3.5px;
   height: 3.5px;
   border-radius: 50%;
@@ -1621,7 +1625,7 @@ html.light .tp-race-emote-done {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   font-size: 10.5px;
   color: var(--tp-muted);
   font-family: var(--tp-font-mono);
@@ -1647,14 +1651,69 @@ html.light .tp-race-emote-done {
   white-space: nowrap;
 }
 
+/* Block container so native browser text-overflow: ellipsis works across inline spans (zero mid-word flex clipping) */
 .tp-meta-inline {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+  display: block;
   min-width: 0;
   flex: 1 1 auto;
   overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
+  line-height: 1.45;
+}
+
+.tp-meta-inline .tp-meta-sep {
+  display: inline;
+  margin: 0 3.5px;
+}
+
+.tp-meta-inline .tp-agent-dot {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 4px;
+  position: relative;
+  top: -0.5px;
+}
+
+.tp-meta-inline .tp-racer-avatar {
+  display: inline-flex;
+  vertical-align: middle;
+  margin-right: 4px;
+  position: relative;
+  top: -0.5px;
+}
+
+.tp-meta-inline .tp-bot-pill {
+  display: inline;
+  max-width: none;
+}
+
+.tp-meta-inline .tp-bot-dot {
+  display: inline-block;
+  vertical-align: middle;
+  margin-right: 3px;
+  position: relative;
+  top: -0.5px;
+}
+
+.tp-meta-inline .tp-bot-name {
+  display: inline;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.tp-meta-inline .tp-prov-badge {
+  display: inline;
+  vertical-align: baseline;
+  max-width: none;
+  padding: 0.5px 4px;
+}
+
+.tp-meta-inline .tp-model-inline-txt,
+.tp-meta-inline .tp-project-inline {
+  display: inline;
+  overflow: visible;
+  text-overflow: clip;
 }
 
 .tp-agent-dot {
@@ -2553,7 +2612,7 @@ html.light .tp-provider-logo-google {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 3px 5px;
+  gap: 4px 10px;
   margin-top: 5px;
   font-size: 10px;
   color: var(--tp-muted);

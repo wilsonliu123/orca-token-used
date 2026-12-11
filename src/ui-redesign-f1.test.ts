@@ -207,20 +207,21 @@ describe('UI Redesign v2: F1 Top-Down Race Track & 4-Phase Checkered Finish Stat
 
     const p1 = computeFinishPhase(entry, startMs + 200)
     assert.equal(p1.phase, 'boost')
-    assert.equal(p1.posPct, 88.5)
+    assert.equal(p1.posPct, 90)
     assert.equal(p1.showFlash, false)
     assert.equal(p1.showSparks, false)
     assert.equal(p1.expired, false)
 
     const p2 = computeFinishPhase(entry, startMs + FINISH_ANIM_TIMINGS.boostEndMs + 100)
     assert.equal(p2.phase, 'flash')
+    assert.equal(p2.posPct, 92.5)
     assert.equal(p2.showFlash, true)
     assert.equal(p2.showSparks, true)
     assert.equal(p2.expired, false)
 
     const p3 = computeFinishPhase(entry, startMs + FINISH_ANIM_TIMINGS.flashEndMs + 500)
     assert.equal(p3.phase, 'coast')
-    assert.equal(p3.posPct, 94.5)
+    assert.equal(p3.posPct, 94)
     assert.equal(p3.showFlash, false)
     assert.equal(p3.expired, false)
 

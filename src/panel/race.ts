@@ -384,7 +384,7 @@ export function computeFinishPhase(entry: FinishingRacerEntry, nowMs: number): F
   if (elapsedMs < FINISH_ANIM_TIMINGS.boostEndMs) {
     return {
       phase: 'boost',
-      posPct: 88.5,
+      posPct: 90,
       elapsedMs,
       showFlash: false,
       showSparks: false,
@@ -395,7 +395,7 @@ export function computeFinishPhase(entry: FinishingRacerEntry, nowMs: number): F
   if (elapsedMs < FINISH_ANIM_TIMINGS.flashEndMs) {
     return {
       phase: 'flash',
-      posPct: 89.5,
+      posPct: 92.5,
       elapsedMs,
       showFlash: true,
       showSparks: true,
@@ -406,7 +406,7 @@ export function computeFinishPhase(entry: FinishingRacerEntry, nowMs: number): F
   if (elapsedMs < FINISH_ANIM_TIMINGS.coastEndMs) {
     return {
       phase: 'coast',
-      posPct: 94.5,
+      posPct: 94,
       elapsedMs,
       showFlash: false,
       showSparks: false,
@@ -416,7 +416,7 @@ export function computeFinishPhase(entry: FinishingRacerEntry, nowMs: number): F
   }
   return {
     phase: 'fadeout',
-    posPct: 95,
+    posPct: 95.5,
     elapsedMs,
     showFlash: false,
     showSparks: false,
@@ -435,8 +435,8 @@ export function computeRaceSquadPct(
   const isSprinting = sq.totalRate > 0
   let pct: number
   if (isSprinting) {
-    // Racing zone capped at 76% so active racers keep a clean buffer before the 86% checkered finish line
-    pct = Math.round(18 + Math.min(1, sq.totalRate / maxRate) * 58)
+    // Racing zone capped at 72% (nose ~77%) so active leaders keep a clean gap before the 83% checkered line
+    pct = Math.round(18 + Math.min(1, sq.totalRate / maxRate) * 54)
   } else if (isWorking) {
     pct = 24 + ((idx * 7) % 18)
   } else {
