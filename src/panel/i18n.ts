@@ -46,6 +46,16 @@ export interface UiMessages {
   raceFilterManual: string
   raceManualWorkspace: string
   raceFilterAriaLabel: string
+  raceRulerStart: string
+  raceRulerFinish: string
+  raceDoneBadge: string
+  raceThinkBadge: string
+  raceWaitBadge: string
+  raceBlockedBadge: string
+  sessionsGroupToday: string
+  sessionsGroupEarlier: string
+  statsTokenMixLabel: string
+  statsSourceMixLabel: string
   subagentsHeader: string
   backgroundTasksHeader: string
   reasoningLabel: string
@@ -198,6 +208,16 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     raceFilterManual: '手動',
     raceManualWorkspace: '手動工作區',
     raceFilterAriaLabel: '依 Orcabot 篩選活躍工作階段',
+    raceRulerStart: '起跑',
+    raceRulerFinish: '終點',
+    raceDoneBadge: '完賽',
+    raceThinkBadge: '思考',
+    raceWaitBadge: '待命',
+    raceBlockedBadge: '阻擋',
+    sessionsGroupToday: '今天',
+    sessionsGroupEarlier: '較早',
+    statsTokenMixLabel: 'TOKEN 組成',
+    statsSourceMixLabel: '來源佔比',
     subagentsHeader: 'Subagent 工作階段',
     backgroundTasksHeader: '背景任務',
     reasoningLabel: '推理等級',
@@ -359,6 +379,16 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     raceFilterManual: '手动',
     raceManualWorkspace: '手动工作区',
     raceFilterAriaLabel: '按 Orcabot 筛选活跃会话',
+    raceRulerStart: '起跑',
+    raceRulerFinish: '终点',
+    raceDoneBadge: '完赛',
+    raceThinkBadge: '思考',
+    raceWaitBadge: '待命',
+    raceBlockedBadge: '阻挡',
+    sessionsGroupToday: '今天',
+    sessionsGroupEarlier: '更早',
+    statsTokenMixLabel: 'TOKEN 组成',
+    statsSourceMixLabel: '来源占比',
     subagentsHeader: 'Subagent 会话',
     backgroundTasksHeader: '后台任务',
     reasoningLabel: '推理等级',
@@ -520,6 +550,16 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     raceFilterManual: 'Manual',
     raceManualWorkspace: 'Manual workspace',
     raceFilterAriaLabel: 'Filter active sessions by Orcabot',
+    raceRulerStart: 'START',
+    raceRulerFinish: 'FINISH',
+    raceDoneBadge: 'DONE',
+    raceThinkBadge: 'THINK',
+    raceWaitBadge: 'WAIT',
+    raceBlockedBadge: 'BLOCK',
+    sessionsGroupToday: 'TODAY',
+    sessionsGroupEarlier: 'EARLIER',
+    statsTokenMixLabel: 'TOKEN MIX',
+    statsSourceMixLabel: 'SOURCE MIX',
     subagentsHeader: 'SUBAGENT SESSIONS',
     backgroundTasksHeader: 'BACKGROUND TASKS',
     reasoningLabel: 'REASONING',
@@ -681,6 +721,16 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     raceFilterManual: '手動',
     raceManualWorkspace: '手動ワークスペース',
     raceFilterAriaLabel: 'Orcabot でアクティブセッションを絞り込み',
+    raceRulerStart: 'START',
+    raceRulerFinish: 'FINISH',
+    raceDoneBadge: '完了',
+    raceThinkBadge: '思考',
+    raceWaitBadge: '待機',
+    raceBlockedBadge: '停止',
+    sessionsGroupToday: '今日',
+    sessionsGroupEarlier: '以前',
+    statsTokenMixLabel: 'トークン構成',
+    statsSourceMixLabel: 'ソース構成',
     subagentsHeader: 'サブエージェント セッション',
     backgroundTasksHeader: 'バックグラウンドタスク',
     reasoningLabel: '推論レベル',
@@ -842,6 +892,16 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     raceFilterManual: '수동',
     raceManualWorkspace: '수동 워크스페이스',
     raceFilterAriaLabel: 'Orcabot별 활성 세션 필터',
+    raceRulerStart: '출발',
+    raceRulerFinish: '결승',
+    raceDoneBadge: '완료',
+    raceThinkBadge: '사고',
+    raceWaitBadge: '대기',
+    raceBlockedBadge: '차단',
+    sessionsGroupToday: '오늘',
+    sessionsGroupEarlier: '이전',
+    statsTokenMixLabel: '토큰 구성',
+    statsSourceMixLabel: '소스 구성',
     subagentsHeader: '서브에이전트 세션',
     backgroundTasksHeader: '백그라운드 작업',
     reasoningLabel: '추론 레벨',
@@ -1003,6 +1063,16 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     raceFilterManual: 'Ruční',
     raceManualWorkspace: 'Ruční pracovní prostor',
     raceFilterAriaLabel: 'Filtrovat aktivní relace podle Orcabota',
+    raceRulerStart: 'START',
+    raceRulerFinish: 'CÍL',
+    raceDoneBadge: 'HOTOVO',
+    raceThinkBadge: 'MYSLÍ',
+    raceWaitBadge: 'ČEKÁ',
+    raceBlockedBadge: 'BLOK',
+    sessionsGroupToday: 'DNES',
+    sessionsGroupEarlier: 'DŘÍVE',
+    statsTokenMixLabel: 'MIX TOKENŮ',
+    statsSourceMixLabel: 'MIX ZDROJŮ',
     subagentsHeader: 'RELACE SUBAGENTŮ',
     backgroundTasksHeader: 'ÚLOHY NA POZADÍ',
     reasoningLabel: 'ÚROVEŇ ODVOZOVÁNÍ',

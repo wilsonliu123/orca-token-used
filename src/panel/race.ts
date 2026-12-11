@@ -1,4 +1,4 @@
-import type { LiveAgentCard } from '../protocol'
+import type { AgentKind, LiveAgentCard } from '../protocol'
 import type { UiMessages } from './i18n'
 
 export type MascotSpecies =
@@ -61,6 +61,22 @@ export const MASCOT_ACCESSORIES: readonly MascotAccessory[] = [
 
 export const BOT_TONE_COUNT = 6
 
+const AGENT_LIVERY_ACCENTS: Record<AgentKind, string> = {
+  claude: '#fb923c',
+  codex: '#34d399',
+  antigravity: '#c084fc',
+  gemini: '#38bdf8'
+}
+
+const HELMET_ACCENT_BY_ACCESSORY: Record<MascotAccessory, string> = {
+  none: '#e6e9f0',
+  headband: '#ef4444',
+  goggles: '#38bdf8',
+  leaf: '#34d399',
+  bow: '#f472b6',
+  headphones: '#fbbf24'
+}
+
 function hashString(input: string): number {
   let h = 2166136261
   for (let i = 0; i < input.length; i++) {
@@ -109,7 +125,7 @@ const RACE_RUNNER_CROWN_SVG =
   '<svg class="tp-race-crown-svg" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2.2 11.6L3.4 5l3.1 2.7L8 3.8l1.5 3.9L12.6 5l1.2 6.6H2.2zM2.8 13h10.4a.7.7 0 0 1 0 1.4H2.8a.7.7 0 0 1 0-1.4z"/></svg>'
 
 const RACE_THINKING_ICON_SVG =
-  '<svg class="tp-race-chrome-ico tp-race-think-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5a5 5 0 0 1 0 10H5.2l-2.2 1.5.5-2.4A5 5 0 0 1 8 2.5z"/><circle cx="6" cy="7.5" r="0.65" fill="currentColor" stroke="none"/><circle cx="8" cy="7.5" r="0.65" fill="currentColor" stroke="none"/><circle cx="10" cy="7.5" r="0.65" fill="currentColor" stroke="none"/></svg>'
+  '<svg class="tp-race-chrome-ico tp-race-think-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.2" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="11.8" cy="8" r="1.2" fill="currentColor" stroke="none"/></svg>'
 
 const RACE_WAITING_ICON_SVG =
   '<svg class="tp-race-chrome-ico tp-race-wait-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M6.4 6v4"/><path d="M9.6 6v4"/></svg>'
@@ -117,10 +133,13 @@ const RACE_WAITING_ICON_SVG =
 const RACE_BLOCKED_ICON_SVG =
   '<svg class="tp-race-chrome-ico tp-race-block-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.4L14 13H2L8 2.4z"/><path d="M8 6.4v3"/><circle cx="8" cy="11.2" r="0.65" fill="currentColor" stroke="none"/></svg>'
 
+const RACE_DONE_CHECK_SVG =
+  '<svg class="tp-race-chrome-ico tp-race-done-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.2 8.4 6.6 11.8 12.8 4.4"/></svg>'
+
 /**
- * Deterministically assigns a visually distinct cute mascot to each active
+ * Deterministically assigns a visually distinct livery/chassis identity to each active
  * runtime session key:
- * - <= 8 concurrent sessions: unique species (never two of the same animal)
+ * - <= 8 concurrent sessions: unique species/livery pattern
  * - 9..64 concurrent sessions: unique (species, palette)
  * - 65..384 concurrent sessions: unique (species, palette, accessory)
  */
@@ -146,7 +165,7 @@ export function assignSessionMascots(sessionKeys: string[]): Map<string, Session
     let chosenAccessory = MASCOT_ACCESSORIES[baseA]
     let placed = false
 
-    // Tier 1: unique animal species
+    // Tier 1: unique chassis/livery style
     if (usedSpecies.size < sLen) {
       for (let i = 0; i < sLen; i++) {
         const sp = MASCOT_SPECIES[(baseS + i) % sLen]
@@ -214,113 +233,55 @@ export function assignSessionMascots(sessionKeys: string[]): Map<string, Session
   return assigned
 }
 
-function renderAccessorySvg(accessory: MascotAccessory, dark: string): string {
-  switch (accessory) {
-    case 'headband':
-      return `<rect x="9.5" y="12.2" width="17" height="2.4" rx="1.2" fill="#ef4444"/><path d="M26 13.4L29.5 11.8L29.2 14.6Z" fill="#ef4444"/>`
-    case 'goggles':
-      return `<rect x="11.2" y="14.4" width="5.8" height="4.2" rx="2" fill="#e0f2fe" stroke="#0f172a" stroke-width="1.1"/><rect x="19" y="14.4" width="5.8" height="4.2" rx="2" fill="#e0f2fe" stroke="#0f172a" stroke-width="1.1"/><line x1="17" y1="16.5" x2="19" y2="16.5" stroke="#0f172a" stroke-width="1.2"/>`
-    case 'leaf':
-      return `<path d="M18 10.2C18 7 20.8 4.8 23.6 5.5C23.2 8.2 20.8 10.2 18 10.2Z" fill="#22c55e"/><line x1="18" y1="10.5" x2="17.5" y2="8.2" stroke="#15803d" stroke-width="1.2" stroke-linecap="round"/>`
-    case 'bow':
-      return `<path d="M18 10.8L14 8.5V13.1Z" fill="#f43f5e"/><path d="M18 10.8L22 8.5V13.1Z" fill="#f43f5e"/><circle cx="18" cy="10.8" r="1.4" fill="#ffe4e6"/>`
-    case 'headphones':
-      return `<path d="M8.5 19C8.5 12.2 12.6 8.2 18 8.2C23.4 8.2 27.5 12.2 27.5 19" stroke="${dark}" stroke-width="2" fill="none"/><rect x="6.5" y="17.2" width="3.2" height="5.6" rx="1.6" fill="#0f172a"/><rect x="26.3" y="17.2" width="3.2" height="5.6" rx="1.6" fill="#0f172a"/>`
-    default:
-      return ''
+function renderLiveryDecalSvg(species: MascotSpecies, light: string, dark: string): string {
+  switch (species) {
+    case 'shiba':
+      return `<path d="M11 8.6 L34 9.5 L34 10.5 L11 11.4 Z" fill="#ffffff" fill-opacity="0.34"/>`
+    case 'cat':
+      return `<path d="M9 7.8 L33 9.1 L33 9.7 L9 8.6 Z" fill="${light}" fill-opacity="0.55"/><path d="M9 11.4 L33 10.3 L33 10.9 L9 12.2 Z" fill="${light}" fill-opacity="0.55"/>`
+    case 'penguin':
+      return `<path d="M12 6.2 L18 10 L12 13.8 L15.2 13.8 L21.2 10 L15.2 6.2 Z" fill="${light}" fill-opacity="0.5"/>`
+    case 'frog':
+      return `<path d="M9 6.6 L25 7.4 L22 10 L25 12.6 L9 13.4 Z" fill="${dark}" fill-opacity="0.42"/><path d="M13 9.2 L34 9.7 L34 10.3 L13 10.8 Z" fill="#ffffff" fill-opacity="0.32"/>`
+    case 'bunny':
+      return `<path d="M24 7.4 L34.5 9.4 L34.5 10.6 L24 12.6 Z" fill="${light}" fill-opacity="0.52"/>`
+    case 'bear':
+      return `<rect x="11" y="6.2" width="3.2" height="7.6" rx="1" fill="${dark}" fill-opacity="0.5"/><path d="M15 9.1 L34 9.6 L34 10.4 L15 10.9 Z" fill="#ffffff" fill-opacity="0.3"/>`
+    case 'fox':
+      return `<path d="M8 7.5 L16 5.8 L24 7.5 L16 8.6 Z" fill="${light}" fill-opacity="0.45"/><path d="M8 12.5 L16 14.2 L24 12.5 L16 11.4 Z" fill="${light}" fill-opacity="0.45"/>`
+    case 'duck':
+      return `<circle cx="29" cy="10" r="1.4" fill="${light}" fill-opacity="0.72"/><path d="M10 9.1 L26 9.5 L26 10.5 L10 10.9 Z" fill="#ffffff" fill-opacity="0.3"/>`
   }
 }
 
-export function renderMascotSvg(mascot: SessionMascot, className = 'tp-race-mascot'): string {
-  const { main, dark, light } = mascot.palette
-  let body = ''
+/**
+ * Renders a crisp top-down F1 formula race car SVG (`viewBox="0 0 40 20"`).
+ * Distinct liveries, front/rear wings, slick tires, sculpted sidepods, cockpit halo, and helmet.
+ */
+export function renderF1CarSvg(
+  mascot: SessionMascot,
+  className = 'tp-race-mascot',
+  options?: { agent?: AgentKind; small?: boolean }
+): string {
+  const main = mascot.palette.main
+  const wingAccent = options?.agent ? AGENT_LIVERY_ACCENTS[options.agent] : mascot.palette.dark
+  const light = mascot.palette.light
+  const dark = mascot.palette.dark
+  const helmetColor = HELMET_ACCENT_BY_ACCESSORY[mascot.accessory] ?? '#e6e9f0'
+  const decal = options?.small ? '' : renderLiveryDecalSvg(mascot.species, light, dark)
 
-  switch (mascot.species) {
-    case 'shiba':
-      body = `
-        <path d="M10 14L8 7L15 10Z" fill="${dark}"/><path d="M26 14L28 7L21 10Z" fill="${dark}"/>
-        <rect x="8.5" y="10" width="19" height="19" rx="9" fill="${main}"/>
-        <ellipse cx="18" cy="22.5" rx="7" ry="5.2" fill="${light}"/>
-        <circle cx="14.2" cy="17.5" r="1.6" fill="#1e293b"/><circle cx="21.8" cy="17.5" r="1.6" fill="#1e293b"/>
-        <circle cx="14.7" cy="17" r="0.55" fill="#fff"/><circle cx="22.3" cy="17" r="0.55" fill="#fff"/>
-        <ellipse cx="18" cy="20.4" rx="1.5" ry="1" fill="#1e293b"/>
-        <path d="M16.5 22.4Q18 23.6 19.5 22.4" stroke="#1e293b" stroke-width="1.2" stroke-linecap="round"/>
-        <circle cx="13.5" cy="29.3" r="2" fill="${dark}"/><circle cx="22.5" cy="29.3" r="2" fill="${dark}"/>`
-      break
-    case 'cat':
-      body = `
-        <path d="M10 14L8.5 7.2L15 10.4Z" fill="${dark}"/><path d="M26 14L27.5 7.2L21 10.4Z" fill="${dark}"/>
-        <path d="M10.8 12.6L9.9 9.2L13.5 10.8Z" fill="${light}"/><path d="M25.2 12.6L26.1 9.2L22.5 10.8Z" fill="${light}"/>
-        <rect x="8.5" y="10.5" width="19" height="18.5" rx="9" fill="${main}"/>
-        <circle cx="14.5" cy="18" r="1.6" fill="#1e293b"/><circle cx="21.8" cy="18" r="1.6" fill="#1e293b"/>
-        <circle cx="15" cy="17.4" r="0.55" fill="#fff"/><circle cx="22.3" cy="17.4" r="0.55" fill="#fff"/>
-        <ellipse cx="11.6" cy="20.2" rx="1.5" ry="0.9" fill="#f43f5e" opacity="0.45"/>
-        <ellipse cx="24.4" cy="20.2" rx="1.5" ry="0.9" fill="#f43f5e" opacity="0.45"/>
-        <path d="M16.9 20.2Q18.1 21.6 19.3 20.2" stroke="#1e293b" stroke-width="1.2" stroke-linecap="round"/>
-        <circle cx="13.5" cy="29.3" r="2" fill="${dark}"/><circle cx="22.5" cy="29.3" r="2" fill="${dark}"/>`
-      break
-    case 'penguin':
-      body = `
-        <rect x="9" y="9" width="18" height="20" rx="9" fill="${dark}"/>
-        <ellipse cx="18" cy="21" rx="6.4" ry="7.2" fill="${light}"/>
-        <circle cx="14.4" cy="15.8" r="1.5" fill="#0f172a"/><circle cx="21.6" cy="15.8" r="1.5" fill="#0f172a"/>
-        <circle cx="14.9" cy="15.3" r="0.55" fill="#fff"/><circle cx="22.1" cy="15.3" r="0.55" fill="#fff"/>
-        <path d="M16 18.2L18 20.4L20 18.2Z" fill="#fb923c"/>
-        <ellipse cx="13.5" cy="29.5" rx="2.6" ry="1.4" fill="#fb923c"/><ellipse cx="22.5" cy="29.5" rx="2.6" ry="1.4" fill="#fb923c"/>`
-      break
-    case 'frog':
-      body = `
-        <circle cx="12.5" cy="11.5" r="4" fill="${main}"/><circle cx="23.5" cy="11.5" r="4" fill="${main}"/>
-        <circle cx="12.5" cy="11.5" r="2.1" fill="#fff"/><circle cx="23.5" cy="11.5" r="2.1" fill="#fff"/>
-        <circle cx="12.9" cy="11.5" r="1.15" fill="#0f172a"/><circle cx="23.9" cy="11.5" r="1.15" fill="#0f172a"/>
-        <rect x="8.5" y="12.5" width="19" height="16.5" rx="8.2" fill="${main}"/>
-        <ellipse cx="18" cy="23.2" rx="6" ry="4" fill="${light}"/>
-        <path d="M15.2 19.2Q18 21.4 20.8 19.2" stroke="${dark}" stroke-width="1.3" stroke-linecap="round"/>
-        <circle cx="13.5" cy="29.3" r="2" fill="${dark}"/><circle cx="22.5" cy="29.3" r="2" fill="${dark}"/>`
-      break
-    case 'bunny':
-      body = `
-        <rect x="11" y="4.5" width="4.2" height="10" rx="2.1" fill="${main}"/><rect x="20.8" y="4.5" width="4.2" height="10" rx="2.1" fill="${main}"/>
-        <rect x="12.2" y="6.2" width="1.8" height="6.2" rx="0.9" fill="${light}"/><rect x="22" y="6.2" width="1.8" height="6.2" rx="0.9" fill="${light}"/>
-        <rect x="9" y="12" width="18" height="17" rx="8.5" fill="${main}"/>
-        <circle cx="14.5" cy="19.2" r="1.5" fill="#1e293b"/><circle cx="21.5" cy="19.2" r="1.5" fill="#1e293b"/>
-        <circle cx="15" cy="18.7" r="0.5" fill="#fff"/><circle cx="22" cy="18.7" r="0.5" fill="#fff"/>
-        <path d="M16.9 21.5Q18 22.6 19.1 21.5" stroke="#1e293b" stroke-width="1.2" stroke-linecap="round"/>
-        <circle cx="13.5" cy="29.3" r="2" fill="${dark}"/><circle cx="22.5" cy="29.3" r="2" fill="${dark}"/>`
-      break
-    case 'bear':
-      body = `
-        <circle cx="11" cy="11.5" r="3.5" fill="${dark}"/><circle cx="25" cy="11.5" r="3.5" fill="${dark}"/>
-        <circle cx="11" cy="11.5" r="1.6" fill="${light}"/><circle cx="25" cy="11.5" r="1.6" fill="${light}"/>
-        <rect x="8.5" y="10.5" width="19" height="18.5" rx="9" fill="${main}"/>
-        <ellipse cx="18" cy="21.5" rx="4.6" ry="3.4" fill="${light}"/>
-        <circle cx="14.3" cy="17.8" r="1.5" fill="#1e293b"/><circle cx="21.7" cy="17.8" r="1.5" fill="#1e293b"/>
-        <ellipse cx="18" cy="20.4" rx="1.4" ry="0.95" fill="#1e293b"/>
-        <circle cx="13.5" cy="29.3" r="2" fill="${dark}"/><circle cx="22.5" cy="29.3" r="2" fill="${dark}"/>`
-      break
-    case 'fox':
-      body = `
-        <path d="M9.5 14L7.5 6.5L15.5 10.2Z" fill="${main}"/><path d="M26.5 14L28.5 6.5L20.5 10.2Z" fill="${main}"/>
-        <path d="M9 9.5L8.2 7.2L11.2 8.6Z" fill="#1e293b"/><path d="M27 9.5L27.8 7.2L24.8 8.6Z" fill="#1e293b"/>
-        <rect x="8.5" y="10.5" width="19" height="18.5" rx="9" fill="${main}"/>
-        <path d="M9.5 21.5Q18 28.5 26.5 21.5Q26.5 29 18 29Q9.5 29 9.5 21.5Z" fill="${light}"/>
-        <circle cx="14.3" cy="17.8" r="1.5" fill="#1e293b"/><circle cx="21.7" cy="17.8" r="1.5" fill="#1e293b"/>
-        <ellipse cx="18" cy="21" rx="1.5" ry="1" fill="#1e293b"/>
-        <circle cx="13.5" cy="29.3" r="2" fill="${dark}"/><circle cx="22.5" cy="29.3" r="2" fill="${dark}"/>`
-      break
-    case 'duck':
-      body = `
-        <path d="M16.5 9.2Q18 6 20 8.8" stroke="${dark}" stroke-width="1.8" stroke-linecap="round"/>
-        <rect x="8.5" y="10" width="19" height="19" rx="9" fill="${main}"/>
-        <circle cx="14.4" cy="17.2" r="1.5" fill="#0f172a"/><circle cx="21.6" cy="17.2" r="1.5" fill="#0f172a"/>
-        <circle cx="14.9" cy="16.7" r="0.5" fill="#fff"/><circle cx="22.1" cy="16.7" r="0.5" fill="#fff"/>
-        <ellipse cx="18" cy="20.6" rx="3.5" ry="1.8" fill="#fb923c"/>
-        <ellipse cx="13.5" cy="29.4" rx="2.5" ry="1.4" fill="#fb923c"/><ellipse cx="22.5" cy="29.4" rx="2.5" ry="1.4" fill="#fb923c"/>`
-      break
-  }
+  return `<svg class="${escapeRaceHtml(className)} tp-f1-car-svg" viewBox="0 0 40 20" fill="none" aria-hidden="true"><rect x="2" y="2.4" width="3.8" height="15.2" rx="1.1" fill="${wingAccent}"/><rect x="7.2" y="1" width="6.4" height="3.8" rx="1.2" fill="#1e2430" stroke="#475569" stroke-width="0.75"/><rect x="7.2" y="15.2" width="6.4" height="3.8" rx="1.2" fill="#1e2430" stroke="#475569" stroke-width="0.75"/><path d="M5.2 7 L14 4.5 L27 6.8 L37 9 L37 11 L27 13.2 L14 15.5 L5.2 13 Z" fill="${main}"/>${decal}<ellipse cx="19" cy="10" rx="4.2" ry="2.2" fill="#0d0f14"/><circle cx="19.6" cy="10" r="1.45" fill="${helmetColor}"/><rect x="25.4" y="1.4" width="5.8" height="3.4" rx="1.1" fill="#1e2430" stroke="#475569" stroke-width="0.75"/><rect x="25.4" y="15.2" width="5.8" height="3.4" rx="1.1" fill="#1e2430" stroke="#475569" stroke-width="0.75"/><path d="M35 2.8 L38.6 4.2 L38.6 15.8 L35 17.2 L35.8 10 Z" fill="${wingAccent}"/></svg>`
+}
 
-  const acc = renderAccessorySvg(mascot.accessory, dark)
-  return `<svg class="${escapeRaceHtml(className)}" viewBox="0 0 36 36" fill="none" aria-hidden="true">${body}${acc}</svg>`
+export function renderMascotSvg(
+  mascot: SessionMascot,
+  className = 'tp-race-mascot',
+  agent?: AgentKind
+): string {
+  return renderF1CarSvg(mascot, className, {
+    agent,
+    small: className.includes('duckling') || className.includes('avatar')
+  })
 }
 
 function truncateRaceLabel(title: string, maxLen = 18): string {
@@ -334,6 +295,262 @@ export interface RaceSquad {
   subagents: LiveAgentCard[]
   totalRate: number
   isOrphan: boolean
+}
+
+export type FinishAnimPhase = 'boost' | 'flash' | 'coast' | 'fadeout'
+
+export interface ActiveRaceSnapshotEntry {
+  squad: RaceSquad
+  mascot: SessionMascot
+  pct: number
+  laneIndex: number
+}
+
+export interface FinishingRacerEntry {
+  squad: RaceSquad
+  mascot: SessionMascot
+  startPct: number
+  laneIndex: number
+  startedAtMs: number
+  reducedMotion: boolean
+}
+
+export interface FinishPhaseState {
+  phase: FinishAnimPhase
+  posPct: number
+  elapsedMs: number
+  showFlash: boolean
+  showSparks: boolean
+  expired: boolean
+  nextPhaseInMs: number | null
+}
+
+export const FINISH_ANIM_TIMINGS = {
+  boostEndMs: 600,
+  flashEndMs: 1100,
+  coastEndMs: 3300,
+  totalTtlMs: 5200,
+  reducedFadeStartMs: 350,
+  reducedTotalTtlMs: 1400
+} as const
+
+export function computeFinishPhase(entry: FinishingRacerEntry, nowMs: number): FinishPhaseState {
+  const elapsedMs = Math.max(0, nowMs - entry.startedAtMs)
+  if (entry.reducedMotion) {
+    if (elapsedMs >= FINISH_ANIM_TIMINGS.reducedTotalTtlMs) {
+      return {
+        phase: 'fadeout',
+        posPct: 92,
+        elapsedMs,
+        showFlash: false,
+        showSparks: false,
+        expired: true,
+        nextPhaseInMs: null
+      }
+    }
+    if (elapsedMs < FINISH_ANIM_TIMINGS.reducedFadeStartMs) {
+      return {
+        phase: 'coast',
+        posPct: 91,
+        elapsedMs,
+        showFlash: false,
+        showSparks: false,
+        expired: false,
+        nextPhaseInMs: FINISH_ANIM_TIMINGS.reducedFadeStartMs - elapsedMs
+      }
+    }
+    return {
+      phase: 'fadeout',
+      posPct: 92,
+      elapsedMs,
+      showFlash: false,
+      showSparks: false,
+      expired: false,
+      nextPhaseInMs: FINISH_ANIM_TIMINGS.reducedTotalTtlMs - elapsedMs
+    }
+  }
+
+  if (elapsedMs >= FINISH_ANIM_TIMINGS.totalTtlMs) {
+    return {
+      phase: 'fadeout',
+      posPct: 95,
+      elapsedMs,
+      showFlash: false,
+      showSparks: false,
+      expired: true,
+      nextPhaseInMs: null
+    }
+  }
+  if (elapsedMs < FINISH_ANIM_TIMINGS.boostEndMs) {
+    return {
+      phase: 'boost',
+      posPct: 88.5,
+      elapsedMs,
+      showFlash: false,
+      showSparks: false,
+      expired: false,
+      nextPhaseInMs: FINISH_ANIM_TIMINGS.boostEndMs - elapsedMs
+    }
+  }
+  if (elapsedMs < FINISH_ANIM_TIMINGS.flashEndMs) {
+    return {
+      phase: 'flash',
+      posPct: 89.5,
+      elapsedMs,
+      showFlash: true,
+      showSparks: true,
+      expired: false,
+      nextPhaseInMs: FINISH_ANIM_TIMINGS.flashEndMs - elapsedMs
+    }
+  }
+  if (elapsedMs < FINISH_ANIM_TIMINGS.coastEndMs) {
+    return {
+      phase: 'coast',
+      posPct: 94.5,
+      elapsedMs,
+      showFlash: false,
+      showSparks: false,
+      expired: false,
+      nextPhaseInMs: FINISH_ANIM_TIMINGS.coastEndMs - elapsedMs
+    }
+  }
+  return {
+    phase: 'fadeout',
+    posPct: 95,
+    elapsedMs,
+    showFlash: false,
+    showSparks: false,
+    expired: false,
+    nextPhaseInMs: FINISH_ANIM_TIMINGS.totalTtlMs - elapsedMs
+  }
+}
+
+export function computeRaceSquadPct(
+  sq: RaceSquad,
+  idx: number,
+  maxRate: number
+): { pct: number; isWorking: boolean; isSprinting: boolean } {
+  const isWorking =
+    sq.lead.state === 'working' || sq.subagents.some((c) => c.state === 'working')
+  const isSprinting = sq.totalRate > 0
+  let pct: number
+  if (isSprinting) {
+    // Racing zone capped at 76% so active racers keep a clean buffer before the 86% checkered finish line
+    pct = Math.round(18 + Math.min(1, sq.totalRate / maxRate) * 58)
+  } else if (isWorking) {
+    pct = 24 + ((idx * 7) % 18)
+  } else {
+    pct = 10 + ((idx * 5) % 10)
+  }
+  return { pct, isWorking, isSprinting }
+}
+
+export function computeLaneTopPct(idx: number, totalCount: number): number {
+  if (totalCount <= 1) return 52
+  if (totalCount === 2) return idx === 0 ? 36 : 68
+  const slots = [30, 66, 48]
+  return slots[idx % slots.length]
+}
+
+export function reconcileFinishingRacers(params: {
+  prevActive: ReadonlyMap<string, ActiveRaceSnapshotEntry>
+  nextSquads: readonly RaceSquad[]
+  nextMascotByKey: ReadonlyMap<string, SessionMascot>
+  nextAllAgents: readonly LiveAgentCard[]
+  disabledAgents?: readonly AgentKind[]
+  existingFinishing: ReadonlyMap<string, FinishingRacerEntry>
+  nowMs: number
+  reducedMotion: boolean
+  documentHidden: boolean
+}): {
+  finishing: Map<string, FinishingRacerEntry>
+  nextActive: Map<string, ActiveRaceSnapshotEntry>
+  nextTransitionDelayMs: number | null
+} {
+  const {
+    prevActive,
+    nextSquads,
+    nextMascotByKey,
+    nextAllAgents,
+    disabledAgents = [],
+    existingFinishing,
+    nowMs,
+    reducedMotion,
+    documentHidden
+  } = params
+
+  const disabledSet = new Set<AgentKind>(disabledAgents)
+  const maxRate = Math.max(...nextSquads.map((sq) => sq.totalRate), 60)
+  const nextActive = new Map<string, ActiveRaceSnapshotEntry>()
+  nextSquads.forEach((sq, idx) => {
+    const mascot = nextMascotByKey.get(sq.lead.sessionKey)
+    if (!mascot) return
+    const { pct } = computeRaceSquadPct(sq, idx, maxRate)
+    nextActive.set(sq.lead.sessionKey, { squad: sq, mascot, pct, laneIndex: idx })
+  })
+
+  const finishing = new Map<string, FinishingRacerEntry>()
+  if (documentHidden) {
+    return { finishing, nextActive, nextTransitionDelayMs: null }
+  }
+
+  for (const [key, entry] of existingFinishing.entries()) {
+    if (nextActive.has(key) || disabledSet.has(entry.squad.lead.agent)) continue
+    const st = computeFinishPhase(entry, nowMs)
+    if (!st.expired) {
+      finishing.set(key, entry)
+    }
+  }
+
+  const doneKeys = new Set<string>()
+  for (const card of nextAllAgents) {
+    if (card.state === 'done') {
+      doneKeys.add(card.sessionKey)
+    }
+  }
+
+  for (const [key, prev] of prevActive.entries()) {
+    if (nextActive.has(key) || finishing.has(key)) continue
+    if (disabledSet.has(prev.squad.lead.agent)) continue
+    if (doneKeys.has(key)) {
+      finishing.set(key, {
+        squad: prev.squad,
+        mascot: prev.mascot,
+        startPct: Math.min(82, Math.max(10, prev.pct)),
+        laneIndex: prev.laneIndex,
+        startedAtMs: nowMs,
+        reducedMotion
+      })
+    }
+  }
+
+  let nextTransitionDelayMs: number | null = null
+  for (const entry of finishing.values()) {
+    const st = computeFinishPhase(entry, nowMs)
+    if (!st.expired && st.nextPhaseInMs !== null) {
+      nextTransitionDelayMs =
+        nextTransitionDelayMs === null
+          ? st.nextPhaseInMs
+          : Math.min(nextTransitionDelayMs, st.nextPhaseInMs)
+    }
+  }
+
+  return { finishing, nextActive, nextTransitionDelayMs }
+}
+
+export function buildFinishingSignature(
+  finishing: readonly FinishingRacerEntry[],
+  nowMs: number
+): string {
+  if (finishing.length === 0) return ''
+  const parts: string[] = []
+  for (const entry of finishing) {
+    const st = computeFinishPhase(entry, nowMs)
+    if (!st.expired) {
+      parts.push(`${entry.squad.lead.sessionKey}:${st.phase}:${entry.startedAtMs}`)
+    }
+  }
+  return parts.sort().join('|')
 }
 
 export function buildActiveRaceSquads(
@@ -419,10 +636,10 @@ export function buildActiveRaceSquads(
     }
   })
 
-  // Assign unique species/palette to each squad lead
+  // Assign unique chassis/palette to each squad lead
   const mascotByKey = assignSessionMascots(squads.map((sq) => sq.lead.sessionKey))
 
-  // Children inherit their lead's species & palette and receive distinct accessories
+  // Children inherit their lead's chassis & palette and receive distinct helmet accents
   for (const sq of squads) {
     const leadMascot = mascotByKey.get(sq.lead.sessionKey)
     if (!leadMascot || sq.subagents.length === 0) continue
@@ -510,15 +727,29 @@ function formatRaceWorkspaceLabel(card: LiveAgentCard): string {
   return workspace || project || ''
 }
 
+const SPARK_VECTORS: ReadonlyArray<{ dx: string; dy: string }> = [
+  { dx: '12px', dy: '-14px' },
+  { dx: '18px', dy: '-4px' },
+  { dx: '14px', dy: '12px' },
+  { dx: '-8px', dy: '-11px' },
+  { dx: '19px', dy: '7px' }
+]
+
 export function renderSessionRaceTrackHtml(
   squads: RaceSquad[],
   mascotByKey: Map<string, SessionMascot>,
   formatRate: (rate: number) => string,
   msg: UiMessages,
   activeFilter: LiveBotFilter = { kind: 'all' },
-  pinnedTipSessionKey: string | null = null
+  pinnedTipSessionKey: string | null = null,
+  finishingEntries: readonly FinishingRacerEntry[] = [],
+  nowMs = Date.now()
 ): string {
-  if (squads.length === 0) return ''
+  const activeFinishing = finishingEntries
+    .map((entry) => ({ entry, state: computeFinishPhase(entry, nowMs) }))
+    .filter((item) => !item.state.expired)
+
+  if (squads.length === 0 && activeFinishing.length === 0) return ''
 
   const effectiveFilter = resolveEffectiveLiveBotFilter(squads, activeFilter)
   const { botGroups, manualCount, totalCount } = summarizeSquadBots(squads)
@@ -539,7 +770,9 @@ export function renderSessionRaceTrackHtml(
             b.lead.tokens.total - a.lead.tokens.total
         )[0]
       : null
-  const anyMoving = sprintingSquads.length > 0
+  const anyMoving =
+    sprintingSquads.length > 0 || activeFinishing.some((item) => item.state.phase === 'boost')
+  const anyFinishFlash = activeFinishing.some((item) => item.state.showFlash)
 
   const leaderSuffix = leader && leader.subagents.length > 0 ? ` (+${leader.subagents.length})` : ''
   const leaderBotName = leader ? normalizeBotName(leader.lead.botName) : null
@@ -553,11 +786,19 @@ export function renderSessionRaceTrackHtml(
     ? `<span class="tp-race-leader" title="${escapeRaceHtml(leaderTitleAttr)}">${RACE_CROWN_ICON_SVG}${leaderBotPill}<span class="tp-race-leader-text">${escapeRaceHtml(truncateRaceLabel(leader.lead.title, 15))}${leaderSuffix} · ${escapeRaceHtml(formatRate(leader.totalRate))}</span></span>`
     : workingSquads.length > 0
       ? `<span class="tp-race-leader tp-race-leader-idle">${RACE_THINKING_ICON_SVG}<span class="tp-race-leader-text">${escapeRaceHtml(msg.raceThinking(workingSquads.length))}</span></span>`
-      : `<span class="tp-race-leader tp-race-leader-idle">${RACE_WAITING_ICON_SVG}<span class="tp-race-leader-text">${escapeRaceHtml(msg.raceWaiting(squads.length))}</span></span>`
+      : squads.length > 0
+        ? `<span class="tp-race-leader tp-race-leader-idle">${RACE_WAITING_ICON_SVG}<span class="tp-race-leader-text">${escapeRaceHtml(msg.raceWaiting(squads.length))}</span></span>`
+        : `<span class="tp-race-leader tp-race-leader-done">${RACE_DONE_CHECK_SVG}<span class="tp-race-leader-text">${escapeRaceHtml(msg.raceDoneBadge)}</span></span>`
 
-  const trackTitle = hasAnySubagents
-    ? `${RACE_FLAG_ICON_SVG}<span>${escapeRaceHtml(msg.liveRaceLabel)} · ${squads.length} (${totalActiveCount})</span>`
-    : `${RACE_FLAG_ICON_SVG}<span>${escapeRaceHtml(msg.liveRaceLabel)} · ${squads.length}</span>`
+  const trackCountLabel =
+    squads.length > 0
+      ? hasAnySubagents
+        ? `${squads.length} (${totalActiveCount})`
+        : `${squads.length}`
+      : `${activeFinishing.length}`
+  const trackTitle = `${RACE_FLAG_ICON_SVG}<span>${escapeRaceHtml(msg.liveRaceLabel)} · ${trackCountLabel}</span>`
+
+  const totalTrackSlots = squads.length + activeFinishing.length
 
   const runnersHtml = squads
     .map((sq, idx) => {
@@ -569,32 +810,28 @@ export function renderSessionRaceTrackHtml(
       const isFilterDim =
         effectiveFilter.kind !== 'all' && !matchesLiveBotFilter(botName, effectiveFilter)
 
-      const isWorking =
-        sq.lead.state === 'working' || sq.subagents.some((c) => c.state === 'working')
-      const isSprinting = sq.totalRate > 0
+      const { pct, isWorking, isSprinting } = computeRaceSquadPct(sq, idx, maxRate)
       const isLeader = Boolean(leader && leader.lead.sessionKey === sq.lead.sessionKey)
+      const laneTopPct = computeLaneTopPct(idx, totalTrackSlots)
 
-      let pct: number
-      if (isSprinting) {
-        pct = Math.round(24 + Math.min(1, sq.totalRate / maxRate) * 60)
-      } else if (isWorking) {
-        pct = 20 + ((idx * 6) % 14)
-      } else {
-        pct = 10 + ((idx * 5) % 12)
-      }
-      const bottomPx = 4 + (idx % 2) * 3
       const stateCls = isSprinting
         ? 'tp-race-sprinting'
         : isWorking
           ? 'tp-race-thinking'
-          : 'tp-race-waiting'
+          : sq.lead.state === 'blocked'
+            ? 'tp-race-waiting tp-race-blocked'
+            : 'tp-race-waiting'
+
       const emoteHtml = isSprinting
         ? ''
         : isWorking
-          ? `<span class="tp-race-emote tp-race-emote-thinking" aria-hidden="true">${RACE_THINKING_ICON_SVG}</span>`
+          ? `<span class="tp-race-emote tp-race-emote-thinking" aria-hidden="true">${RACE_THINKING_ICON_SVG}<span class="tp-race-emote-txt">${escapeRaceHtml(msg.raceThinkBadge)}</span></span>`
           : sq.lead.state === 'blocked'
-            ? `<span class="tp-race-emote tp-race-emote-blocked" aria-hidden="true">${RACE_BLOCKED_ICON_SVG}</span>`
-            : `<span class="tp-race-emote tp-race-emote-waiting" aria-hidden="true">${RACE_WAITING_ICON_SVG}</span>`
+            ? `<span class="tp-race-emote tp-race-emote-blocked" aria-hidden="true">${RACE_BLOCKED_ICON_SVG}<span class="tp-race-emote-txt">${escapeRaceHtml(msg.raceBlockedBadge)}</span></span>`
+            : `<span class="tp-race-emote tp-race-emote-waiting" aria-hidden="true">${RACE_WAITING_ICON_SVG}<span class="tp-race-emote-txt">${escapeRaceHtml(msg.raceWaitBadge)}</span></span>`
+
+      const thinkRingHtml =
+        !isSprinting && isWorking ? '<span class="tp-race-think-ring" aria-hidden="true"></span>' : ''
 
       const subSummary =
         sq.subagents.length > 0
@@ -636,7 +873,7 @@ export function renderSessionRaceTrackHtml(
 
       const visibleSubs = sq.subagents.slice(0, 3)
       const overflowCount = sq.subagents.length - visibleSubs.length
-      const ducklingsHtml =
+      const wingmenHtml =
         visibleSubs.length > 0
           ? `<span class="tp-race-ducklings" aria-hidden="true">${
               overflowCount > 0
@@ -645,13 +882,13 @@ export function renderSessionRaceTrackHtml(
             }${visibleSubs
               .map((child) => {
                 const cm = mascotByKey.get(child.sessionKey) ?? leadMascot
-                return `<span class="tp-race-duckling">${renderMascotSvg(cm, 'tp-race-duckling-svg')}</span>`
+                return `<span class="tp-race-duckling">${renderF1CarSvg(cm, 'tp-race-duckling-svg', { agent: child.agent, small: true })}</span>`
               })
               .join('')}</span>`
           : ''
 
       const wakeHtml = isWorking
-        ? `<span class="tp-race-wake${isSprinting ? ' tp-race-wake-fast' : ''}${botTone !== null ? ` tp-bot-tone-${botTone}` : ''}" aria-hidden="true"></span>`
+        ? `<span class="tp-race-wake${isSprinting ? ' tp-race-wake-fast' : ''}${botTone !== null ? ` tp-bot-tone-${botTone}` : ''}" style="--tp-car-color:${leadMascot.palette.main}" aria-hidden="true"></span>`
         : ''
       const botPinHtml =
         botTone !== null
@@ -667,16 +904,61 @@ export function renderSessionRaceTrackHtml(
           data-bot-kind="${botName ? 'bot' : 'manual'}"
           data-bot="${escapeRaceHtml(botName ?? '')}"
           aria-label="${escapeRaceHtml(ariaLabel)}"
-          style="left:${pct}%;bottom:${bottomPx}px"
+          style="left:${pct}%;top:${laneTopPct}%"
         >
           ${tipHtml}
           ${wakeHtml}
-          ${ducklingsHtml}
+          ${wingmenHtml}
           <span class="tp-race-train-lead">
+            ${thinkRingHtml}
             ${isLeader ? `<span class="tp-race-crown" aria-hidden="true">${RACE_RUNNER_CROWN_SVG}</span>` : ''}
             ${emoteHtml}
-            ${renderMascotSvg(leadMascot, sq.isOrphan ? 'tp-race-mascot tp-race-mascot-orphan' : 'tp-race-mascot')}
+            ${renderF1CarSvg(leadMascot, sq.isOrphan ? 'tp-race-mascot tp-race-mascot-orphan' : 'tp-race-mascot', { agent: sq.lead.agent })}
             ${botPinHtml}
+          </span>
+        </div>
+      `
+    })
+    .join('')
+
+  const finishingHtml = activeFinishing
+    .map(({ entry, state }, fIdx) => {
+      const laneTopPct = computeLaneTopPct(entry.laneIndex + fIdx, totalTrackSlots)
+      const visibleSubs = state.phase !== 'fadeout' ? entry.squad.subagents.slice(0, 3) : []
+      const wingmenHtml =
+        visibleSubs.length > 0
+          ? `<span class="tp-race-ducklings" aria-hidden="true">${visibleSubs
+              .map(
+                (child) =>
+                  `<span class="tp-race-duckling">${renderF1CarSvg(entry.mascot, 'tp-race-duckling-svg', { agent: child.agent, small: true })}</span>`
+              )
+              .join('')}</span>`
+          : ''
+      const badgeHtml =
+        state.phase !== 'boost'
+          ? `<span class="tp-race-emote tp-race-emote-done" aria-hidden="true">${RACE_DONE_CHECK_SVG}<span class="tp-race-emote-txt">${escapeRaceHtml(msg.raceDoneBadge)}</span></span>`
+          : ''
+      const sparksHtml = state.showSparks
+        ? SPARK_VECTORS.map(
+            (v) =>
+              `<span class="tp-race-spark" style="top:${laneTopPct}%;--dx:${v.dx};--dy:${v.dy}" aria-hidden="true"></span>`
+          ).join('')
+        : ''
+
+      return `
+        ${sparksHtml}
+        <div
+          class="tp-race-runner tp-race-train tp-race-finishing tp-race-phase-${state.phase}${entry.reducedMotion ? ' tp-race-reduced' : ''}"
+          data-race-finishing-key="${escapeRaceHtml(entry.squad.lead.sessionKey)}"
+          data-finish-phase="${state.phase}"
+          aria-hidden="true"
+          style="left:${state.posPct}%;top:${laneTopPct}%;--tp-finish-start:${entry.startPct}%;--tp-finish-delay:-${state.elapsedMs}ms"
+        >
+          <span class="tp-race-wake tp-race-wake-nitro" aria-hidden="true"></span>
+          ${wingmenHtml}
+          <span class="tp-race-train-lead">
+            ${badgeHtml}
+            ${renderF1CarSvg(entry.mascot, 'tp-race-mascot', { agent: entry.squad.lead.agent })}
           </span>
         </div>
       `
@@ -716,20 +998,31 @@ export function renderSessionRaceTrackHtml(
   return `
     <div class="tp-race-card">
       <div class="tp-race-top">
-        <span class="tp-race-label">${trackTitle}</span>
+        ${filterStripHtml || `<span class="tp-race-label">${trackTitle}</span>`}
+        ${filterStripHtml ? `<span class="tp-race-label">${trackTitle}</span>` : ''}
+      </div>
+      <div class="tp-race-leader-row">
         ${leaderHtml}
       </div>
       <div class="tp-race-stage">
         <div class="tp-race-ticks" aria-hidden="true">
-          <span class="tp-race-tick" style="left:25%"></span>
-          <span class="tp-race-tick" style="left:50%"></span>
-          <span class="tp-race-tick" style="left:75%"></span>
+          <span class="tp-race-tick" style="left:21%"></span>
+          <span class="tp-race-tick" style="left:43%"></span>
+          <span class="tp-race-tick" style="left:65%"></span>
         </div>
         <div class="tp-race-road${anyMoving ? '' : ' tp-race-road-paused'}"></div>
-        <div class="tp-race-finish" aria-hidden="true"></div>
+        <div class="tp-race-finish${anyFinishFlash ? ' tp-race-finish-flash' : ''}" aria-hidden="true"></div>
+        <div class="tp-race-runoff" aria-hidden="true"></div>
         ${runnersHtml}
+        ${finishingHtml}
       </div>
-      ${filterStripHtml}
+      <div class="tp-race-ruler" aria-hidden="true">
+        <span>${escapeRaceHtml(msg.raceRulerStart)}</span>
+        <span>25%</span>
+        <span>50%</span>
+        <span>75%</span>
+        <span class="tp-race-ruler-finish">${escapeRaceHtml(msg.raceRulerFinish)} ${RACE_FLAG_ICON_SVG}</span>
+      </div>
     </div>
   `
 }
