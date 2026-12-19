@@ -65,8 +65,11 @@ export const BUILTIN_MODEL_RATES: Record<string, ModelRatePerMillion> = {
   'o4-mini': { input: 1.1, output: 4.4, cacheRead: 0.275, cacheWrite: 1.1 },
 
   // Google Gemini & Antigravity family
+  'gemini-4-neon': { input: 3.0, output: 15.0, cacheRead: 0.15, cacheWrite: 3.0 },
   'gemini-4-carbon': { input: 1.25, output: 10.0, cacheRead: 0.125, cacheWrite: 1.25 },
   'gemini-4-argon': { input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: 0.3 },
+  'gemini-helium': { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 1.5 },
+  'gemini-4-hydrogen': { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 1.5 },
   'gemini-3.5-pro': { input: 1.25, output: 10.0, cacheRead: 0.125, cacheWrite: 1.25 },
   'gemini-3.5-flash': { input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: 0.3 },
   'gemini-3.5-flash-lite': { input: 0.1, output: 0.4, cacheRead: 0.01, cacheWrite: 0.1 },
@@ -314,6 +317,31 @@ function inferVendorFromModelId(id: string): KnownVendor | null {
   return null
 }
 
+/**
+ * Maps Antigravity CLI/ACP internal Orchestrator & executor transcript slugs to their
+ * canonical underlying model keys so generic hyphen-prefix matching does not misattribute
+ * `gemini-pro-orchestrator-*` to `gemini-pro` or `gemini-flash-worker-agy` to `gemini-flash`.
+ */
+function resolveAntigravityInternalAlias(norm: string): readonly string[] | null {
+  if (norm === 'gemini-pro-orchestrator-neon' || norm.startsWith('gemini-pro-orchestrator-neon-')) {
+    return ['gemini-4-neon']
+  }
+  if (
+    norm === 'gemini-pro-orchestrator' ||
+    norm === 'gemini-pro-orchestrator-carbon' ||
+    norm.startsWith('gemini-pro-orchestrator-carbon-')
+  ) {
+    return ['gemini-4-carbon']
+  }
+  if (norm === 'gemini-pro-orchestrator-argon' || norm.startsWith('gemini-pro-orchestrator-argon-')) {
+    return ['gemini-4-argon']
+  }
+  if (norm === 'gemini-flash-worker-agy' || norm.startsWith('gemini-flash-worker-agy-')) {
+    return ['gemini-helium', 'gemini-4-hydrogen']
+  }
+  return null
+}
+
 function normalizeFullCustomKey(raw: string): string {
   let s = raw.trim().toLowerCase()
   const colonIdx = s.indexOf(':')
@@ -556,6 +584,15 @@ export class PricingEngine {
       return this.rates[norm]
     }
 
+    const agyAliasTargets = resolveAntigravityInternalAlias(norm)
+    if (agyAliasTargets) {
+      for (const candidate of agyAliasTargets) {
+        if (Object.prototype.hasOwnProperty.call(this.rates, candidate) && this.rates[candidate]) {
+          return this.rates[candidate]
+        }
+      }
+    }
+
     // Longest-prefix hyphen-boundary match (forward-only) so "gpt-5-mini-preview" matches "gpt-5-mini" before "gpt-5"
     // without allowing bare names like "deepseek", "gemini", or "o4" to be hijacked by longer sub-variants.
     for (const knownId of this.sortedKnownIds) {
@@ -623,8 +660,18 @@ export class PricingEngine {
           BUILTIN_MODEL_RATES['gemini-3.5-flash-lite']
         )
       }
+      if (norm.includes('helium') || norm.includes('hydrogen')) {
+        return (
+          this.rates['gemini-helium'] ||
+          this.rates['gemini-4-hydrogen'] ||
+          BUILTIN_MODEL_RATES['gemini-helium']
+        )
+      }
       if (norm.includes('argon') || norm.includes('flash')) {
         return this.rates['gemini-3-flash'] || BUILTIN_MODEL_RATES['gemini-3-flash']
+      }
+      if (norm.includes('neon')) {
+        return this.rates['gemini-4-neon'] || BUILTIN_MODEL_RATES['gemini-4-neon']
       }
       if (
         norm.includes('gemini') ||

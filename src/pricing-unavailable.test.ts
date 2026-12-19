@@ -982,3 +982,116 @@ describe('Round 1 review regressions: gateways/Bedrock/o1, variant/null parsing,
     assert.ok(htmlB.includes('Codex App: 1% ($0.320'), 'Expected Codex App: 1% in client tooltip for partial bucket')
   })
 })
+
+describe('Antigravity Orchestrator and worker internal slug pricing', () => {
+  test('maps offline built-in baselines and Orchestrator/worker internal aliases correctly', () => {
+    const engine = new PricingEngine()
+
+    assert.deepEqual(engine.resolveRate('antigravity', 'gemini-4-neon'), BUILTIN_MODEL_RATES['gemini-4-neon'])
+    assert.deepEqual(engine.resolveRate('antigravity', 'gemini-4-neon-xhigh'), BUILTIN_MODEL_RATES['gemini-4-neon'])
+    assert.deepEqual(engine.resolveRate('antigravity', 'gemini-helium'), BUILTIN_MODEL_RATES['gemini-helium'])
+    assert.deepEqual(engine.resolveRate('antigravity', 'gemini-helium-xhigh'), BUILTIN_MODEL_RATES['gemini-helium'])
+    assert.deepEqual(engine.resolveRate('antigravity', 'gemini-4-hydrogen-high'), BUILTIN_MODEL_RATES['gemini-4-hydrogen'])
+
+    assert.deepEqual(
+      engine.resolveRate('antigravity', 'gemini-pro-orchestrator-neon'),
+      BUILTIN_MODEL_RATES['gemini-4-neon']
+    )
+    assert.deepEqual(
+      engine.resolveRate('antigravity', 'gemini-pro-orchestrator'),
+      BUILTIN_MODEL_RATES['gemini-4-carbon']
+    )
+    assert.deepEqual(
+      engine.resolveRate('antigravity', 'gemini-pro-orchestrator-carbon'),
+      BUILTIN_MODEL_RATES['gemini-4-carbon']
+    )
+    assert.deepEqual(
+      engine.resolveRate('antigravity', 'gemini-pro-orchestrator-argon'),
+      BUILTIN_MODEL_RATES['gemini-4-argon']
+    )
+    assert.deepEqual(
+      engine.resolveRate('antigravity', 'gemini-flash-worker-agy'),
+      BUILTIN_MODEL_RATES['gemini-helium']
+    )
+  })
+
+  test('prefers canonical rates over generic gemini-pro/gemini-flash prefix matches when synced catalog contains both', () => {
+    const engine = new PricingEngine()
+    engine.loadFromCache({
+      version: 1,
+      syncedAt: 1_797_600_000_000,
+      rates: {
+        'gemini-pro': { input: 2.0, output: 12.0, cacheRead: 0.2, cacheWrite: 2.0 },
+        'gemini-flash': { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0.75 },
+        'gemini-4-neon': { input: 3.0, output: 15.0, cacheRead: 0.15, cacheWrite: 3.0 },
+        'gemini-4-carbon': { input: 4.0, output: 20.0, cacheRead: 0.2, cacheWrite: 4.0 },
+        'gemini-helium': { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 1.5 },
+        'gemini-4-hydrogen': { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 1.5 }
+      }
+    })
+
+    // Must NOT be hijacked by generic `gemini-pro` or `gemini-flash`
+    assert.deepEqual(engine.resolveRate('antigravity', 'gemini-pro-orchestrator-neon'), {
+      input: 3.0,
+      output: 15.0,
+      cacheRead: 0.15,
+      cacheWrite: 3.0
+    })
+    assert.deepEqual(engine.resolveRate('antigravity', 'gemini-pro-orchestrator'), {
+      input: 4.0,
+      output: 20.0,
+      cacheRead: 0.2,
+      cacheWrite: 4.0
+    })
+    assert.deepEqual(engine.resolveRate('antigravity', 'gemini-pro-orchestrator-carbon'), {
+      input: 4.0,
+      output: 20.0,
+      cacheRead: 0.2,
+      cacheWrite: 4.0
+    })
+    assert.deepEqual(engine.resolveRate('antigravity', 'gemini-flash-worker-agy'), {
+      input: 1.5,
+      output: 7.5,
+      cacheRead: 0.075,
+      cacheWrite: 1.5
+    })
+
+    // Exact USD check for Orchestrator planner + executor turns
+    const plannerCost = engine.computeCostUsd('antigravity', 'gemini-pro-orchestrator-neon', {
+      input: 1_000_000,
+      cacheRead: 10_000_000,
+      output: 100_000
+    })
+    assert.equal(plannerCost, 6.0)
+
+    const workerCost = engine.computeCostUsd('antigravity', 'gemini-flash-worker-agy', {
+      input: 1_000_000,
+      cacheRead: 2_000_000,
+      output: 100_000
+    })
+    assert.equal(workerCost, 2.4)
+
+    // Cross-vendor isolation still rejects mismatched or custom providers
+    assert.equal(engine.resolveRate('antigravity', 'openai/gemini-pro-orchestrator-neon'), null)
+    assert.equal(engine.resolveRate('antigravity', 'custom/gemini-flash-worker-agy'), null)
+  })
+
+  test('lets explicit catalog entries for internal slugs override alias mapping', () => {
+    const engine = new PricingEngine()
+    engine.loadFromCache({
+      version: 1,
+      syncedAt: 1_797_600_000_000,
+      rates: {
+        'gemini-4-neon': { input: 3.0, output: 15.0, cacheRead: 0.15, cacheWrite: 3.0 },
+        'gemini-pro-orchestrator-neon': { input: 9.0, output: 45.0, cacheRead: 0.9, cacheWrite: 9.0 }
+      }
+    })
+
+    assert.deepEqual(engine.resolveRate('antigravity', 'gemini-pro-orchestrator-neon'), {
+      input: 9.0,
+      output: 45.0,
+      cacheRead: 0.9,
+      cacheWrite: 9.0
+    })
+  })
+})
