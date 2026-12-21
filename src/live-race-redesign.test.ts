@@ -186,13 +186,15 @@ describe('Live Race Scheme A: Sticky Slot Pool (Zero Collision, Stability, Finis
     assert.ok(htmlFinishing.includes('tp-race-train-lead-flip'), 'Finishing car must flip ✓ DONE badge behind car to prevent right-edge clipping')
     assert.ok(htmlFinishing.indexOf('data-race-finishing-key="agy:s1"') < htmlFinishing.indexOf('data-race-agent-key="agy:s2"'))
 
-    // After 5.2s TTL expires, slot 1 is released and s5 receives recycled slot 1
+    // After 5.2s TTL expires, mirror exact app.ts call chain (buildActiveRaceSquads with pre-expiry
+    // finishing keys + passing nextSlotByKey: b2.slotByKey) and verify s5 immediately recycles slot 1
     const s5 = makeLiveCard({ sessionKey: 'agy:s5', liveOutRate: 30 })
-    const b2 = buildActiveRaceSquads([s1Done, s2, s3, s4, s5], [], r1.nextSlots)
+    const b2 = buildActiveRaceSquads([s1Done, s2, s3, s4, s5], [], r1.nextSlots, r1.finishing.keys())
     const r2 = reconcileFinishingRacers({
       prevActive: r1.nextActive,
       nextSquads: b2.squads,
       nextMascotByKey: b2.mascotByKey,
+      nextSlotByKey: b2.slotByKey,
       prevSlots: r1.nextSlots,
       nextAllAgents: [s1Done, s2, s3, s4, s5],
       existingFinishing: r1.finishing,
@@ -202,7 +204,7 @@ describe('Live Race Scheme A: Sticky Slot Pool (Zero Collision, Stability, Finis
     })
     assert.equal(r2.finishing.size, 0)
     assert.equal(r2.nextSlots.has('agy:s1'), false, 'Expired finishing session must be purged from slot pool')
-    assert.equal(r2.nextSlots.get('agy:s5'), 1, 'New arrival after expiry must recycle smallest free slot (1)')
+    assert.equal(r2.nextSlots.get('agy:s5'), 1, 'New arrival on the exact expiry frame must recycle smallest free slot (1)')
     assert.equal(r2.nextSlots.get('agy:s2'), 2)
     assert.equal(r2.nextSlots.get('agy:s3'), 3)
     assert.equal(r2.nextSlots.get('agy:s4'), 4)
@@ -412,6 +414,7 @@ describe('Live Race Scheme A: Bidirectional Hover/Focus Tooltip Portal & Click S
       innerHTML: string
       offsetWidth: number
       offsetHeight: number
+      scrollTop: number
       tipSrcNode?: FakeNode
       closest: (sel: string) => FakeNode | null
       querySelector: (sel: string) => FakeNode | null
@@ -434,6 +437,7 @@ describe('Live Race Scheme A: Bidirectional Hover/Focus Tooltip Portal & Click S
         innerHTML: tipSrcHtml,
         offsetWidth: 180,
         offsetHeight: 48,
+        scrollTop: 0,
         closest(sel: string) {
           for (const part of sel.split(',').map((s) => s.trim())) {
             if (part === '[data-race-agent-key]' && dataset.raceAgentKey) return node
@@ -468,9 +472,14 @@ describe('Live Race Scheme A: Bidirectional Hover/Focus Tooltip Portal & Click S
     const focusBtn1 = makeNode('button', { focusTerminalId: 'term-1' })
 
     let renderedHtml = ''
+    let activeStageNode = stageNode
     const appRoot: any = {
       get innerHTML() { return renderedHtml },
-      set innerHTML(v: string) { renderedHtml = v },
+      set innerHTML(v: string) {
+        renderedHtml = v
+        // Simulate fresh DOM node created on innerHTML rebuild (scrollTop resets to 0 unless restored)
+        activeStageNode = makeNode('div', { raceStage: '1' }, { left: 0, right: 380, top: 0, bottom: 60, width: 380, height: 60 })
+      },
       addEventListener(type: string, fn: Listener) {
         const list = appListeners.get(type) ?? []
         list.push(fn)
@@ -480,7 +489,7 @@ describe('Live Race Scheme A: Bidirectional Hover/Focus Tooltip Portal & Click S
       querySelector(sel: string) {
         if (sel === '[data-race-tip-portal]') return portalNode
         if (sel === '[data-race-stage-wrap]') return wrapNode
-        if (sel === '[data-race-stage]') return stageNode
+        if (sel === '[data-race-stage]') return activeStageNode
         return null
       },
       querySelectorAll(sel: string) {
@@ -559,6 +568,11 @@ describe('Live Race Scheme A: Bidirectional Hover/Focus Tooltip Portal & Click S
       assert.equal(portalNode.classList.contains('tp-race-tip-below'), true, 'Lane 0 tooltip must open below to avoid top clipping')
       assert.equal(portalNode.attrs['aria-hidden'], 'false')
       assert.ok(portalNode.innerHTML.includes('#1 Session One'))
+
+      // 1b) Scrollable 7+ race stage preserves scrollTop across 1s snapshot innerHTML re-renders
+      activeStageNode.scrollTop = 48
+      pushHandlers.forEach((fn) => fn({ ...snap, generatedAt: snap.generatedAt + 1000 }))
+      assert.equal(activeStageNode.scrollTop, 48, 'Re-rendering on a new 1s snapshot must preserve [data-race-stage].scrollTop')
 
       // 2) Clicking focus terminal button stops propagation and does NOT open Live I/O detail
       let stopped = false

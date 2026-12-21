@@ -706,19 +706,15 @@ export function reconcileFinishingRacers(params: {
     }
   }
 
-  // Reconcile sticky slots atomically: retain both active and finishing leads so finishing slots
-  // are NEVER recycled until the 5.2s/1.4s finish animation fully expires.
+  // Reconcile sticky slots atomically: retain only slots from prevSlots / prevActive / surviving finishing
+  // so expired or disabled finishing slots are recycled immediately on the same frame without leaking
+  // stale provisional assignments from nextSlotByKey.
   const seedSlots = new Map<string, number>(prevSlots ?? [])
   for (const [key, entry] of prevActive.entries()) {
     if (!seedSlots.has(key) && entry.slot >= 1) seedSlots.set(key, entry.slot)
   }
   for (const [key, entry] of finishing.entries()) {
     if (!seedSlots.has(key) && entry.slot >= 1) seedSlots.set(key, entry.slot)
-  }
-  if (nextSlotByKey) {
-    for (const [key, slot] of nextSlotByKey.entries()) {
-      if (!seedSlots.has(key) && slot >= 1) seedSlots.set(key, slot)
-    }
   }
 
   const nextSlots = reconcileRaceSlots(

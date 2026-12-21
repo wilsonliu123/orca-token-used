@@ -4058,6 +4058,9 @@ export function initBrowserPanel(): void {
     }
     lastRenderSignature = nextRenderSignature
 
+    const prevRaceStageScrollTop =
+      appRoot!.querySelector<HTMLElement>('[data-race-stage]')?.scrollTop ?? 0
+
     appRoot!.innerHTML = renderDashboardShellHtml({
       snap: snapshot,
       tab: currentTab,
@@ -4083,6 +4086,13 @@ export function initBrowserPanel(): void {
       collapsedGroups,
       nowMs: renderNowMs
     })
+
+    if (prevRaceStageScrollTop > 0) {
+      const nextRaceStage = appRoot!.querySelector<HTMLElement>('[data-race-stage]')
+      if (nextRaceStage) {
+        nextRaceStage.scrollTop = prevRaceStageScrollTop
+      }
+    }
 
     let restoredFocusEl: HTMLElement | null = null
     restoringFocus = true
