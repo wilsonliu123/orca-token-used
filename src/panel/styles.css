@@ -115,12 +115,14 @@
 }
 
 :root:lang(zh-TW),
-:root:lang(zh-HK) {
+:root:lang(zh-HK),
+:root:lang(zh-Hant) {
   --tp-cjk-sans: "PingFang TC", "Noto Sans TC", "Microsoft JhengHei";
   --tp-cjk-mono: "PingFang TC", "Noto Sans TC", "Microsoft JhengHei";
 }
 
-:root:lang(zh-CN) {
+:root:lang(zh-CN),
+:root:lang(zh-Hans) {
   --tp-cjk-sans: "PingFang SC", "Noto Sans SC", "Microsoft YaHei";
   --tp-cjk-mono: "PingFang SC", "Noto Sans SC", "Microsoft YaHei";
 }
@@ -4220,6 +4222,10 @@ html.light:not([data-tp-theme="terminal"]):not([data-tp-theme="aaa"]) .tp-provid
   }
 
   .tp-race-runner,
+  .tp-race-stage,
+  .tp-nav-btn,
+  .tp-collapse-chevron,
+  .tp-theme-caret,
   .tp-item-card,
   .tp-quota-arc-fill {
     transition: none;
@@ -4708,6 +4714,10 @@ html[data-tp-theme="aaa"] .tp-race-spark {
 }
 
 html[data-tp-theme="aaa"] .tp-race-runner,
+html[data-tp-theme="aaa"] .tp-race-stage,
+html[data-tp-theme="aaa"] .tp-nav-btn,
+html[data-tp-theme="aaa"] .tp-collapse-chevron,
+html[data-tp-theme="aaa"] .tp-theme-caret,
 html[data-tp-theme="aaa"] .tp-item-card,
 html[data-tp-theme="aaa"] .tp-quota-arc-fill {
   transition: none;
