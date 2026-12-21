@@ -758,4 +758,206 @@ describe('Issue #47: Bounded streaming .jsonl.zst cold rollout support', () => {
       fs.rmSync(env.root, { recursive: true, force: true })
     }
   })
+
+  test('Review Fix 1: >7d compacted Codex subagent preserves createdAtMs across historical cache and legacy single-point cache falls back to single-winner', async () => {
+    const env = makeTempCodexEnv()
+    try {
+      const oldDayBase = now - 10 * 86_400_000
+      const oldDayStart = new Date(oldDayBase)
+      oldDayStart.setHours(8, 0, 0, 0)
+      const t0800 = oldDayStart.getTime()
+      const t0830 = t0800 + 30 * 60_000
+      const t0900 = t0800 + 60 * 60_000
+      const t1000 = t0800 + 120 * 60_000
+      const t1400 = t0800 + 360 * 60_000
+      const t1445 = t0800 + 405 * 60_000
+
+      const makeSubagentMeta = (sid: string, ts: number) =>
+        JSON.stringify({
+          timestamp: iso(ts),
+          type: 'session_meta',
+          payload: {
+            id: sid,
+            cwd: '/repo/app',
+            source: { kind: 'subagent', subagent: { parent_thread_id: 'parent-001' } }
+          }
+        })
+
+      // Case A: Overlapping >7d Codex subagent rollouts (08:00-09:00 vs 08:00-10:00)
+      // Subagents get keepSessionMeta=false in consumeHistoricalCacheSnapshot, yet createdAtMs
+      // must be persisted so hydrated intervals stay [08:00,09:00] & [08:00,10:00] -> single-winner (250).
+      const overlapSid = '01961234-5678-7abc-def0-333333333301'
+      const ov1Path = path.join(env.sessionsDir, `rollout-2026-04-01T08-00-00-${overlapSid}_seg1.jsonl.zst`)
+      const ov2Path = path.join(env.sessionsDir, `rollout-2026-04-01T08-00-00-${overlapSid}_seg2.jsonl.zst`)
+      fs.writeFileSync(
+        ov1Path,
+        zlib.zstdCompressSync(
+          Buffer.from(
+            [
+              makeSubagentMeta(overlapSid, t0800),
+              makeCodexLine({ timestamp: iso(t0830), cumulativeTotal: 100, input: 80, output: 20 }),
+              makeCodexLine({ timestamp: iso(t0900), cumulativeTotal: 150, input: 40, output: 10 })
+            ].join('\n') + '\n',
+            'utf8'
+          )
+        )
+      )
+      setFileMtime(ov1Path, t0900)
+
+      fs.writeFileSync(
+        ov2Path,
+        zlib.zstdCompressSync(
+          Buffer.from(
+            [
+              makeSubagentMeta(overlapSid, t0800),
+              makeCodexLine({ timestamp: iso(t0830), cumulativeTotal: 100, input: 80, output: 20 }),
+              makeCodexLine({ timestamp: iso(t0900), cumulativeTotal: 150, input: 40, output: 10 }),
+              makeCodexLine({ timestamp: iso(t1000), cumulativeTotal: 250, input: 80, output: 20 })
+            ].join('\n') + '\n',
+            'utf8'
+          )
+        )
+      )
+      setFileMtime(ov2Path, t1000)
+
+      // Case B: Strictly non-overlapping >7d Codex subagent rollouts (08:00-08:30 vs 14:00-14:45)
+      // Must persist createdAtMs and retain both compacted buckets after hydration (100 + 200 = 300).
+      const splitSid = '01961234-5678-7abc-def0-333333333302'
+      const sp1Path = path.join(env.sessionsDir, `rollout-2026-04-01T08-00-00-${splitSid}_seg1.jsonl.zst`)
+      const sp2Path = path.join(env.sessionsDir, `rollout-2026-04-01T14-00-00-${splitSid}_seg2.jsonl.zst`)
+      fs.writeFileSync(
+        sp1Path,
+        zlib.zstdCompressSync(
+          Buffer.from(
+            [
+              makeSubagentMeta(splitSid, t0800),
+              makeCodexLine({ timestamp: iso(t0830), cumulativeTotal: 100, input: 80, output: 20 })
+            ].join('\n') + '\n',
+            'utf8'
+          )
+        )
+      )
+      setFileMtime(sp1Path, t0830)
+
+      fs.writeFileSync(
+        sp2Path,
+        zlib.zstdCompressSync(
+          Buffer.from(
+            [
+              makeSubagentMeta(splitSid, t1400),
+              makeCodexLine({ timestamp: iso(t1445), cumulativeTotal: 300, input: 160, output: 40 })
+            ].join('\n') + '\n',
+            'utf8'
+          )
+        )
+      )
+      setFileMtime(sp2Path, t1445)
+
+      const scanner1 = new TranscriptScanner({ homeDir: env.homeDir, orcaAppDirs: [env.orcaDir] })
+      await scanner1.scanAsync({ forceFullDiscovery: true, now })
+      const cache = scanner1.consumeHistoricalCacheSnapshot(now)
+      assert.ok(cache, 'Expected historical cache snapshot to be produced')
+
+      // Verify createdAtMs was persisted even though keepSessionMeta=false for >7d subagents
+      for (const entry of Object.values(cache.files)) {
+        assert.equal(entry.compacted, true)
+        assert.equal(entry.isSubagent, true)
+        assert.ok(
+          typeof entry.createdAtMs === 'number' && entry.createdAtMs < entry.updatedAtMs,
+          'Compacted Codex cache entry must persist createdAtMs < updatedAtMs'
+        )
+      }
+
+      const scanner2 = new TranscriptScanner({ homeDir: env.homeDir, orcaAppDirs: [env.orcaDir] })
+      scanner2.hydrateHistoricalCache(cache)
+      const hydrated = scanner2.getSessions()
+      const merged = mergeSessionTranscriptStates(hydrated)
+
+      const mergedOverlap = merged.find((s) => s.sessionId === overlapSid)
+      const mergedSplit = merged.find((s) => s.sessionId === splitSid)
+      assert.ok(mergedOverlap)
+      assert.ok(mergedSplit)
+
+      const sumTurns = (st: SessionTranscriptState) =>
+        Array.from(st.turnsByKey.values()).reduce((sum, t) => sum + t.total, 0)
+      assert.equal(sumTurns(mergedOverlap), 250, 'Overlapping >7d compacted subagent rollouts must not double-count')
+      assert.equal(sumTurns(mergedSplit), 300, 'Non-overlapping >7d compacted subagent rollouts must keep both buckets')
+
+      // Case C: Legacy cache payload missing `createdAtMs` collapses to single-point intervals and
+      // must conservatively fall back to single-winner (250, NOT 400).
+      const legacyCache = {
+        files: Object.fromEntries(
+          Object.entries(cache.files)
+            .filter(([, v]) => v.sessionId === overlapSid)
+            .map(([k, v]) => {
+              const { createdAtMs: _omitted, ...withoutCreated } = v
+              return [k, withoutCreated]
+            })
+        )
+      }
+      const legacyScanner = new TranscriptScanner({ homeDir: env.homeDir, orcaAppDirs: [env.orcaDir] })
+      legacyScanner.hydrateHistoricalCache(legacyCache)
+      const legacyMerged = mergeSessionTranscriptStates(legacyScanner.getSessions())
+      assert.equal(legacyMerged.length, 1)
+      assert.equal(
+        sumTurns(legacyMerged[0]),
+        250,
+        'Legacy cache without createdAtMs must fall back to single-winner instead of double-counting'
+      )
+    } finally {
+      fs.rmSync(env.root, { recursive: true, force: true })
+    }
+  })
+
+  test('Review Fix 2: disabling codex or stopping mid-stream in ingestCodexZstAsync never writes back statesByFile or skippedFiles', async () => {
+    const env = makeTempCodexEnv()
+    try {
+      const validSid = '01961234-5678-7abc-def0-333333333303'
+      const validPath = path.join(env.sessionsDir, `rollout-2026-04-14T10-00-00-${validSid}.jsonl.zst`)
+      fs.writeFileSync(
+        validPath,
+        zlib.zstdCompressSync(
+          Buffer.from(
+            [
+              makeCodexSessionMeta(validSid, iso(yesterdayMs - 20_000)),
+              makeCodexLine({ timestamp: iso(yesterdayMs - 10_000), cumulativeTotal: 100, input: 80, output: 20 })
+            ].join('\n') + '\n',
+            'utf8'
+          )
+        )
+      )
+      setFileMtime(validPath, yesterdayMs)
+
+      // Disable codex right after the stream emits its final chunk (before finalizeCodexZstState runs)
+      let scanner!: TranscriptScanner
+      scanner = new TranscriptScanner({
+        homeDir: env.homeDir,
+        orcaAppDirs: [env.orcaDir],
+        zstdSupport: {
+          createZstdDecompress: (opts) => {
+            const inner = zlib.createZstdDecompress(opts)
+            const origIter = inner[Symbol.asyncIterator].bind(inner)
+            const wrapped = Object.assign(inner, {
+              [Symbol.asyncIterator]: async function* () {
+                for await (const chunk of { [Symbol.asyncIterator]: origIter }) {
+                  yield chunk
+                }
+                // Simulate setDisabledAgents(['codex']) firing right as the stream finishes
+                scanner.setDisabledAgents(['codex'])
+              }
+            })
+            return wrapped
+          }
+        }
+      })
+
+      await scanner.scanAsync({ forceFullDiscovery: true, now })
+      assert.equal(scanner.getSessions().length, 0)
+      // Re-enabling codex must NOT resurrect a stale state written back after disable
+      scanner.setDisabledAgents([])
+      assert.equal(scanner.getSessions().length, 0, 'Disabled codex scan must never write back to statesByFile')
+    } finally {
+      fs.rmSync(env.root, { recursive: true, force: true })
+    }
+  })
 })

@@ -414,6 +414,18 @@ function mergeRawCodexStates(states: readonly SessionTranscriptState[]): Session
   return combineMergedSessionMetadata(primary, states, mergedTurns, false)
 }
 
+function localDayKey(ms: number): string {
+  const d = new Date(ms)
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
+}
+
+function hasMultiTurnCompactedBucket(st: SessionTranscriptState): boolean {
+  for (const t of st.turnsByKey.values()) {
+    if ((t.turnCount ?? 1) > 1) return true
+  }
+  return false
+}
+
 function mergeCompactedCodexStates(states: readonly SessionTranscriptState[]): SessionTranscriptState {
   const bySegment = new Map<string, SessionTranscriptState[]>()
   for (const st of states) {
@@ -436,6 +448,29 @@ function mergeCompactedCodexStates(states: readonly SessionTranscriptState[]): S
     const interval = getStateTimeInterval(rep)
     if (!interval) return buildSingleWinnerMergedState(states)
     reps.push({ segId, state: rep, interval })
+  }
+
+  // Compatibility guard for legacy historical caches that omitted `createdAtMs` and hydrated a
+  // single-point interval `[updatedAtMs, updatedAtMs]`: if any compacted segment collapses to a
+  // single point and holds >1 aggregated turns or shares a local calendar day with another segment,
+  // conservatively fall back to single-winner so overlapping prefixes never double-count.
+  for (let i = 0; i < reps.length; i++) {
+    const rep = reps[i]
+    if (!rep.state.isCompacted || rep.interval.minMs !== rep.interval.maxMs) continue
+    if (hasMultiTurnCompactedBucket(rep.state)) {
+      return buildSingleWinnerMergedState(states)
+    }
+    const repDay = localDayKey(rep.interval.minMs)
+    for (let j = 0; j < reps.length; j++) {
+      if (i === j) continue
+      const other = reps[j]
+      if (
+        localDayKey(other.interval.minMs) === repDay ||
+        localDayKey(other.interval.maxMs) === repDay
+      ) {
+        return buildSingleWinnerMergedState(states)
+      }
+    }
   }
 
   reps.sort(

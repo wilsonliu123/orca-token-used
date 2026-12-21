@@ -533,6 +533,15 @@ function buildCachedFileSummary(
     if (st.cliCustomTitle) summary.cliCustomTitle = st.cliCustomTitle
     if (st.createdAtMs !== st.updatedAtMs) summary.createdAtMs = st.createdAtMs
     if (st.reasoningLevels.length > 0) summary.reasoningLevels = st.reasoningLevels
+  } else if (
+    st.agent === 'codex' &&
+    (!keepFullDetail || st.isCompacted) &&
+    st.createdAtMs > 0 &&
+    st.createdAtMs !== st.updatedAtMs
+  ) {
+    // Always preserve createdAtMs for compacted Codex segments so hydrated multi-rollout
+    // interval overlap checks never collapse to a single-point `[updatedAtMs, updatedAtMs]`.
+    summary.createdAtMs = st.createdAtMs
   }
   if (st.isSubagent) summary.isSubagent = true
   if (st.parentSessionId) summary.parentSessionId = st.parentSessionId
@@ -1303,7 +1312,7 @@ export class TranscriptScanner {
         }
       }
     } catch {
-      if (stopped) return null
+      if (stopped || yieldState.shouldStop?.()) return null
       if (!readFailed && zs !== null) {
         this.recordBrokenZstSkip(disc.filePath, liveStat.mtimeMs, liveStat.size, todayStartMs)
       }
@@ -1320,7 +1329,7 @@ export class TranscriptScanner {
       }
     }
 
-    if (stopped || readFailed) return null
+    if (stopped || readFailed || yieldState.shouldStop?.()) return null
     if (exceeded) {
       this.recordBrokenZstSkip(disc.filePath, liveStat.mtimeMs, liveStat.size, todayStartMs)
       return null
@@ -2164,21 +2173,6 @@ export class TranscriptScanner {
 
       if (disc.agent === 'gemini' && disc.filePath.endsWith('.json')) {
         this.ingestGeminiJsonFile(disc, todayStartMs)
-        continue
-      }
-
-      if (disc.agent === 'codex' && isZstJsonlPath(disc.filePath)) {
-        const ingested = this.ingestCodexZstSync(disc, existing, todayStartMs)
-        if (ingested) {
-          this.recordArchivedOutcome(
-            disc.filePath,
-            ingested.state,
-            ingested.chunkMtimeMs,
-            todayStartMs,
-            false,
-            ingested.changed
-          )
-        }
         continue
       }
 
