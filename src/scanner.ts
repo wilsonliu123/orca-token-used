@@ -892,9 +892,12 @@ function ingestJsonlTranscript(
   }
 }
 
-function extractCodexUuidFromFilename(filePath: string): string {
-  const base = path.basename(filePath, '.jsonl')
-  const uuidMatch = base.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i)
+export function extractCodexUuidFromFilename(filePath: string): string {
+  const rawBase = path.basename(filePath.replace(/\\/g, '/'))
+  const base = rawBase.replace(/\.jsonl(?:\.zst)?$/i, '')
+  const uuidMatch = base.match(
+    /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[^/\\]+)?$/i
+  )
   return uuidMatch ? uuidMatch[1] : base
 }
 
