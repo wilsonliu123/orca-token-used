@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, test } from 'node:test'
+import zlib from 'node:zlib'
 import { buildDashboardSnapshot } from './aggregator'
 import type { JournalIndex } from './journal'
 import {
@@ -10,7 +14,7 @@ import {
 } from './parsers'
 import { PricingEngine } from './pricing'
 import { computeLocalRollingUsage } from './quotas'
-import { extractCodexUuidFromFilename } from './scanner'
+import { extractCodexUuidFromFilename, TranscriptScanner } from './scanner'
 
 function emptyJournal(): JournalIndex {
   return {
@@ -381,5 +385,377 @@ describe('Issue #46: Codex multi-rollout session merging across Stats and Quotas
       extractCodexUuidFromFilename(`C:\\Users\\alice\\.codex\\sessions\\2026\\04\\15\\rollout-2026-04-15T10-00-00-${sid}_${rid}.jsonl.zst`),
       sid
     )
+  })
+})
+
+describe('Issue #47: Bounded streaming .jsonl.zst cold rollout support', () => {
+  const now = Date.now()
+  const yesterdayMs = now - 24 * 3600_000
+  const iso = (ms: number) => new Date(ms).toISOString()
+  const pricing = new PricingEngine()
+  const runtime = {
+    focusedId: null,
+    focusedProject: null,
+    focusedName: null,
+    focusedBranch: null,
+    focusedPath: null,
+    liveAgents: []
+  }
+
+  function makeTempCodexEnv(): { root: string; homeDir: string; orcaDir: string; sessionsDir: string } {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-codex-zst-'))
+    const homeDir = path.join(root, 'home')
+    const orcaDir = path.join(root, 'orca')
+    const sessionsDir = path.join(homeDir, '.codex', 'sessions', '2026', '04', '14')
+    fs.mkdirSync(sessionsDir, { recursive: true })
+    return { root, homeDir, orcaDir, sessionsDir }
+  }
+
+  function setFileMtime(fp: string, mtimeMs: number): void {
+    const sec = mtimeMs / 1000
+    ;(fs as unknown as { utimesSync(p: string, a: number, m: number): void }).utimesSync(fp, sec, sec)
+  }
+
+  test('#47 Positive 1: single-frame .jsonl.zst is counted in Stats & Quotas and cached via isUnchangedState without re-decompression', async () => {
+    const env = makeTempCodexEnv()
+    try {
+      const sid = '01961234-5678-7abc-def0-222222222201'
+      const zstPath = path.join(env.sessionsDir, `rollout-2026-04-14T10-00-00-${sid}.jsonl.zst`)
+      const rawContent = [
+        makeCodexSessionMeta(sid, iso(yesterdayMs - 20_000)),
+        makeCodexTurnContext('gpt-5-codex', iso(yesterdayMs - 19_000)),
+        makeCodexLine({ timestamp: iso(yesterdayMs - 10_000), cumulativeTotal: 100, input: 80, output: 20 })
+      ].join('\n') + '\n'
+      fs.writeFileSync(zstPath, zlib.zstdCompressSync(Buffer.from(rawContent, 'utf8')))
+      setFileMtime(zstPath, yesterdayMs)
+
+      let asyncDecompressCalls = 0
+      const scanner = new TranscriptScanner({
+        homeDir: env.homeDir,
+        orcaAppDirs: [env.orcaDir],
+        zstdSupport: {
+          createZstdDecompress: (opts) => {
+            asyncDecompressCalls++
+            return zlib.createZstdDecompress(opts)
+          }
+        }
+      })
+
+      const sessions1 = await scanner.scanAsync({ forceFullDiscovery: true, now })
+      assert.equal(asyncDecompressCalls, 1)
+
+      const dash1 = buildDashboardSnapshot(sessions1, emptyJournal(), pricing, runtime, now)
+      const quota1 = computeLocalRollingUsage(sessions1, pricing, now)
+      assert.equal(dash1.periods.all.week.tokens.total, 100)
+      assert.equal(quota1.codex.window7d.totalTokens, 100)
+
+      // Second scan hits isUnchangedState(mtimeMs, sizeBytes) with zero re-decompression
+      const sessions2 = await scanner.scanAsync({ forceFullDiscovery: true, now: now + 15_000 })
+      assert.equal(asyncDecompressCalls, 1, 'Second scan must hit isUnchangedState and skip re-decompression')
+      const dash2 = buildDashboardSnapshot(sessions2, emptyJournal(), pricing, runtime, now + 15_000)
+      assert.equal(dash2.periods.all.week.tokens.total, 100)
+
+      // Persisted historical cache hydration also avoids re-decompression across restarts
+      const cachePayload = scanner.consumeHistoricalCacheSnapshot(now)
+      assert.ok(cachePayload && Object.keys(cachePayload.files).length === 1)
+      let hydratedDecompressCalls = 0
+      const hydratedScanner = new TranscriptScanner({
+        homeDir: env.homeDir,
+        orcaAppDirs: [env.orcaDir],
+        zstdSupport: {
+          createZstdDecompress: (opts) => {
+            hydratedDecompressCalls++
+            return zlib.createZstdDecompress(opts)
+          }
+        }
+      })
+      hydratedScanner.hydrateHistoricalCache(cachePayload)
+      const hydratedSessions = await hydratedScanner.scanAsync({ forceFullDiscovery: true, now })
+      assert.equal(hydratedDecompressCalls, 0, 'Hydrated historical cache must prevent re-decompression')
+      const hydratedDash = buildDashboardSnapshot(hydratedSessions, emptyJournal(), pricing, runtime, now)
+      assert.equal(hydratedDash.periods.all.week.tokens.total, 100)
+
+      // Sync scan() path also reads single-frame .jsonl.zst consistently
+      const syncScanner = new TranscriptScanner({ homeDir: env.homeDir, orcaAppDirs: [env.orcaDir] })
+      const syncSessions = syncScanner.scan({ forceFullDiscovery: true, now })
+      const syncDash = buildDashboardSnapshot(syncSessions, emptyJournal(), pricing, runtime, now)
+      assert.equal(syncDash.periods.all.week.tokens.total, 100)
+    } finally {
+      fs.rmSync(env.root, { recursive: true, force: true })
+    }
+  })
+
+  test('#47 Positive 2: concatenated multi-frame .jsonl.zst restores all frames in both async and sync scans', async () => {
+    const env = makeTempCodexEnv()
+    try {
+      const sid = '01961234-5678-7abc-def0-222222222202'
+      const zstPath = path.join(env.sessionsDir, `rollout-2026-04-14T10-00-00-${sid}.jsonl.zst`)
+      const frame1 = zlib.zstdCompressSync(
+        Buffer.from(
+          [
+            makeCodexSessionMeta(sid, iso(yesterdayMs - 20_000)),
+            makeCodexTurnContext('gpt-5-codex', iso(yesterdayMs - 19_000)),
+            makeCodexLine({ timestamp: iso(yesterdayMs - 10_000), cumulativeTotal: 100, input: 80, output: 20 })
+          ].join('\n') + '\n',
+          'utf8'
+        )
+      )
+      const frame2 = zlib.zstdCompressSync(
+        Buffer.from(
+          makeCodexLine({ timestamp: iso(yesterdayMs - 5_000), cumulativeTotal: 160, input: 40, output: 20 }) + '\n',
+          'utf8'
+        )
+      )
+      fs.writeFileSync(zstPath, Buffer.concat([frame1, frame2]))
+      setFileMtime(zstPath, yesterdayMs)
+
+      const asyncScanner = new TranscriptScanner({ homeDir: env.homeDir, orcaAppDirs: [env.orcaDir] })
+      const asyncSessions = await asyncScanner.scanAsync({ forceFullDiscovery: true, now })
+      assert.equal(buildDashboardSnapshot(asyncSessions, emptyJournal(), pricing, runtime, now).periods.all.week.tokens.total, 160)
+      assert.equal(computeLocalRollingUsage(asyncSessions, pricing, now).codex.window7d.totalTokens, 160)
+
+      const syncScanner = new TranscriptScanner({ homeDir: env.homeDir, orcaAppDirs: [env.orcaDir] })
+      const syncSessions = syncScanner.scan({ forceFullDiscovery: true, now })
+      assert.equal(buildDashboardSnapshot(syncSessions, emptyJournal(), pricing, runtime, now).periods.all.week.tokens.total, 160)
+    } finally {
+      fs.rmSync(env.root, { recursive: true, force: true })
+    }
+  })
+
+  test('#47 Positive 3: plain .jsonl + .jsonl.zst coexistence (same-dir skips zst; cross-dir dedupes cleanly to 100)', async () => {
+    // Same-directory coexistence
+    const envSame = makeTempCodexEnv()
+    try {
+      const sid = '01961234-5678-7abc-def0-222222222203'
+      const stem = `rollout-2026-04-14T10-00-00-${sid}`
+      const rawContent = [
+        makeCodexSessionMeta(sid, iso(yesterdayMs - 20_000)),
+        makeCodexTurnContext('gpt-5-codex', iso(yesterdayMs - 19_000)),
+        makeCodexLine({ timestamp: iso(yesterdayMs - 10_000), cumulativeTotal: 100, input: 80, output: 20 })
+      ].join('\n') + '\n'
+      const jsonlPath = path.join(envSame.sessionsDir, `${stem}.jsonl`)
+      const zstPath = path.join(envSame.sessionsDir, `${stem}.jsonl.zst`)
+      fs.writeFileSync(jsonlPath, rawContent, 'utf8')
+      fs.writeFileSync(zstPath, zlib.zstdCompressSync(Buffer.from(rawContent, 'utf8')))
+      setFileMtime(jsonlPath, yesterdayMs)
+      setFileMtime(zstPath, yesterdayMs)
+
+      let decompressCalls = 0
+      const scanner = new TranscriptScanner({
+        homeDir: envSame.homeDir,
+        orcaAppDirs: [envSame.orcaDir],
+        zstdSupport: {
+          createZstdDecompress: (opts) => {
+            decompressCalls++
+            return zlib.createZstdDecompress(opts)
+          }
+        }
+      })
+      const sessions = await scanner.scanAsync({ forceFullDiscovery: true, now })
+      assert.equal(decompressCalls, 0, 'Same-directory .jsonl sibling must skip decompressing .jsonl.zst')
+      assert.equal(buildDashboardSnapshot(sessions, emptyJournal(), pricing, runtime, now).periods.all.week.tokens.total, 100)
+      assert.equal(computeLocalRollingUsage(sessions, pricing, now).codex.window7d.totalTokens, 100)
+    } finally {
+      fs.rmSync(envSame.root, { recursive: true, force: true })
+    }
+
+    // Cross-directory coexistence (home .jsonl + orca account .jsonl.zst)
+    const envCross = makeTempCodexEnv()
+    try {
+      const sid = '01961234-5678-7abc-def0-222222222204'
+      const stem = `rollout-2026-04-14T10-00-00-${sid}`
+      const rawContent = [
+        makeCodexSessionMeta(sid, iso(yesterdayMs - 20_000)),
+        makeCodexTurnContext('gpt-5-codex', iso(yesterdayMs - 19_000)),
+        makeCodexLine({ timestamp: iso(yesterdayMs - 10_000), cumulativeTotal: 100, input: 80, output: 20 })
+      ].join('\n') + '\n'
+      const jsonlPath = path.join(envCross.sessionsDir, `${stem}.jsonl`)
+      const accDir = path.join(envCross.orcaDir, 'codex-accounts', 'acct-1', 'sessions', '2026', '04', '14')
+      fs.mkdirSync(accDir, { recursive: true })
+      const zstPath = path.join(accDir, `${stem}.jsonl.zst`)
+      fs.writeFileSync(jsonlPath, rawContent, 'utf8')
+      fs.writeFileSync(zstPath, zlib.zstdCompressSync(Buffer.from(rawContent, 'utf8')))
+      setFileMtime(jsonlPath, yesterdayMs)
+      setFileMtime(zstPath, yesterdayMs)
+
+      const scanner = new TranscriptScanner({ homeDir: envCross.homeDir, orcaAppDirs: [envCross.orcaDir] })
+      const sessions = await scanner.scanAsync({ forceFullDiscovery: true, now })
+      assert.equal(buildDashboardSnapshot(sessions, emptyJournal(), pricing, runtime, now).periods.all.week.tokens.total, 100)
+      assert.equal(computeLocalRollingUsage(sessions, pricing, now).codex.window7d.totalTokens, 100)
+    } finally {
+      fs.rmSync(envCross.root, { recursive: true, force: true })
+    }
+  })
+
+  test('#47 Negative 1: oversized bomb and truncated corrupt .jsonl.zst are safely skipped without affecting healthy siblings', async () => {
+    const env = makeTempCodexEnv()
+    try {
+      const goodSid = '01961234-5678-7abc-def0-222222222205'
+      const truncSid = '01961234-5678-7abc-def0-222222222206'
+      const bombSid = '01961234-5678-7abc-def0-222222222207'
+
+      const goodRaw = [
+        makeCodexSessionMeta(goodSid, iso(yesterdayMs - 20_000)),
+        makeCodexTurnContext('gpt-5-codex', iso(yesterdayMs - 19_000)),
+        makeCodexLine({ timestamp: iso(yesterdayMs - 10_000), cumulativeTotal: 100, input: 80, output: 20 })
+      ].join('\n') + '\n'
+      const goodCompressed = zlib.zstdCompressSync(Buffer.from(goodRaw, 'utf8'))
+      const goodPath = path.join(env.sessionsDir, `rollout-2026-04-14T10-00-00-${goodSid}.jsonl.zst`)
+      fs.writeFileSync(goodPath, goodCompressed)
+      setFileMtime(goodPath, yesterdayMs)
+
+      // Truncated/corrupt frame
+      const truncPath = path.join(env.sessionsDir, `rollout-2026-04-14T10-01-00-${truncSid}.jsonl.zst`)
+      fs.writeFileSync(truncPath, goodCompressed.subarray(0, Math.max(4, goodCompressed.length - 6)))
+      setFileMtime(truncPath, yesterdayMs)
+
+      // High-compression-ratio bomb exceeding maxDecompressedBytes (32 KiB test cap, 256 KiB payload)
+      const bombRaw =
+        makeCodexSessionMeta(bombSid, iso(yesterdayMs - 20_000)) + '\n' +
+        makeCodexLine({ timestamp: iso(yesterdayMs - 10_000), cumulativeTotal: 999, input: 900, output: 99 }) + '\n' +
+        ('{"type":"noop","pad":"' + 'a'.repeat(4000) + '"}\n').repeat(64)
+      const bombPath = path.join(env.sessionsDir, `rollout-2026-04-14T10-02-00-${bombSid}.jsonl.zst`)
+      fs.writeFileSync(bombPath, zlib.zstdCompressSync(Buffer.from(bombRaw, 'utf8')))
+      setFileMtime(bombPath, yesterdayMs)
+
+      const asyncScanner = new TranscriptScanner({
+        homeDir: env.homeDir,
+        orcaAppDirs: [env.orcaDir],
+        zstdSupport: { maxDecompressedBytes: 32 * 1024 }
+      })
+      const asyncSessions = await asyncScanner.scanAsync({ forceFullDiscovery: true, now })
+      assert.equal(buildDashboardSnapshot(asyncSessions, emptyJournal(), pricing, runtime, now).periods.all.week.tokens.total, 100)
+      assert.equal(asyncSessions.some((s) => s.sessionId === bombSid), false)
+      assert.equal(asyncSessions.some((s) => s.sessionId === truncSid), false)
+
+      const syncScanner = new TranscriptScanner({
+        homeDir: env.homeDir,
+        orcaAppDirs: [env.orcaDir],
+        zstdSupport: { maxDecompressedBytes: 32 * 1024 }
+      })
+      const syncSessions = syncScanner.scan({ forceFullDiscovery: true, now })
+      assert.equal(buildDashboardSnapshot(syncSessions, emptyJournal(), pricing, runtime, now).periods.all.week.tokens.total, 100)
+      assert.equal(syncSessions.some((s) => s.sessionId === bombSid), false)
+      assert.equal(syncSessions.some((s) => s.sessionId === truncSid), false)
+    } finally {
+      fs.rmSync(env.root, { recursive: true, force: true })
+    }
+  })
+
+  test('#47 Negative 2: gracefully degrades without Zstd runtime (counts .jsonl, skips .jsonl.zst, warns at most once, unchanged snapshot shape)', async () => {
+    const env = makeTempCodexEnv()
+    const origWarn = console.warn
+    const warnings: string[] = []
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(' '))
+    }
+    try {
+      const plainSid = '01961234-5678-7abc-def0-222222222208'
+      const zstSid = '01961234-5678-7abc-def0-222222222209'
+
+      const plainPath = path.join(env.sessionsDir, `rollout-2026-04-14T10-00-00-${plainSid}.jsonl`)
+      fs.writeFileSync(
+        plainPath,
+        [
+          makeCodexSessionMeta(plainSid, iso(yesterdayMs - 20_000)),
+          makeCodexTurnContext('gpt-5-codex', iso(yesterdayMs - 19_000)),
+          makeCodexLine({ timestamp: iso(yesterdayMs - 10_000), cumulativeTotal: 100, input: 80, output: 20 })
+        ].join('\n') + '\n',
+        'utf8'
+      )
+      setFileMtime(plainPath, yesterdayMs)
+
+      const zstPath = path.join(env.sessionsDir, `rollout-2026-04-14T11-00-00-${zstSid}.jsonl.zst`)
+      fs.writeFileSync(
+        zstPath,
+        zlib.zstdCompressSync(
+          Buffer.from(
+            [
+              makeCodexSessionMeta(zstSid, iso(yesterdayMs - 20_000)),
+              makeCodexTurnContext('gpt-5-codex', iso(yesterdayMs - 19_000)),
+              makeCodexLine({ timestamp: iso(yesterdayMs - 10_000), cumulativeTotal: 200, input: 150, output: 50 })
+            ].join('\n') + '\n',
+            'utf8'
+          )
+        )
+      )
+      setFileMtime(zstPath, yesterdayMs)
+
+      const fallbackScanner = new TranscriptScanner({
+        homeDir: env.homeDir,
+        orcaAppDirs: [env.orcaDir],
+        zstdSupport: { createZstdDecompress: null, zstdDecompressSync: null }
+      })
+
+      const sessions1 = await fallbackScanner.scanAsync({ forceFullDiscovery: true, now })
+      const sessions2 = await fallbackScanner.scanAsync({ forceFullDiscovery: true, now: now + 15_000 })
+      const syncSessions = fallbackScanner.scan({ forceFullDiscovery: true, now: now + 30_000 })
+
+      const normalScanner = new TranscriptScanner({ homeDir: env.homeDir, orcaAppDirs: [env.orcaDir] })
+      const normalSessions = await normalScanner.scanAsync({ forceFullDiscovery: true, now })
+
+      const fallbackDash = buildDashboardSnapshot(sessions1, emptyJournal(), pricing, runtime, now)
+      const normalDash = buildDashboardSnapshot(normalSessions, emptyJournal(), pricing, runtime, now)
+
+      assert.equal(fallbackDash.periods.all.week.tokens.total, 100)
+      assert.equal(normalDash.periods.all.week.tokens.total, 300)
+      assert.equal(buildDashboardSnapshot(sessions2, emptyJournal(), pricing, runtime, now).periods.all.week.tokens.total, 100)
+      assert.equal(buildDashboardSnapshot(syncSessions, emptyJournal(), pricing, runtime, now).periods.all.week.tokens.total, 100)
+      assert.deepEqual(Object.keys(fallbackDash).sort(), Object.keys(normalDash).sort())
+      assert.equal(warnings.length, 1, `Expected exactly 1 diagnostic warning across scans, got ${warnings.length}`)
+    } finally {
+      console.warn = origWarn
+      fs.rmSync(env.root, { recursive: true, force: true })
+    }
+  })
+
+  test('#47 Negative 3: pollHotFiles explicitly skips .jsonl.zst without triggering decompression I/O', async () => {
+    const env = makeTempCodexEnv()
+    try {
+      const sid = '01961234-5678-7abc-def0-22222222220a'
+      const zstPath = path.join(env.sessionsDir, `rollout-2026-04-15T11-50-00-${sid}.jsonl.zst`)
+      const content1 = [
+        makeCodexSessionMeta(sid, iso(now - 120_000)),
+        makeCodexTurnContext('gpt-5-codex', iso(now - 119_000)),
+        makeCodexLine({ timestamp: iso(now - 60_000), cumulativeTotal: 100, input: 80, output: 20 })
+      ].join('\n') + '\n'
+      fs.writeFileSync(zstPath, zlib.zstdCompressSync(Buffer.from(content1, 'utf8')))
+      setFileMtime(zstPath, now - 60_000)
+
+      let asyncCalls = 0
+      let syncCalls = 0
+      const scanner = new TranscriptScanner({
+        homeDir: env.homeDir,
+        orcaAppDirs: [env.orcaDir],
+        zstdSupport: {
+          createZstdDecompress: (opts) => {
+            asyncCalls++
+            return zlib.createZstdDecompress(opts)
+          },
+          zstdDecompressSync: (buf, opts) => {
+            syncCalls++
+            return zlib.zstdDecompressSync(buf, opts)
+          }
+        }
+      })
+
+      await scanner.scanAsync({ forceFullDiscovery: true, now })
+      assert.equal(asyncCalls, 1)
+      assert.equal(syncCalls, 0)
+
+      // Modify the .jsonl.zst file on disk so only an explicit pollHotFiles skip prevents re-reading
+      const content2 =
+        content1 +
+        makeCodexLine({ timestamp: iso(now - 5_000), cumulativeTotal: 160, input: 40, output: 20 }) +
+        '\n'
+      fs.writeFileSync(zstPath, zlib.zstdCompressSync(Buffer.from(content2, 'utf8')))
+      setFileMtime(zstPath, now - 1_000)
+
+      scanner.pollHotFiles(now, `codex:${sid}`)
+      assert.equal(asyncCalls, 1, 'pollHotFiles must never trigger async zstd decompression')
+      assert.equal(syncCalls, 0, 'pollHotFiles must never trigger sync zstd decompression')
+    } finally {
+      fs.rmSync(env.root, { recursive: true, force: true })
+    }
   })
 })
