@@ -3393,16 +3393,31 @@ export function initBrowserPanel(): void {
   let lastRenderSignature: string | null = null
   let themeRevision = 0
   let quotasRevision = 0
-  let statusAnnouncement = ''
+  let statusAnnounceTimer: ReturnType<typeof setTimeout> | null = null
   let hasWorkerThemeSynced = false
   let userOverrodeTheme = false
 
-  function announceStatus(text: string): void {
-    statusAnnouncement = text
-    const region = appRoot?.querySelector<HTMLElement>('#tp-live-status')
-    if (region) {
-      region.textContent = text
+  function stopStatusAnnounceTimer(): void {
+    if (statusAnnounceTimer !== null) {
+      clearTimeout(statusAnnounceTimer)
+      statusAnnounceTimer = null
     }
+  }
+
+  function announceStatus(text: string): void {
+    stopStatusAnnounceTimer()
+    const currentRegion = appRoot?.querySelector<HTMLElement>('#tp-live-status')
+    if (currentRegion) {
+      currentRegion.textContent = ''
+    }
+    if (!text) return
+    statusAnnounceTimer = setTimeout(() => {
+      statusAnnounceTimer = null
+      const liveRegion = appRoot?.querySelector<HTMLElement>('#tp-live-status')
+      if (liveRegion) {
+        liveRegion.textContent = text
+      }
+    }, 30)
   }
 
   function persistThemeToWorker(theme: PanelTheme): void {
@@ -4191,7 +4206,6 @@ export function initBrowserPanel(): void {
       isSyncingPricing,
       quotasError,
       collapsedGroups,
-      statusAnnouncement,
       nowMs: renderNowMs
     })
 
@@ -4397,8 +4411,6 @@ export function initBrowserPanel(): void {
       // Ignore storage access errors in strict frames
     }
     persistThemeToWorker(currentTheme)
-    const msg = getMessages(resolveEffectiveLocale())
-    announceStatus(msg.themeTriggerTooltip(msg.themeOptions[currentTheme].label))
     if (currentTab === 'live' && !selectedLiveAgentKey) {
       syncRaceFinishAnimations(snapshot, Date.now())
     } else if (currentTab === 'live' && selectedLiveAgentKey) {
@@ -4409,6 +4421,8 @@ export function initBrowserPanel(): void {
       }
     }
     renderApp()
+    const msg = getMessages(resolveEffectiveLocale())
+    announceStatus(msg.themeTriggerTooltip(msg.themeOptions[currentTheme].label))
     if (restoreTriggerFocus) {
       focusThemeTrigger()
     }
@@ -4992,9 +5006,9 @@ export function initBrowserPanel(): void {
             // Ignore
           }
           syncLiveStreamEngines()
+          renderApp()
           const msg = getMessages(resolveEffectiveLocale())
           announceStatus(msg.tabs[currentTab])
-          renderApp()
           const nextNavBtns = Array.from(appRoot.querySelectorAll<HTMLElement>('[data-nav-tab]'))
           const focusTarget =
             nextNavBtns.find((btn) => btn.dataset.tab === currentTab) ??
@@ -5035,6 +5049,7 @@ export function initBrowserPanel(): void {
 
   window.addEventListener('pagehide', () => {
     stopFinishAnimTimer()
+    stopStatusAnnounceTimer()
     if (livePollTimer !== null) {
       clearInterval(livePollTimer)
       livePollTimer = null

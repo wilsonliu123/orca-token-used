@@ -809,7 +809,7 @@ describe('Top 5 UI/UX Item 4: A11y Structure (No Nested Buttons, Keyboard Nav, N
       assert.equal(docEl.dataset.tpTheme, 'terminal', 'Panel must adopt theme persisted in worker storage:own')
       assert.equal(storage.get(THEME_STORAGE_KEY), 'terminal')
 
-      // Selecting theme persists to worker storage:own via theme.set RPC
+      // Selecting theme persists to worker storage:own via theme.set RPC and announces cleanly after renderApp
       for (const fn of appListeners.get('click') ?? []) {
         await fn({ target: makeEl('button', { themeOption: 'aaa' }), stopPropagation: () => {} })
       }
@@ -817,6 +817,26 @@ describe('Top 5 UI/UX Item 4: A11y Structure (No Nested Buttons, Keyboard Nav, N
       assert.ok(
         requests.some((r) => r.method === 'theme.set' && (r.params as { theme: string }).theme === 'aaa'),
         'Switching theme must persist via theme.set RPC'
+      )
+      assert.ok(
+        currentHtml.includes('<div id="tp-live-status" class="tp-sr-only" role="status" aria-live="polite" aria-atomic="true"></div>'),
+        'Rendered #tp-live-status must start empty before delayed aria-live announcement'
+      )
+      assert.equal(liveStatusEl.textContent, '', '#tp-live-status textContent must be cleared synchronously after renderApp')
+      await new Promise((r) => setTimeout(r, 45))
+      assert.ok(
+        liveStatusEl.textContent.includes('Low-Vision 3A'),
+        `Delayed aria-live update must announce active theme, got: ${liveStatusEl.textContent}`
+      )
+
+      // Subsequent non-switch dashboard.updated re-render must NOT bake stale announcement into DOM
+      const nextSnap = makeSnapshot({ generatedAt: snap.generatedAt + 2000, theme: 'aaa' })
+      for (const fn of pluginListeners.get('dashboard.updated') ?? []) {
+        fn(JSON.parse(JSON.stringify(nextSnap)))
+      }
+      assert.ok(
+        currentHtml.includes('<div id="tp-live-status" class="tp-sr-only" role="status" aria-live="polite" aria-atomic="true"></div>'),
+        'Subsequent dashboard.updated render must not retain stale announcement text'
       )
 
       // Capture & restore focus anchor works with new sibling .tp-live-card-trigger button
@@ -862,7 +882,7 @@ describe('Top 5 UI/UX Item 4: A11y Structure (No Nested Buttons, Keyboard Nav, N
       assert.ok(rafCalls > 0, 'Normal motion theme with mediaReduced=false must run rAF')
       assert.ok(cancelRafCalls >= 0)
 
-      // Primary nav ArrowRight / ArrowLeft keyboard navigation
+      // Primary nav ArrowRight / ArrowLeft keyboard navigation + delayed aria-live announcement
       let prevented = false
       for (const fn of appListeners.get('keydown') ?? []) {
         fn({ key: 'ArrowRight', target: navNodes[0], preventDefault: () => { prevented = true } })
@@ -870,6 +890,9 @@ describe('Top 5 UI/UX Item 4: A11y Structure (No Nested Buttons, Keyboard Nav, N
       assert.equal(prevented, true)
       assert.equal(storage.get('tp.activeTab'), 'sessions', 'ArrowRight from Live must switch to Sessions')
       assert.ok(navNodes[1].focusCalls > 0, 'ArrowRight must move focus to Sessions tab')
+      assert.equal(liveStatusEl.textContent, '', 'Tab switch must clear #tp-live-status before delayed announcement')
+      await new Promise((r) => setTimeout(r, 45))
+      assert.equal(liveStatusEl.textContent, getMessages('en').tabs.sessions, 'ArrowRight must announce newly active tab after delay')
 
       for (const fn of appListeners.get('keydown') ?? []) {
         fn({ key: 'ArrowLeft', target: navNodes[1], preventDefault: () => {} })
