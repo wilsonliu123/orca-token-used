@@ -1072,6 +1072,7 @@ body {
   font-size: 11px;
   line-height: 1.3;
   color: var(--tp-muted);
+  text-wrap: pretty;
 }
 
 .tp-theme-option-check {
@@ -4510,6 +4511,8 @@ html.light:not([data-tp-theme]) .tp-provider-logo-google {
   .tp-race-stage,
   .tp-nav-btn,
   .tp-tab-thumb,
+  html[data-tp-theme="glass-light"] .tp-tab-thumb,
+  html[data-tp-theme="glass-dark"] .tp-tab-thumb,
   .tp-collapse-chevron,
   .tp-theme-caret,
   .tp-item-card,
@@ -4600,7 +4603,7 @@ html[data-tp-theme="glass-dark"] .tp-nav-sticky {
   z-index: 20;
   margin: 6px 10px;
   border-radius: 999px;
-  border: none;
+  border: 1px solid transparent;
   isolation: isolate;
   overflow: hidden;
 }
@@ -4826,7 +4829,7 @@ html[data-tp-theme="glass-light"] .tp-theme-menu,
 html[data-tp-theme="glass-dark"] .tp-theme-menu,
 html[data-tp-theme="glass-light"] .tp-race-tip,
 html[data-tp-theme="glass-dark"] .tp-race-tip {
-  border: none;
+  border: 1px solid transparent;
   -webkit-backdrop-filter: blur(18px) saturate(185%);
   backdrop-filter: blur(18px) saturate(185%);
 }
@@ -4943,6 +4946,13 @@ html[data-tp-theme="glass-light"] .tp-io-mid-label {
 html[data-tp-theme="glass-dark"] .tp-io-mid-label {
   background: rgba(5, 9, 20, 0.84);
   border-radius: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-tp-theme="glass-light"] .tp-tab-thumb,
+  html[data-tp-theme="glass-dark"] .tp-tab-thumb {
+    transition: none;
+  }
 }
 
 /* ==================== Reduced Transparency Accessibility ==================== */

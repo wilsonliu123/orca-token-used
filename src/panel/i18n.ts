@@ -319,7 +319,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       },
       terminal: {
         label: 'Terminal',
-        description: '固定深碳黑終端與等寬字監控風格'
+        description: '深碳黑終端與等寬字監控風格'
       },
       aaa: {
         label: '視弱友善 3A',
@@ -518,7 +518,7 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       },
       terminal: {
         label: 'Terminal',
-        description: '固定深碳黑终端与等宽字监控风格'
+        description: '深碳黑终端与等宽字监控风格'
       },
       aaa: {
         label: '视弱友好 3A',
