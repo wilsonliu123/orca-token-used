@@ -4056,14 +4056,15 @@ export function initBrowserPanel(): void {
     const portal = appRoot.querySelector<HTMLElement>('[data-race-tip-portal]')
     if (!portal) return
 
-    if (!spot || spot.kind !== 'session' || currentTab !== 'live' || selectedLiveAgentKey) {
+    const effectiveSpot = themeMenuOpen ? null : spot
+    if (!effectiveSpot || effectiveSpot.kind !== 'session' || currentTab !== 'live' || selectedLiveAgentKey) {
       portal.classList.remove('tp-race-tip-visible', 'tp-race-tip-below', 'tp-race-tip-left', 'tp-race-tip-right')
       portal.setAttribute('aria-hidden', 'true')
       return
     }
 
     const runners = Array.from(appRoot.querySelectorAll<HTMLElement>('[data-race-agent-key]'))
-    const runner = runners.find((el) => el.dataset.raceAgentKey === spot.sessionKey) ?? null
+    const runner = runners.find((el) => el.dataset.raceAgentKey === effectiveSpot.sessionKey) ?? null
     const tipSrc = runner?.querySelector<HTMLElement>('.tp-race-tip-src') ?? null
     if (!runner || !tipSrc) {
       portal.classList.remove('tp-race-tip-visible')
@@ -4170,6 +4171,8 @@ export function initBrowserPanel(): void {
       thumb.style.transition = 'none'
       thumb.style.transform = `translateX(${lastNavThumbRect.x}px)`
       thumb.style.width = `${lastNavThumbRect.w}px`
+      // Force synchronous style/layout commit so the browser transitions from oldX -> nextX
+      void thumb.offsetWidth
       navThumbRafId = requestAnimationFrame(() => {
         navThumbRafId = null
         thumb.style.transition = ''
@@ -4948,8 +4951,10 @@ export function initBrowserPanel(): void {
     (ev) => {
       const target = ev.target as HTMLElement | null
       if (target && typeof target.matches === 'function' && target.matches('[data-race-stage]')) {
-        if (hoveredSpotlight?.kind === 'session') {
+        if (!themeMenuOpen && hoveredSpotlight?.kind === 'session') {
           updateRaceTipPortal(hoveredSpotlight)
+        } else if (themeMenuOpen) {
+          updateRaceTipPortal(null)
         }
       }
     },

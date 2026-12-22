@@ -4824,12 +4824,24 @@ html[data-tp-theme="glass-dark"] .tp-nav-btn.active::after {
   display: none;
 }
 
-/* Tier 3 High-Clarity Floating Overlays (Theme Menu & Race Tooltip, mutually exclusive) */
+/* Tier 3 High-Clarity Floating Overlays (Theme Menu & Visible Race Tooltip, mutually exclusive) */
 html[data-tp-theme="glass-light"] .tp-theme-menu,
 html[data-tp-theme="glass-dark"] .tp-theme-menu,
 html[data-tp-theme="glass-light"] .tp-race-tip,
 html[data-tp-theme="glass-dark"] .tp-race-tip {
   border: 1px solid transparent;
+}
+
+html[data-tp-theme="glass-light"] .tp-race-tip,
+html[data-tp-theme="glass-dark"] .tp-race-tip {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+html[data-tp-theme="glass-light"] .tp-theme-menu,
+html[data-tp-theme="glass-dark"] .tp-theme-menu,
+html[data-tp-theme="glass-light"] .tp-race-tip.tp-race-tip-visible,
+html[data-tp-theme="glass-dark"] .tp-race-tip.tp-race-tip-visible {
   -webkit-backdrop-filter: blur(18px) saturate(185%);
   backdrop-filter: blur(18px) saturate(185%);
 }

@@ -527,8 +527,9 @@ describe('v2 Apple Liquid Glass: Optical CSS Tokens, WCAG 2.2 AA Contrast, Backd
       'Must never mix url(#...) and blur() in the same backdrop-filter declaration (breaks WebKit)'
     )
 
-    // Verify every non-none backdrop-filter block targets ONLY allowed floating surfaces
-    const allowedTargets = ['.tp-nav-sticky', '.tp-nav-refract-edge', '.tp-theme-menu', '.tp-race-tip']
+    // Verify every non-none backdrop-filter block targets ONLY allowed floating surfaces,
+    // and .tp-race-tip only receives backdrop-filter when .tp-race-tip-visible is active
+    const allowedTargets = ['.tp-nav-sticky', '.tp-nav-refract-edge', '.tp-theme-menu', '.tp-race-tip.tp-race-tip-visible']
     const ruleRegex = /([^{}]+)\{([^{}]*)\}/g
     let m: RegExpExecArray | null
     while ((m = ruleRegex.exec(cssNoComments)) !== null) {
@@ -712,6 +713,155 @@ describe('v2 Apple Liquid Glass: Optical CSS Tokens, WCAG 2.2 AA Contrast, Backd
       assert.ok(html.includes('id="tp-theme-menu"'))
       assert.equal(portalClasses.has('tp-race-tip-visible'), false)
       assert.equal(portalAttrs['aria-hidden'], 'true')
+
+      // Scrolling [data-race-stage] while themeMenuOpen=true must keep .tp-race-tip hidden
+      const raceRunner = {
+        dataset: { raceAgentKey: 'claude:live-1', laneIndex: '0', pct: '50' },
+        closest: (sel: string) => (sel.includes('data-race-agent-key') ? raceRunner : null),
+        querySelector: () => ({ innerHTML: '<span>tip</span>' }),
+        classList: { remove: () => {}, toggle: () => false }
+      }
+      for (const fn of appListeners.get('mouseover') ?? []) {
+        fn({ target: raceRunner, clientX: 40, clientY: 80 })
+      }
+      const raceStageEl = { matches: (sel: string) => sel === '[data-race-stage]' }
+      for (const fn of appListeners.get('scroll') ?? []) {
+        fn({ target: raceStageEl })
+      }
+      assert.equal(portalClasses.has('tp-race-tip-visible'), false)
+      assert.equal(portalAttrs['aria-hidden'], 'true')
+    } finally {
+      for (const fn of winListeners.get('pagehide') ?? []) fn({})
+      ;(globalThis as Record<string, unknown>).window = prevWindow
+      ;(globalThis as Record<string, unknown>).document = prevDocument
+      ;(globalThis as Record<string, unknown>).localStorage = prevLocalStorage
+      ;(globalThis as Record<string, unknown>).requestAnimationFrame = prevRaf
+      ;(globalThis as Record<string, unknown>).cancelAnimationFrame = prevCaf
+    }
+  })
+
+  test('commits starting thumb rect with synchronous reflow before rAF transition on tab switch', async () => {
+    const prevWindow = (globalThis as Record<string, unknown>).window
+    const prevDocument = (globalThis as Record<string, unknown>).document
+    const prevLocalStorage = (globalThis as Record<string, unknown>).localStorage
+    const prevRaf = (globalThis as Record<string, unknown>).requestAnimationFrame
+    const prevCaf = (globalThis as Record<string, unknown>).cancelAnimationFrame
+
+    const storage = new Map<string, string>([
+      [THEME_STORAGE_KEY, 'glass-dark'],
+      ['tp.activeTab', 'live']
+    ])
+    const appListeners = new Map<string, Array<(ev: unknown) => unknown>>()
+    const winListeners = new Map<string, Array<(ev: unknown) => void>>()
+    const rafQueue: Array<() => void> = []
+    let html = ''
+    let activeTab: 'live' | 'sessions' = 'live'
+    const events: string[] = []
+
+    const navEl = { attrs: {} as Record<string, string>, setAttribute: (k: string, v: string) => { navEl.attrs[k] = v } }
+    const thumbStyle: Record<string, string> = {}
+    const thumbEl = {
+      style: new Proxy(thumbStyle, {
+        set(target, prop: string, val: string) {
+          target[prop] = val
+          events.push(`style:${prop}=${val}`)
+          return true
+        }
+      }),
+      get offsetWidth() {
+        events.push('reflow:offsetWidth')
+        return 110
+      }
+    }
+    const liveBtn = { offsetLeft: 4, offsetWidth: 110, dataset: { tab: 'live' }, closest: () => liveBtn }
+    const sessionsBtn = { offsetLeft: 118, offsetWidth: 96, dataset: { tab: 'sessions' }, closest: (sel: string) => (sel === '[data-tab]' ? sessionsBtn : null) }
+
+    const appRoot = {
+      get innerHTML() {
+        return html
+      },
+      set innerHTML(v: string) {
+        html = v
+      },
+      contains: () => false,
+      querySelector: (sel: string) => {
+        if (sel === '.tp-nav') return navEl
+        if (sel === '[data-tab-thumb]') return thumbEl
+        if (sel === '.tp-nav-btn.active') return activeTab === 'live' ? liveBtn : sessionsBtn
+        return null
+      },
+      querySelectorAll: () => [],
+      addEventListener: (type: string, fn: (ev: unknown) => unknown) => {
+        const list = appListeners.get(type) ?? []
+        list.push(fn)
+        appListeners.set(type, list)
+      }
+    }
+
+    ;(globalThis as Record<string, unknown>).localStorage = {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => storage.set(k, v)
+    }
+    ;(globalThis as Record<string, unknown>).document = {
+      hidden: false,
+      activeElement: null,
+      hasFocus: () => false,
+      documentElement: { lang: 'en', dataset: {}, classList: { toggle: () => false } },
+      getElementById: (id: string) => (id === 'app' ? appRoot : null),
+      querySelector: () => null,
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    }
+    ;(globalThis as Record<string, unknown>).window = {
+      matchMedia: () => ({ matches: false }),
+      getSelection: () => ({ toString: () => '' }),
+      addEventListener: (t: string, fn: (ev: unknown) => void) => {
+        const list = winListeners.get(t) ?? []
+        list.push(fn)
+        winListeners.set(t, list)
+      },
+      removeEventListener: () => {},
+      orca: {
+        locale: 'en',
+        on: () => {},
+        plugin: {
+          on: () => {},
+          request: async (method: string) => (method === 'dashboard.get' ? makeSnapshot() : { ok: true })
+        }
+      }
+    }
+    ;(globalThis as Record<string, unknown>).requestAnimationFrame = (cb: () => void) => {
+      events.push('raf:schedule')
+      rafQueue.push(cb)
+      return rafQueue.length
+    }
+    ;(globalThis as Record<string, unknown>).cancelAnimationFrame = () => {}
+
+    try {
+      initBrowserPanel()
+      await Promise.resolve()
+      await Promise.resolve()
+      assert.equal(navEl.attrs['data-thumb-ready'], '1')
+      events.length = 0
+
+      // Switch tab live -> sessions
+      activeTab = 'sessions'
+      for (const fn of appListeners.get('click') ?? []) {
+        await fn({ target: sessionsBtn, stopPropagation: () => {} })
+      }
+
+      const oldXIdx = events.indexOf('style:transform=translateX(4px)')
+      const oldWIdx = events.indexOf('style:width=110px')
+      const reflowIdx = events.indexOf('reflow:offsetWidth')
+      const rafIdx = events.indexOf('raf:schedule')
+      assert.ok(oldXIdx >= 0 && oldWIdx > oldXIdx, 'Must set previous thumb position/width before reflow')
+      assert.ok(reflowIdx > oldWIdx && rafIdx > reflowIdx, 'Must force synchronous offsetWidth reflow before scheduling rAF')
+
+      // Executing rAF clears inline transition and slides to new tab rect
+      while (rafQueue.length > 0) rafQueue.shift()!()
+      assert.equal(thumbStyle.transition, '')
+      assert.equal(thumbStyle.transform, 'translateX(118px)')
+      assert.equal(thumbStyle.width, '96px')
     } finally {
       for (const fn of winListeners.get('pagehide') ?? []) fn({})
       ;(globalThis as Record<string, unknown>).window = prevWindow
