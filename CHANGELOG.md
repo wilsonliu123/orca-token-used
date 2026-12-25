@@ -2,6 +2,19 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.4.3] - 2026-12-25
+
+### Added
+
+- **Local-timezone Christmas Winter Grand Prix micro-elements (auto-expiring Dec 26 00:00)**: Added restrained seasonal micro-elements active strictly during local `12/24 00:00:00.000`–`12/25 23:59:59.999` via `data-tp-festive="1"` with a single local-midnight `setTimeout` + `visibilitychange` sync that cleanly removes all festive visuals at local `12/26 00:00:00` without reloading Orca, adding theme-menu clutter, touching `[data-glass-nav]`, or requesting extra permissions:
+  - **Live Race Winter GP**: Swaps the leader's `.tp-race-crown` to an `11×10px` warm-gold reindeer-antler crown silhouette, adds a wind-swept mini Santa hat on active non-leader main F1 cars (`renderF1CarSvg`, keeping subagent wingmen and `blocked` cars fail-clean), appends an `8.5×8.5px` hexagonal ice crystal beside `.tp-race-ruler-finish`, and upgrades transient finish-flash sparks into 3 `7×7px` ice-crystal star particles (auto-disabled under `prefers-reduced-motion` and Low-Vision 3A).
+  - **Brand emblem micro-star & 5-theme palette matrix**: Adds a `7×7px` 4-point gold star at the top-right of `.tp-brand-emblem` (leaving Quotas, Stats, and Sessions cards free of red/green interference) with dedicated palettes across Orca Dark/Light, Liquid Glass Light/Dark, Terminal (neon-green hollow wireframe hat), and Low-Vision 3A (zero-red black/white/ice-cyan high contrast), with zero new `backdrop-filter` layers or blur filters.
+- **Test coverage**: Added `src/christmas-festive.test.ts` covering local-timezone boundary dates, single-shot midnight expiry and `visibilitychange`/`pagehide` cleanup, car role/blocked/wingman gating, finish crystal sparks, and 5-theme tokens.
+
+### Notes
+
+- **Rollback note**: No manifest capabilities (still 6), settings, or storage schemas changed in `v0.4.3`; rolling back is a clean `git revert`.
+
 ## [0.4.2] - 2026-12-25
 
 ### Fixed

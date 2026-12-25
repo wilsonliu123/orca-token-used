@@ -190,7 +190,16 @@ const RACE_CROWN_ICON_SVG =
   '<svg class="tp-race-chrome-ico tp-race-crown-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 11.5L3.8 5l3 2.6L8 4l1.2 3.6 3-2.6 1.3 6.5H2.5z"/><path d="M3 13.5h10"/></svg>'
 
 const RACE_RUNNER_CROWN_SVG =
-  '<svg class="tp-race-crown-svg" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2.2 11.6L3.4 5l3.1 2.7L8 3.8l1.5 3.9L12.6 5l1.2 6.6H2.2zM2.8 13h10.4a.7.7 0 0 1 0 1.4H2.8a.7.7 0 0 1 0-1.4z"/></svg>'
+  '<svg class="tp-race-crown-svg tp-race-crown-default" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2.2 11.6L3.4 5l3.1 2.7L8 3.8l1.5 3.9L12.6 5l1.2 6.6H2.2zM2.8 13h10.4a.7.7 0 0 1 0 1.4H2.8a.7.7 0 0 1 0-1.4z"/></svg>'
+
+const RACE_RUNNER_CROWN_FESTIVE_SVG =
+  '<svg class="tp-race-crown-svg tp-race-crown-festive" viewBox="0 0 16 14" fill="var(--tp-festive-gold, var(--tp-race-crown, #fde68a))" aria-hidden="true"><path d="M2.5 1.1c.4-.2.8.1.9.5.1.8.4 1.5.9 2.1l1.1-.8c.3-.2.7-.1.9.2.2.3.1.7-.2.9l-1 .7c.5.7 1.1 1.3 1.7 1.7L8 4.4l1.2 2c.6-.4 1.2-1 1.7-1.7l-1-.7c-.3-.2-.4-.6-.2-.9.2-.3.6-.4.9-.2l1.1.8c.5-.6.8-1.3.9-2.1.1-.4.5-.7.9-.5.4.1.6.5.5.9-.2 1.2-.6 2.2-1.2 3.1l1.1.2c.4.1.6.5.5.9-.1.4-.5.6-.9.5l-1.5-.3c-.5.6-1.1 1.2-1.7 1.6l.6 3.5H5.1l.6-3.5C5.1 7.6 4.5 7 4 6.4l-1.5.3c-.4.1-.8-.1-.9-.5-.1-.4.1-.8.5-.9l1.1-.2C2.6 4.2 2.2 3.2 2 2c-.1-.4.1-.8.5-.9zM4.6 12.1h6.8a.65.65 0 0 1 0 1.3H4.6a.65.65 0 0 1 0-1.3z"/></svg>'
+
+const FESTIVE_SNOWFLAKE_SVG =
+  '<svg class="tp-festive-flake-svg" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 1v10M1.7 3.5l8.6 5M10.3 3.5l-8.6 5M4.7 2.2L6 3.3l1.3-1.1M4.7 9.8L6 8.7l1.3 1.1"/></svg>'
+
+const FESTIVE_SPARK_CRYSTAL_SVG =
+  '<svg class="tp-festive-spark-svg" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" aria-hidden="true"><path d="M6 1.2v9.6M1.8 3.6l8.4 4.8M10.2 3.6L1.8 8.4"/><circle cx="6" cy="6" r="1.1" fill="currentColor" stroke="none"/></svg>'
 
 const RACE_THINKING_ICON_SVG =
   '<svg class="tp-race-chrome-ico tp-race-think-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.2" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="11.8" cy="8" r="1.2" fill="currentColor" stroke="none"/></svg>'
@@ -381,19 +390,30 @@ export function assignSessionMascots(sessionKeys: string[]): Map<string, Session
 export function renderF1CarSvg(
   mascot: SessionMascot,
   className = 'tp-race-mascot',
-  options?: { agent?: AgentKind; small?: boolean; slot?: number; isOverflow?: boolean }
+  options?: {
+    agent?: AgentKind
+    small?: boolean
+    slot?: number
+    isOverflow?: boolean
+    festiveHat?: boolean
+  }
 ): string {
   const slot = options?.slot ?? mascot.slot ?? mascot.palette.slotIndex
   const isOverflow = options?.isOverflow ?? isOverflowSlot(slot)
   const body = mascot.palette.main
   const isSmall = Boolean(options?.small)
+  const showFestiveHat = !isSmall && options?.festiveHat !== false
 
   const cockpitOrStripes =
     isOverflow && !isSmall
       ? '<path class="tp-f1-overflow-stripes" d="M12 5 L16 13 M17 5 L21 13" stroke="var(--tp-car-cockpit, #0b0f17)" stroke-width="1.6"/>'
       : '<rect x="13.5" y="6.6" width="7.2" height="4.8" rx="2" fill="var(--tp-car-cockpit, #0b0f17)"/>'
 
-  return `<svg class="${escapeRaceHtml(className)} tp-f1-car-svg" viewBox="0 0 36 18" fill="none" aria-hidden="true"><line class="tp-f1-axle" x1="9.2" y1="3.6" x2="9.2" y2="14.4" stroke="var(--tp-car-axle, #94a3b8)" stroke-width="1.3"/><line class="tp-f1-axle" x1="25.2" y1="3.8" x2="25.2" y2="14.2" stroke="var(--tp-car-axle, #94a3b8)" stroke-width="1.2"/><rect class="tp-f1-wing" x="1.2" y="3.2" width="3" height="11.6" rx="0.9" fill="var(--tp-car-wing-fill, #3b4b63)" stroke="var(--tp-car-wing-stroke, #cbd5e1)" stroke-width="0.75"/><rect class="tp-f1-wing" x="31.4" y="3.8" width="2.8" height="10.4" rx="0.9" fill="var(--tp-car-wing-fill, #3b4b63)" stroke="var(--tp-car-wing-stroke, #cbd5e1)" stroke-width="0.75"/><rect class="tp-f1-tire" x="5.4" y="0.7" width="7.4" height="3.5" rx="1.3" fill="var(--tp-car-tire-fill, #273449)" stroke="var(--tp-car-tire-stroke, #475569)" stroke-width="var(--tp-car-tire-sw, 0.95)"/><line class="tp-f1-tire-hl" x1="7.2" y1="2.45" x2="11.0" y2="2.45" stroke="var(--tp-car-tire-hl, #e2e8f0)" stroke-width="0.75" stroke-linecap="round"/><rect class="tp-f1-tire" x="5.4" y="13.8" width="7.4" height="3.5" rx="1.3" fill="var(--tp-car-tire-fill, #273449)" stroke="var(--tp-car-tire-stroke, #475569)" stroke-width="var(--tp-car-tire-sw, 0.95)"/><line class="tp-f1-tire-hl" x1="7.2" y1="15.55" x2="11.0" y2="15.55" stroke="var(--tp-car-tire-hl, #e2e8f0)" stroke-width="0.75" stroke-linecap="round"/><rect class="tp-f1-tire" x="21.8" y="1.1" width="6.6" height="3.2" rx="1.2" fill="var(--tp-car-tire-fill, #273449)" stroke="var(--tp-car-tire-stroke, #475569)" stroke-width="var(--tp-car-tire-sw, 0.95)"/><line class="tp-f1-tire-hl" x1="23.4" y1="2.7" x2="26.8" y2="2.7" stroke="var(--tp-car-tire-hl, #e2e8f0)" stroke-width="0.75" stroke-linecap="round"/><rect class="tp-f1-tire" x="21.8" y="13.7" width="6.6" height="3.2" rx="1.2" fill="var(--tp-car-tire-fill, #273449)" stroke="var(--tp-car-tire-stroke, #475569)" stroke-width="var(--tp-car-tire-sw, 0.95)"/><line class="tp-f1-tire-hl" x1="23.4" y1="15.3" x2="26.8" y2="15.3" stroke="var(--tp-car-tire-hl, #e2e8f0)" stroke-width="0.75" stroke-linecap="round"/><path class="tp-f1-chassis" d="M4.2 5.3 L13.5 4.7 L23.5 5.7 L31.6 7.8 L31.6 10.2 L23.5 12.3 L13.5 13.3 L4.2 12.7 Z" fill="${body}" stroke="var(--tp-car-body-stroke, rgba(255, 255, 255, 0.35))" stroke-width="0.8"/>${cockpitOrStripes}<circle cx="17.8" cy="9" r="1.5" fill="var(--tp-car-helmet, #f8fafc)"/></svg>`
+  const festiveHatSvg = showFestiveHat
+    ? '<g class="tp-f1-festive-hat" aria-hidden="true"><path class="tp-f1-festive-hat-body" d="M18.3 7.3C18.1 4.4 16.2 3.1 13.1 4.9C14.5 5.3 15.2 6.2 15.4 7.3Z" fill="var(--tp-festive-hat, #e05245)" stroke="var(--tp-festive-outline, #141923)" stroke-width="0.8" stroke-linejoin="round" paint-order="stroke fill"/><rect class="tp-f1-festive-hat-trim" x="15.2" y="6.85" width="3.2" height="1.1" rx="0.55" fill="var(--tp-festive-trim, #f8fafc)" stroke="var(--tp-festive-outline, #141923)" stroke-width="0.8" paint-order="stroke fill"/><circle class="tp-f1-festive-hat-pom" cx="12.92" cy="5.05" r="0.72" fill="var(--tp-festive-trim, #f8fafc)" stroke="var(--tp-festive-outline, #141923)" stroke-width="0.8" paint-order="stroke fill"/></g>'
+    : ''
+
+  return `<svg class="${escapeRaceHtml(className)} tp-f1-car-svg" viewBox="0 0 36 18" fill="none" aria-hidden="true"><line class="tp-f1-axle" x1="9.2" y1="3.6" x2="9.2" y2="14.4" stroke="var(--tp-car-axle, #94a3b8)" stroke-width="1.3"/><line class="tp-f1-axle" x1="25.2" y1="3.8" x2="25.2" y2="14.2" stroke="var(--tp-car-axle, #94a3b8)" stroke-width="1.2"/><rect class="tp-f1-wing" x="1.2" y="3.2" width="3" height="11.6" rx="0.9" fill="var(--tp-car-wing-fill, #3b4b63)" stroke="var(--tp-car-wing-stroke, #cbd5e1)" stroke-width="0.75"/><rect class="tp-f1-wing" x="31.4" y="3.8" width="2.8" height="10.4" rx="0.9" fill="var(--tp-car-wing-fill, #3b4b63)" stroke="var(--tp-car-wing-stroke, #cbd5e1)" stroke-width="0.75"/><rect class="tp-f1-tire" x="5.4" y="0.7" width="7.4" height="3.5" rx="1.3" fill="var(--tp-car-tire-fill, #273449)" stroke="var(--tp-car-tire-stroke, #475569)" stroke-width="var(--tp-car-tire-sw, 0.95)"/><line class="tp-f1-tire-hl" x1="7.2" y1="2.45" x2="11.0" y2="2.45" stroke="var(--tp-car-tire-hl, #e2e8f0)" stroke-width="0.75" stroke-linecap="round"/><rect class="tp-f1-tire" x="5.4" y="13.8" width="7.4" height="3.5" rx="1.3" fill="var(--tp-car-tire-fill, #273449)" stroke="var(--tp-car-tire-stroke, #475569)" stroke-width="var(--tp-car-tire-sw, 0.95)"/><line class="tp-f1-tire-hl" x1="7.2" y1="15.55" x2="11.0" y2="15.55" stroke="var(--tp-car-tire-hl, #e2e8f0)" stroke-width="0.75" stroke-linecap="round"/><rect class="tp-f1-tire" x="21.8" y="1.1" width="6.6" height="3.2" rx="1.2" fill="var(--tp-car-tire-fill, #273449)" stroke="var(--tp-car-tire-stroke, #475569)" stroke-width="var(--tp-car-tire-sw, 0.95)"/><line class="tp-f1-tire-hl" x1="23.4" y1="2.7" x2="26.8" y2="2.7" stroke="var(--tp-car-tire-hl, #e2e8f0)" stroke-width="0.75" stroke-linecap="round"/><rect class="tp-f1-tire" x="21.8" y="13.7" width="6.6" height="3.2" rx="1.2" fill="var(--tp-car-tire-fill, #273449)" stroke="var(--tp-car-tire-stroke, #475569)" stroke-width="var(--tp-car-tire-sw, 0.95)"/><line class="tp-f1-tire-hl" x1="23.4" y1="15.3" x2="26.8" y2="15.3" stroke="var(--tp-car-tire-hl, #e2e8f0)" stroke-width="0.75" stroke-linecap="round"/><path class="tp-f1-chassis" d="M4.2 5.3 L13.5 4.7 L23.5 5.7 L31.6 7.8 L31.6 10.2 L23.5 12.3 L13.5 13.3 L4.2 12.7 Z" fill="${body}" stroke="var(--tp-car-body-stroke, rgba(255, 255, 255, 0.35))" stroke-width="0.8"/>${cockpitOrStripes}<circle cx="17.8" cy="9" r="1.5" fill="var(--tp-car-helmet, #f8fafc)"/>${festiveHatSvg}</svg>`
 }
 
 export function renderMascotSvg(
@@ -1147,8 +1167,8 @@ export function renderSessionRaceTrackHtml(
             : renderCarBadgeHtml({ slot: item.slot, variant: 'track', state: 'working', msg })
         const sparksHtml = state.showSparks
           ? SPARK_VECTORS.map(
-              (v) =>
-                `<span class="tp-race-spark" style="top:${laneCenterY}px;--dx:${v.dx};--dy:${v.dy}" aria-hidden="true"></span>`
+              (v, idx) =>
+                `<span class="tp-race-spark" data-spark-idx="${idx}" style="top:${laneCenterY}px;--dx:${v.dx};--dy:${v.dy}" aria-hidden="true">${idx < 3 ? FESTIVE_SPARK_CRYSTAL_SVG : ''}</span>`
             ).join('')
           : ''
 
@@ -1275,8 +1295,8 @@ export function renderSessionRaceTrackHtml(
           ${wakeHtml}
           ${wingmenHtml}
           <span class="tp-race-train-lead${flipBadge ? ' tp-race-train-lead-flip' : ''}">
-            ${isLeader ? `<span class="tp-race-crown" aria-hidden="true">${RACE_RUNNER_CROWN_SVG}</span>` : ''}
-            ${renderF1CarSvg(leadMascot, sq.isOrphan ? 'tp-race-mascot tp-race-mascot-orphan' : 'tp-race-mascot', { agent: sq.lead.agent, slot: item.slot })}
+            ${isLeader && visualState !== 'blocked' ? `<span class="tp-race-crown" aria-hidden="true">${RACE_RUNNER_CROWN_SVG}${RACE_RUNNER_CROWN_FESTIVE_SVG}</span>` : ''}
+            ${renderF1CarSvg(leadMascot, sq.isOrphan ? 'tp-race-mascot tp-race-mascot-orphan' : 'tp-race-mascot', { agent: sq.lead.agent, slot: item.slot, festiveHat: !isLeader && visualState !== 'blocked' })}
             ${badgeHtml}
           </span>
         </div>
@@ -1344,7 +1364,7 @@ export function renderSessionRaceTrackHtml(
         <span>25%</span>
         <span>50%</span>
         <span>75%</span>
-        <span class="tp-race-ruler-finish">${escapeRaceHtml(msg.raceRulerFinish)} ${RACE_FLAG_ICON_SVG}</span>
+        <span class="tp-race-ruler-finish">${escapeRaceHtml(msg.raceRulerFinish)} ${RACE_FLAG_ICON_SVG}<span class="tp-festive-finish-flake" aria-hidden="true">${FESTIVE_SNOWFLAKE_SVG}</span></span>
       </div>
     </div>
   `
