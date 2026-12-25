@@ -160,9 +160,60 @@ export function shouldReducePanelMotion(theme: PanelTheme, mediaMatches = false)
   return theme === 'aaa' || mediaMatches
 }
 
-// Apply persisted theme synchronously on module load before first render (CSP-safe, zero FOUC)
+/**
+ * Returns true during the local-timezone Christmas window:
+ * Dec 24 00:00:00.000 through Dec 25 23:59:59.999 every year.
+ * Pure local clock evaluation — zero network requests or extra permissions.
+ */
+export function isChristmasFestivePeriod(now: Date = new Date()): boolean {
+  if (!(now instanceof Date) || Number.isNaN(now.getTime())) return false
+  return now.getMonth() === 11 && (now.getDate() === 24 || now.getDate() === 25)
+}
+
+/**
+ * Returns milliseconds remaining until local Dec 26 00:00:00.000 while inside
+ * the festive window, or null when outside the window.
+ */
+export function msUntilChristmasFestiveEnd(now: Date = new Date()): number | null {
+  if (!isChristmasFestivePeriod(now)) return null
+  const endMs = new Date(now.getFullYear(), 11, 26, 0, 0, 0, 0).getTime()
+  return Math.max(0, endMs - now.getTime())
+}
+
+/**
+ * Syncs the `data-tp-festive="1"` attribute on `document.documentElement`
+ * (and removes it completely outside Dec 24-25 local time).
+ */
+export function applyFestiveStateToDocument(now: Date = new Date()): boolean {
+  const active = isChristmasFestivePeriod(now)
+  if (typeof document === 'undefined' || !document.documentElement) return active
+  const rootEl = document.documentElement as HTMLElement & {
+    dataset?: DOMStringMap
+    setAttribute?: (name: string, value: string) => void
+    removeAttribute?: (name: string) => void
+  }
+  if (active) {
+    if (typeof rootEl.setAttribute === 'function') {
+      rootEl.setAttribute('data-tp-festive', '1')
+    }
+    if (rootEl.dataset && rootEl.dataset.tpFestive !== '1') {
+      rootEl.dataset.tpFestive = '1'
+    }
+  } else {
+    if (typeof rootEl.removeAttribute === 'function') {
+      rootEl.removeAttribute('data-tp-festive')
+    }
+    if (rootEl.dataset && 'tpFestive' in rootEl.dataset) {
+      delete rootEl.dataset.tpFestive
+    }
+  }
+  return active
+}
+
+// Apply persisted theme and local festive state synchronously on module load before first render (CSP-safe, zero FOUC)
 if (typeof document !== 'undefined') {
   applyPanelThemeToDocument(readStoredPanelTheme())
+  applyFestiveStateToDocument()
 }
 
 export const AGENT_COLORS: Record<AgentKind, string> = {
@@ -198,6 +249,9 @@ export const TAB_ICONS_SVG: Record<ViewTab, string> = {
 
 /** Dynamic multi-wave + energy spark emblem for header branding */
 const BRAND_EMBLEM_SVG = `<svg viewBox="0 0 24 24" fill="none"><path class="tp-wave-path" d="M2 14.5C4.5 14.5 5.2 7.5 7.8 7.5C10.4 7.5 11.2 17.5 13.8 17.5C16.4 17.5 17.2 9.5 19.6 9.5C21 9.5 21.5 12 22 12" stroke="var(--tp-accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M13.2 2.8L9.6 9.4H13.4L11.2 15.6L16.4 8.2H12.6L13.2 2.8Z" fill="var(--tp-cost)" fill-opacity="0.95"/></svg>`
+
+/** Seasonal 4-point gold ice star perched at top-right of brand emblem (hidden outside Dec 24-25) */
+const FESTIVE_BRAND_STAR_SVG = `<svg class="tp-festive-brand-star" viewBox="0 0 10 10" fill="var(--tp-festive-gold, #fde68a)" aria-hidden="true"><path d="M5 0.4L6.1 3.9L9.6 5L6.1 6.1L5 9.6L3.9 6.1L0.4 5L3.9 3.9Z"/></svg>`
 
 const THEME_TRIGGER_ICONS_SVG: Record<PanelTheme, string> = {
   orca: `<svg class="tp-theme-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor" stroke="none"/></svg>`,
@@ -3065,7 +3119,7 @@ function renderDashboardShellFromParts(
   return `
     <header class="tp-header">
       <div class="tp-title-wrap">
-        <span class="tp-brand-emblem ${anyWorking ? 'tp-brand-live' : ''}" aria-hidden="true">${BRAND_EMBLEM_SVG}</span>
+        <span class="tp-brand-emblem ${anyWorking ? 'tp-brand-live' : ''}" aria-hidden="true">${BRAND_EMBLEM_SVG}${FESTIVE_BRAND_STAR_SVG}</span>
         <h1 class="tp-title">${escapeHtml(msg.appTitle)}</h1>
       </div>
       <div class="tp-header-actions">
@@ -3425,17 +3479,49 @@ export function computePanelRenderSignature(input: PanelRenderSignatureInput): s
 
 let activeDocumentKeydownHandler: ((ev: KeyboardEvent) => void) | null = null
 let activeDocumentClickHandler: ((ev: MouseEvent) => void) | null = null
+let activeDocumentVisibilityHandler: (() => void) | null = null
 let activeWindowBlurHandler: (() => void) | null = null
 let activeWindowResizeHandler: (() => void) | null = null
 
-export function initBrowserPanel(): void {
+export function initBrowserPanel(options?: { now?: () => Date }): void {
   if (typeof document === 'undefined' || typeof window === 'undefined') return
   const appRoot = document.getElementById('app')
   if (!appRoot) return
 
+  const getNow = options?.now ?? (() => new Date())
+  let festiveExpiryTimer: ReturnType<typeof setTimeout> | null = null
+
+  function stopFestiveExpiryTimer(): void {
+    if (festiveExpiryTimer !== null) {
+      clearTimeout(festiveExpiryTimer)
+      festiveExpiryTimer = null
+    }
+  }
+
+  function syncFestiveState(): boolean {
+    stopFestiveExpiryTimer()
+    const now = getNow()
+    const active = applyFestiveStateToDocument(now)
+    if (active) {
+      const remainingMs = msUntilChristmasFestiveEnd(now)
+      if (remainingMs !== null) {
+        const timer = setTimeout(() => {
+          festiveExpiryTimer = null
+          syncFestiveState()
+        }, Math.max(1, remainingMs))
+        if (timer && typeof (timer as { unref?: () => void }).unref === 'function') {
+          ;(timer as { unref: () => void }).unref()
+        }
+        festiveExpiryTimer = timer
+      }
+    }
+    return active
+  }
+
   let currentTheme: PanelTheme = readStoredPanelTheme()
   let themeMenuOpen = false
   applyPanelThemeToDocument(currentTheme)
+  syncFestiveState()
 
   let currentTab: ViewTab = 'live'
   let lastPeriodTab: 'day' | 'week' | 'month' = 'day'
@@ -5410,7 +5496,8 @@ export function initBrowserPanel(): void {
     }
   })
 
-  document.addEventListener('visibilitychange', () => {
+  const handleDocumentVisibilityChange = (): void => {
+    syncFestiveState()
     syncLiveStreamEngines()
     syncBgElapsedTimer()
     if (document.hidden) {
@@ -5424,7 +5511,12 @@ export function initBrowserPanel(): void {
       }
       renderApp()
     }
-  })
+  }
+  if (activeDocumentVisibilityHandler && typeof document.removeEventListener === 'function') {
+    document.removeEventListener('visibilitychange', activeDocumentVisibilityHandler)
+  }
+  activeDocumentVisibilityHandler = handleDocumentVisibilityChange
+  document.addEventListener('visibilitychange', handleDocumentVisibilityChange)
 
   appRoot.addEventListener('pointermove', (ev) => {
     if (!isLiquidGlassTheme(currentTheme) || prefersReducedMotion()) return
@@ -5463,6 +5555,7 @@ export function initBrowserPanel(): void {
   }
 
   window.addEventListener('pagehide', () => {
+    stopFestiveExpiryTimer()
     stopFinishAnimTimer()
     stopStatusAnnounceTimer()
     cancelGlassFrameCallbacks()
@@ -5484,6 +5577,12 @@ export function initBrowserPanel(): void {
         document.removeEventListener('click', handleDocumentClick)
       }
       activeDocumentClickHandler = null
+    }
+    if (activeDocumentVisibilityHandler === handleDocumentVisibilityChange) {
+      if (typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', handleDocumentVisibilityChange)
+      }
+      activeDocumentVisibilityHandler = null
     }
     if (activeWindowBlurHandler === handleWindowBlur) {
       if (typeof window.removeEventListener === 'function') {
