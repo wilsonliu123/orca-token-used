@@ -2,6 +2,17 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.4.1] - 2026-12-25
+
+### Fixed
+
+- **Windows `bun-aot` runtime Orca CLI resolution (`ENOENT`)**: Updated `resolveOrcaExecutable` in `src/orca-cli.ts` so Windows trusted workers running under Orca's `resources\runtime\bun-aot\orca-runtime.exe` resolve directly to `resources\bin\orca.exe` instead of an invalid nested `resources\runtime\bun-aot\resources\bin\orca.exe` path, restoring quota sync (`orca account list --json`), Orcabot badge attribution (`orca worktree ps`), and terminal tab title sync (#56, #57).
+- **`ORCA_CLI_COMMAND` default & cross-platform `ENOENT` fallback**: Added default `ORCA_CLI_COMMAND` support (with explicit `ORCA_BIN` taking precedence) and existence-checked `ENOENT` fallback probing in `runOrcaJson` across Windows, macOS, and Linux (guarding against forbidden Linux system paths), plus unit test coverage in `src/orca-cli.test.ts` (bringing the suite to 234 tests) (#57).
+
+### Notes
+
+- **Rollback note**: No manifest capabilities (still 6), settings, or storage schemas changed in `v0.4.1`; rolling back is a clean `git revert`.
+
 ## [0.4.0] - 2026-12-22
 
 ### Added

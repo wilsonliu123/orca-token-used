@@ -87,9 +87,12 @@ variables are available to the plugin worker.
 To read quota windows and pool usage, Token Pulse also runs
 `orca account list --json` with a five-minute cache (plus up to three bounded
 warm-up retries at 12s, 18s, and 25s right after Orca starts when a provider's
-initial quota snapshot is still warming up). On Windows, it uses Orca's
-bundled CLI unless `ORCA_BIN` is set. If the worker has neither `APPDATA` nor
-`ORCA_USER_DATA_PATH`, the CLI uses the user's default roaming app data folder.
+initial quota snapshot is still warming up). It honors `ORCA_BIN` (and defaults
+to `ORCA_CLI_COMMAND` when provided), resolves Orca's bundled
+`resources\bin\orca.exe` across both desktop and `bun-aot` runtimes on Windows,
+and falls back to existence-checked bundled CLI paths on `ENOENT` across
+platforms. If the worker has neither `APPDATA` nor `ORCA_USER_DATA_PATH` on
+Windows, the CLI uses the user's default roaming app data folder.
 
 The settings files are parsed only for model and account-home metadata. Token Pulse uses local paths and `orca account list --json` output internally to display quotas and match sessions, and does not modify accounts or transmit credentials, emails, prompts, responses, transcript contents, or local paths.
 
