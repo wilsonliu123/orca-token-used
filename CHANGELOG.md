@@ -2,6 +2,17 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.4.2] - 2026-12-25
+
+### Fixed
+
+- **Persistent header & 4-tab navigation shell across background refreshes**: Refactored panel rendering in `src/panel/app.ts` (`renderDashboardShellParts` / `renderDashboardShellFromParts`) so the mounted header, theme switcher, 4-tab `.tp-nav` bar, `main.tp-main`, and `.tp-footer-slot` remain persistent across `dashboard.updated` polls instead of rebuilding `appRoot.innerHTML`, patching only changed regions in place and eliminating top tab bar flicker and pointer glint resets across all tabs (#59).
+- **Liquid Glass sliding thumb & CSS anti-flicker polish**: Updated `syncLiquidGlassNavThumb` in `src/panel/app.ts` to disable thumb transitions before committing `data-thumb-ready="1"` (and cleanly reset thumb styles when leaving Liquid Glass themes), scoped `.tp-nav-btn.active` transitions in `src/panel/styles.css` to `color` only to remove the `140ms` background fallback flash, and added regression coverage in `src/tab-flicker-regression.test.ts` (bringing the suite to 238 tests across 16 test files) (#59).
+
+### Notes
+
+- **Rollback note**: No manifest capabilities (still 6), settings, or storage schemas changed in `v0.4.2`; rolling back is a clean `git revert`.
+
 ## [0.4.1] - 2026-12-25
 
 ### Fixed
