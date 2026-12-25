@@ -4429,6 +4429,14 @@ html.light:not([data-tp-theme]) .tp-provider-logo-google {
   font-size: 12px;
 }
 
+.tp-footer-slot {
+  flex: 0 0 auto;
+}
+
+.tp-footer-slot:empty {
+  display: none;
+}
+
 .tp-footer {
   margin-top: auto;
   padding: 6px 14px;
@@ -4788,6 +4796,7 @@ html[data-tp-theme="glass-dark"] .tp-nav-btn {
   z-index: 1;
   height: 30px;
   border-radius: 999px;
+  transition: color 0.14s ease, background 0.14s ease;
 }
 
 html[data-tp-theme="glass-light"] .tp-nav-btn {
@@ -4804,6 +4813,11 @@ html[data-tp-theme="glass-light"] .tp-nav-btn:hover {
 
 html[data-tp-theme="glass-dark"] .tp-nav-btn:hover {
   background: rgba(255, 255, 255, 0.08);
+}
+
+html[data-tp-theme="glass-light"] .tp-nav-btn.active,
+html[data-tp-theme="glass-dark"] .tp-nav-btn.active {
+  transition: color 0.14s ease;
 }
 
 html[data-tp-theme="glass-light"] .tp-nav-btn.active {

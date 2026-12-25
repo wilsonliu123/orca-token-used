@@ -2750,7 +2750,7 @@ export function renderQuotasView(
   `
 }
 
-function renderThemeSwitcherHtml(
+function renderThemeSwitcherInnerHtml(
   theme: PanelTheme,
   themeMenuOpen: boolean,
   msg: UiMessages
@@ -2794,7 +2794,6 @@ function renderThemeSwitcherHtml(
     : ''
 
   return `
-    <div class="tp-theme-menu-wrap" data-theme-menu-wrap="1">
       <button
         type="button"
         id="btn-theme-menu"
@@ -2810,11 +2809,36 @@ function renderThemeSwitcherHtml(
         ${THEME_CARET_SVG}
       </button>
       ${menuHtml}
+  `
+}
+
+function renderThemeSwitcherHtml(
+  theme: PanelTheme,
+  themeMenuOpen: boolean,
+  msg: UiMessages
+): string {
+  return `
+    <div class="tp-theme-menu-wrap" data-theme-menu-wrap="1">
+      ${renderThemeSwitcherInnerHtml(theme, themeMenuOpen, msg)}
     </div>
   `
 }
 
-export function renderDashboardShellHtml(params: {
+interface PrimaryNavEntry {
+  targetTab: ViewTab
+  isActive: boolean
+  icon: string
+  shortLabel: string
+  fullLabel: string
+}
+
+function renderPrimaryNavButtonInnerHtml(entry: PrimaryNavEntry): string {
+  return entry.isActive
+    ? `${entry.icon}<span class="tp-nav-label">${escapeHtml(entry.shortLabel)}</span>`
+    : entry.icon
+}
+
+interface DashboardShellParams {
   snap: DashboardSnapshot | null
   tab: ViewTab
   scope: ScopeMode
@@ -2839,7 +2863,20 @@ export function renderDashboardShellHtml(params: {
   collapsedGroups?: CollapsedGroups
   statusAnnouncement?: string
   nowMs?: number
-}): string {
+}
+
+interface DashboardShellParts {
+  msg: UiMessages
+  normalizedTheme: PanelTheme
+  themeMenuOpen: boolean
+  isRefreshing: boolean
+  anyWorking: boolean
+  primaryNavEntries: PrimaryNavEntry[]
+  mainBodyHtml: string
+  pricingFooterHtml: string
+}
+
+function renderDashboardShellParts(params: DashboardShellParams): DashboardShellParts {
   const {
     snap,
     tab,
@@ -2862,20 +2899,14 @@ export function renderDashboardShellHtml(params: {
     isRefreshingQuotas = false,
     isSyncingPricing = false,
     quotasError = null,
-    collapsedGroups = {},
-    statusAnnouncement = ''
+    collapsedGroups = {}
   } = params
   const nowMs = params.nowMs ?? Date.now()
   const msg = getMessages(locale)
+  const normalizedTheme = normalizePanelTheme(theme)
 
   // 4 primary navigation tabs: Live · Sessions · Stats (Day/Week/Month) · Quotas
-  const primaryNavEntries: Array<{
-    targetTab: ViewTab
-    isActive: boolean
-    icon: string
-    shortLabel: string
-    fullLabel: string
-  }> = [
+  const primaryNavEntries: PrimaryNavEntry[] = [
     {
       targetTab: 'live',
       isActive: tab === 'live',
@@ -2906,16 +2937,6 @@ export function renderDashboardShellHtml(params: {
     }
   ]
 
-  const navButtonsHtml = primaryNavEntries
-    .map((entry) => {
-      const btnCls = entry.isActive ? 'tp-nav-btn active' : 'tp-nav-btn'
-      const innerHtml = entry.isActive
-        ? `${entry.icon}<span class="tp-nav-label">${escapeHtml(entry.shortLabel)}</span>`
-        : entry.icon
-      return `<button type="button" role="tab" aria-selected="${entry.isActive ? 'true' : 'false'}" tabindex="${entry.isActive ? '0' : '-1'}" data-nav-tab="1" class="${btnCls}" data-tab="${entry.targetTab}" title="${escapeHtml(entry.fullLabel)}" aria-label="${escapeHtml(entry.fullLabel)}">${innerHtml}</button>`
-    })
-    .join('')
-
   const resolvedExpandedAgent: LiveAgentCard | null =
     tab === 'live' && selectedLiveAgentKey
       ? (liveDetailAgent &&
@@ -2944,7 +2965,7 @@ export function renderDashboardShellHtml(params: {
           pinnedTipSessionKey,
           finishingEntries,
           slotBySessionKey,
-          normalizePanelTheme(theme) === 'aaa'
+          normalizedTheme === 'aaa'
         )
       }
     } else if (tab === 'sessions') {
@@ -3006,6 +3027,40 @@ export function renderDashboardShellHtml(params: {
   }
 
   const anyWorking = Boolean(snap?.live.agents.some((a) => a.state === 'working'))
+  return {
+    msg,
+    normalizedTheme,
+    themeMenuOpen: Boolean(themeMenuOpen),
+    isRefreshing: Boolean(isRefreshing),
+    anyWorking,
+    primaryNavEntries,
+    mainBodyHtml,
+    pricingFooterHtml
+  }
+}
+
+function renderDashboardShellFromParts(
+  parts: DashboardShellParts,
+  statusAnnouncement = ''
+): string {
+  const {
+    msg,
+    normalizedTheme,
+    themeMenuOpen,
+    isRefreshing,
+    anyWorking,
+    primaryNavEntries,
+    mainBodyHtml,
+    pricingFooterHtml
+  } = parts
+
+  const navButtonsHtml = primaryNavEntries
+    .map((entry) => {
+      const btnCls = entry.isActive ? 'tp-nav-btn active' : 'tp-nav-btn'
+      const innerHtml = renderPrimaryNavButtonInnerHtml(entry)
+      return `<button type="button" role="tab" aria-selected="${entry.isActive ? 'true' : 'false'}" tabindex="${entry.isActive ? '0' : '-1'}" data-nav-tab="1" class="${btnCls}" data-tab="${entry.targetTab}" title="${escapeHtml(entry.fullLabel)}" aria-label="${escapeHtml(entry.fullLabel)}">${innerHtml}</button>`
+    })
+    .join('')
 
   return `
     <header class="tp-header">
@@ -3014,7 +3069,7 @@ export function renderDashboardShellHtml(params: {
         <h1 class="tp-title">${escapeHtml(msg.appTitle)}</h1>
       </div>
       <div class="tp-header-actions">
-        ${renderThemeSwitcherHtml(normalizePanelTheme(theme), Boolean(themeMenuOpen), msg)}
+        ${renderThemeSwitcherHtml(normalizedTheme, themeMenuOpen, msg)}
         <button
           type="button"
           id="btn-refresh"
@@ -3039,9 +3094,16 @@ export function renderDashboardShellHtml(params: {
       ${mainBodyHtml}
     </main>
 
-    ${pricingFooterHtml}
+    <div class="tp-footer-slot" data-tp-footer-slot="1">${pricingFooterHtml}</div>
     <div id="tp-live-status" class="tp-sr-only" role="status" aria-live="polite" aria-atomic="true">${escapeHtml(statusAnnouncement)}</div>
   `
+}
+
+export function renderDashboardShellHtml(params: DashboardShellParams): string {
+  return renderDashboardShellFromParts(
+    renderDashboardShellParts(params),
+    params.statusAnnouncement ?? ''
+  )
 }
 
 export type HoverSpotlight =
@@ -3456,6 +3518,11 @@ export function initBrowserPanel(): void {
   let isSyncingPricing = false
   let quotasError: string | null = null
   let lastRenderSignature: string | null = null
+  let shellMounted = false
+  let lastNavSignature: string | null = null
+  let lastThemeSwitcherSignature: string | null = null
+  let lastMainBodyHtml: string | null = null
+  let lastFooterHtml: string | null = null
   let themeRevision = 0
   let quotasRevision = 0
   let statusAnnounceTimer: ReturnType<typeof setTimeout> | null = null
@@ -4142,9 +4209,24 @@ export function initBrowserPanel(): void {
   }
 
   function syncLiquidGlassNavThumb(animateIfChanged: boolean): void {
-    if (!appRoot || !isLiquidGlassTheme(currentTheme)) return
+    if (!appRoot) return
     const nav = appRoot.querySelector<HTMLElement>('.tp-nav')
     const thumb = appRoot.querySelector<HTMLElement>('[data-tab-thumb]')
+    if (!isLiquidGlassTheme(currentTheme)) {
+      if (navThumbRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(navThumbRafId)
+        navThumbRafId = null
+      }
+      if (nav && typeof nav.removeAttribute === 'function') {
+        nav.removeAttribute('data-thumb-ready')
+      }
+      if (thumb) {
+        thumb.style.transition = ''
+        thumb.style.transform = ''
+        thumb.style.width = ''
+      }
+      return
+    }
     const activeBtn = appRoot.querySelector<HTMLElement>('.tp-nav-btn.active')
     if (!nav || !thumb || !activeBtn) return
     const nextX = activeBtn.offsetLeft
@@ -4160,15 +4242,20 @@ export function initBrowserPanel(): void {
       lastNavPrimaryKey !== primaryKey &&
       typeof requestAnimationFrame === 'function'
 
-    nav.setAttribute('data-thumb-ready', '1')
-
     if (navThumbRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(navThumbRafId)
       navThumbRafId = null
     }
 
+    // Disable thumb transitions BEFORE flipping data-thumb-ready="1" so initial opacity/position commit without flash
+    thumb.style.transition = 'none'
+    const alreadyReady =
+      typeof nav.getAttribute === 'function' && nav.getAttribute('data-thumb-ready') === '1'
+    if (!alreadyReady) {
+      nav.setAttribute('data-thumb-ready', '1')
+    }
+
     if (shouldSlide && lastNavThumbRect) {
-      thumb.style.transition = 'none'
       thumb.style.transform = `translateX(${lastNavThumbRect.x}px)`
       thumb.style.width = `${lastNavThumbRect.w}px`
       // Force synchronous style/layout commit so the browser transitions from oldX -> nextX
@@ -4180,7 +4267,6 @@ export function initBrowserPanel(): void {
         thumb.style.width = `${nextW}px`
       })
     } else {
-      thumb.style.transition = 'none'
       thumb.style.transform = `translateX(${nextX}px)`
       thumb.style.width = `${nextW}px`
     }
@@ -4323,10 +4409,11 @@ export function initBrowserPanel(): void {
     }
     lastRenderSignature = nextRenderSignature
 
+    const prevActiveElement = document.activeElement
     const prevRaceStageScrollTop =
       appRoot!.querySelector<HTMLElement>('[data-race-stage]')?.scrollTop ?? 0
 
-    appRoot!.innerHTML = renderDashboardShellHtml({
+    const parts = renderDashboardShellParts({
       snap: snapshot,
       tab: currentTab,
       scope: currentScope,
@@ -4352,19 +4439,161 @@ export function initBrowserPanel(): void {
       nowMs: renderNowMs
     })
 
-    if (prevRaceStageScrollTop > 0) {
+    const nextNavSignature = JSON.stringify([
+      currentTab,
+      lastPeriodTab,
+      locale,
+      parts.normalizedTheme
+    ])
+    const nextThemeSwitcherSignature = JSON.stringify([
+      parts.normalizedTheme,
+      parts.themeMenuOpen,
+      locale
+    ])
+
+    const headerEl = shellMounted ? appRoot!.querySelector<HTMLElement>('.tp-header') : null
+    const navWrapEl = shellMounted ? appRoot!.querySelector<HTMLElement>('[data-glass-nav]') : null
+    const navEl = shellMounted ? appRoot!.querySelector<HTMLElement>('.tp-nav') : null
+    const mainEl = shellMounted ? appRoot!.querySelector<HTMLElement>('main.tp-main') : null
+    const footerSlotEl = shellMounted
+      ? appRoot!.querySelector<HTMLElement>('[data-tp-footer-slot]')
+      : null
+    const navButtons =
+      navEl && typeof navEl.querySelectorAll === 'function'
+        ? Array.from(navEl.querySelectorAll<HTMLElement>('[data-nav-tab]'))
+        : []
+    const canPatchPersistentShell = Boolean(
+      shellMounted &&
+        headerEl &&
+        typeof headerEl.querySelector === 'function' &&
+        navWrapEl &&
+        navEl &&
+        mainEl &&
+        footerSlotEl &&
+        navButtons.length === parts.primaryNavEntries.length
+    )
+
+    let navChanged = true
+    let themeSwitcherChanged = true
+    let mainChanged = true
+
+    if (canPatchPersistentShell && headerEl && navWrapEl && navEl && mainEl && footerSlotEl) {
+      // 1. In-place header sync (never tears down header or theme switcher on data polls)
+      const emblem = headerEl.querySelector<HTMLElement>('.tp-brand-emblem')
+      if (emblem) {
+        emblem.classList.toggle('tp-brand-live', parts.anyWorking)
+      }
+      const titleEl = headerEl.querySelector<HTMLElement>('.tp-title')
+      if (titleEl && titleEl.textContent !== parts.msg.appTitle) {
+        titleEl.textContent = parts.msg.appTitle
+      }
+      const refreshBtn = headerEl.querySelector<HTMLElement>('#btn-refresh')
+      if (refreshBtn) {
+        refreshBtn.classList.toggle('tp-spinning', parts.isRefreshing)
+        if (refreshBtn.getAttribute('title') !== parts.msg.refreshTooltip) {
+          refreshBtn.setAttribute('title', parts.msg.refreshTooltip)
+        }
+        if (refreshBtn.getAttribute('aria-label') !== parts.msg.refreshTooltip) {
+          refreshBtn.setAttribute('aria-label', parts.msg.refreshTooltip)
+        }
+      }
+      themeSwitcherChanged = nextThemeSwitcherSignature !== lastThemeSwitcherSignature
+      if (themeSwitcherChanged) {
+        const themeWrap = headerEl.querySelector<HTMLElement>('[data-theme-menu-wrap]')
+        if (themeWrap) {
+          themeWrap.innerHTML = renderThemeSwitcherInnerHtml(
+            parts.normalizedTheme,
+            parts.themeMenuOpen,
+            parts.msg
+          )
+        }
+        lastThemeSwitcherSignature = nextThemeSwitcherSignature
+      }
+
+      // 2. In-place nav sync ONLY when tab / lastPeriodTab / locale / theme changed
+      navChanged = nextNavSignature !== lastNavSignature
+      if (navChanged) {
+        for (let i = 0; i < parts.primaryNavEntries.length; i++) {
+          const entry = parts.primaryNavEntries[i]
+          const btn = navButtons[i]
+          const nextCls = entry.isActive ? 'tp-nav-btn active' : 'tp-nav-btn'
+          if (btn.className !== nextCls) btn.className = nextCls
+          const nextSelected = entry.isActive ? 'true' : 'false'
+          if (btn.getAttribute('aria-selected') !== nextSelected) {
+            btn.setAttribute('aria-selected', nextSelected)
+          }
+          const nextTabIndex = entry.isActive ? '0' : '-1'
+          if (btn.getAttribute('tabindex') !== nextTabIndex) {
+            btn.setAttribute('tabindex', nextTabIndex)
+          }
+          if (btn.getAttribute('data-tab') !== entry.targetTab) {
+            btn.setAttribute('data-tab', entry.targetTab)
+          }
+          if (btn.dataset && btn.dataset.tab !== entry.targetTab) {
+            btn.dataset.tab = entry.targetTab
+          }
+          if (btn.getAttribute('title') !== entry.fullLabel) {
+            btn.setAttribute('title', entry.fullLabel)
+          }
+          if (btn.getAttribute('aria-label') !== entry.fullLabel) {
+            btn.setAttribute('aria-label', entry.fullLabel)
+          }
+          const nextInner = renderPrimaryNavButtonInnerHtml(entry)
+          if (btn.innerHTML !== nextInner) {
+            btn.innerHTML = nextInner
+          }
+        }
+        lastNavSignature = nextNavSignature
+      }
+
+      // 3. Patch main content and footer slots only when their HTML changed
+      mainChanged = parts.mainBodyHtml !== lastMainBodyHtml
+      if (mainChanged) {
+        mainEl.innerHTML = parts.mainBodyHtml
+        lastMainBodyHtml = parts.mainBodyHtml
+      }
+      if (parts.pricingFooterHtml !== lastFooterHtml) {
+        footerSlotEl.innerHTML = parts.pricingFooterHtml
+        lastFooterHtml = parts.pricingFooterHtml
+      }
+    } else {
+      appRoot!.innerHTML = renderDashboardShellFromParts(parts)
+      shellMounted = true
+      lastNavSignature = nextNavSignature
+      lastThemeSwitcherSignature = nextThemeSwitcherSignature
+      lastMainBodyHtml = parts.mainBodyHtml
+      lastFooterHtml = parts.pricingFooterHtml
+    }
+
+    if (prevRaceStageScrollTop > 0 && mainChanged) {
       const nextRaceStage = appRoot!.querySelector<HTMLElement>('[data-race-stage]')
       if (nextRaceStage) {
         nextRaceStage.scrollTop = prevRaceStageScrollTop
       }
     }
 
+    const themeWrapEl = canPatchPersistentShell
+      ? headerEl?.querySelector<HTMLElement>('[data-theme-menu-wrap]') ?? null
+      : null
+    const focusSurvivedInPersistentChrome = Boolean(
+      canPatchPersistentShell &&
+        prevActiveElement &&
+        ((navWrapEl && navWrapEl.contains(prevActiveElement)) ||
+          (headerEl &&
+            headerEl.contains(prevActiveElement) &&
+            !(themeSwitcherChanged && themeWrapEl && themeWrapEl.contains(prevActiveElement))))
+    )
+
     let restoredFocusEl: HTMLElement | null = null
-    restoringFocus = true
-    try {
-      restoredFocusEl = restoreFocusAnchor(appRoot!, focusAnchor)
-    } finally {
-      restoringFocus = false
+    if (focusSurvivedInPersistentChrome) {
+      restoredFocusEl = prevActiveElement as HTMLElement
+    } else {
+      restoringFocus = true
+      try {
+        restoredFocusEl = restoreFocusAnchor(appRoot!, focusAnchor)
+      } finally {
+        restoringFocus = false
+      }
     }
     hoveredSpotlight = reconcileSpotlightAfterRender({
       root: appRoot!,
@@ -4382,7 +4611,9 @@ export function initBrowserPanel(): void {
       renderStreamWaveFrame(0)
       syncLiveStreamEngines()
     }
-    syncLiquidGlassNavThumb(true)
+    if (navChanged) {
+      syncLiquidGlassNavThumb(true)
+    }
     applySpotlightDom()
     syncBgElapsedTimer()
   }
