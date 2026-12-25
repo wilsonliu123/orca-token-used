@@ -313,48 +313,96 @@ test('runOrcaJson falls back across win32 candidates in priority order on ENOENT
   }
 })
 
-test('runOrcaJson falls back to darwin app bundle derived from execPath on real ENOENT', async () => {
-  const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
-  const originalExecPath = Object.getOwnPropertyDescriptor(process, 'execPath')
-  const prevBin = process.env.ORCA_BIN
-  const prevCmd = process.env.ORCA_CLI_COMMAND
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-cli-darwin-'))
+test('runOrcaJson falls back to darwin app bundle derived from execPath on ENOENT', async () => {
+  const enoent = (bin: string) => Object.assign(new Error(`spawn ${bin} ENOENT`), { code: 'ENOENT' })
 
-  try {
-    const bundleBinDir = path.join(tmpDir, 'Orca Preview.app', 'Contents', 'Resources', 'bin')
-    const bundleRuntimeDir = path.join(
-      tmpDir,
-      'Orca Preview.app',
-      'Contents',
-      'Resources',
-      'runtime',
-      'bun-aot'
+  // Cross-platform verification via injected deps (runs on Windows, macOS, and Linux)
+  {
+    const probed: string[] = []
+    const previewBin = '/Users/alice/Applications/Orca Preview.app/Contents/Resources/bin/orca'
+    const result = await runOrcaJson(['--version'], new AbortController().signal, 5000, {
+      platform: 'darwin',
+      execPath:
+        '/Users/alice/Applications/Orca Preview.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper',
+      env: { ORCA_CLI_COMMAND: '/nonexistent/stale-orca' },
+      existsSync: (p) => {
+        probed.push(p)
+        return p === previewBin
+      },
+      execFileJson: async (bin) => {
+        if (bin === '/nonexistent/stale-orca') throw enoent(bin)
+        return { ok: true, bin }
+      }
+    })
+    assert.deepEqual(result, { ok: true, bin: previewBin })
+    assert.equal(probed.includes('/nonexistent/stale-orca'), false)
+    assert.equal(
+      probed[0],
+      '/Users/alice/Applications/Orca Preview.app/Contents/Frameworks/Orca Helper.app/Contents/Resources/bin/orca'
     )
-    fs.mkdirSync(bundleBinDir, { recursive: true })
-    fs.mkdirSync(bundleRuntimeDir, { recursive: true })
-    const fakeCli = path.join(bundleBinDir, 'orca')
-    fs.writeFileSync(fakeCli, '#!/bin/sh\necho \'{"ok":true,"via":"darwin-preview-bundle"}\'\n', {
-      mode: 0o755
-    })
+    assert.equal(probed[1], previewBin)
+  }
 
-    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true })
-    Object.defineProperty(process, 'execPath', {
-      value: path.join(bundleRuntimeDir, 'orca-runtime'),
-      configurable: true
+  // Fallback to default /Applications/Orca.app when execPath is outside an .app bundle
+  {
+    const macDefault = '/Applications/Orca.app/Contents/Resources/bin/orca'
+    const result = await runOrcaJson(['--version'], new AbortController().signal, 5000, {
+      platform: 'darwin',
+      execPath: '/usr/local/bin/node',
+      env: {},
+      existsSync: (p) => p === macDefault,
+      execFileJson: async (bin) => {
+        if (bin === 'orca') throw enoent(bin)
+        return { ok: true, bin }
+      }
     })
-    delete process.env.ORCA_BIN
-    process.env.ORCA_CLI_COMMAND = path.join(tmpDir, 'nonexistent-primary-orca')
+    assert.deepEqual(result, { ok: true, bin: macDefault })
+  }
 
-    const payload = await runOrcaJson(['--version'], new AbortController().signal, 5000)
-    assert.deepEqual(payload, { ok: true, via: 'darwin-preview-bundle' })
-  } finally {
-    if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform)
-    if (originalExecPath) Object.defineProperty(process, 'execPath', originalExecPath)
-    if (prevBin === undefined) delete process.env.ORCA_BIN
-    else process.env.ORCA_BIN = prevBin
-    if (prevCmd === undefined) delete process.env.ORCA_CLI_COMMAND
-    else process.env.ORCA_CLI_COMMAND = prevCmd
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+  // Real subprocess + POSIX #!/bin/sh smoke test on POSIX hosts only (Windows cannot exec #!/bin/sh or POSIX tmp paths)
+  if (process.platform !== 'win32') {
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
+    const originalExecPath = Object.getOwnPropertyDescriptor(process, 'execPath')
+    const prevBin = process.env.ORCA_BIN
+    const prevCmd = process.env.ORCA_CLI_COMMAND
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-cli-darwin-'))
+
+    try {
+      const bundleBinDir = path.join(tmpDir, 'Orca Preview.app', 'Contents', 'Resources', 'bin')
+      const bundleRuntimeDir = path.join(
+        tmpDir,
+        'Orca Preview.app',
+        'Contents',
+        'Resources',
+        'runtime',
+        'bun-aot'
+      )
+      fs.mkdirSync(bundleBinDir, { recursive: true })
+      fs.mkdirSync(bundleRuntimeDir, { recursive: true })
+      const fakeCli = path.join(bundleBinDir, 'orca')
+      fs.writeFileSync(fakeCli, '#!/bin/sh\necho \'{"ok":true,"via":"darwin-preview-bundle"}\'\n', {
+        mode: 0o755
+      })
+
+      Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true })
+      Object.defineProperty(process, 'execPath', {
+        value: path.join(bundleRuntimeDir, 'orca-runtime'),
+        configurable: true
+      })
+      delete process.env.ORCA_BIN
+      process.env.ORCA_CLI_COMMAND = path.join(tmpDir, 'nonexistent-primary-orca')
+
+      const payload = await runOrcaJson(['--version'], new AbortController().signal, 5000)
+      assert.deepEqual(payload, { ok: true, via: 'darwin-preview-bundle' })
+    } finally {
+      if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform)
+      if (originalExecPath) Object.defineProperty(process, 'execPath', originalExecPath)
+      if (prevBin === undefined) delete process.env.ORCA_BIN
+      else process.env.ORCA_BIN = prevBin
+      if (prevCmd === undefined) delete process.env.ORCA_CLI_COMMAND
+      else process.env.ORCA_CLI_COMMAND = prevCmd
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
   }
 })
 
@@ -401,6 +449,35 @@ test('runOrcaJson on linux falls back to ancestor bundle but never probes /usr/b
 })
 
 test('explicit ORCA_BIN pointing to nonexistent path never falls back to ORCA_CLI_COMMAND or host orca', async () => {
+  // Cross-platform verification via injected deps
+  {
+    const probed: string[] = []
+    let caughtCode: string | undefined
+    try {
+      await runOrcaJson(['--version'], new AbortController().signal, 5000, {
+        platform: 'win32',
+        execPath: String.raw`C:\Users\alice\AppData\Local\Programs\orca\resources\runtime\bun-aot\orca-runtime.exe`,
+        env: {
+          ORCA_BIN: String.raw`C:\nonexistent\explicit-orca.exe`,
+          ORCA_CLI_COMMAND: String.raw`C:\valid\orca.exe`,
+          ORCA_CLI_BIN_DIR: String.raw`C:\valid`
+        },
+        existsSync: (p) => {
+          probed.push(p)
+          return true
+        },
+        execFileJson: async (bin) => {
+          throw Object.assign(new Error(`spawn ${bin} ENOENT`), { code: 'ENOENT' })
+        }
+      })
+    } catch (err) {
+      caughtCode = (err as { code?: string }).code
+    }
+    assert.equal(caughtCode, 'ENOENT')
+    assert.equal(probed.length, 0)
+  }
+
+  // Real subprocess verification against host ORCA_CLI_COMMAND / host orca
   const prevBin = process.env.ORCA_BIN
   const prevCmd = process.env.ORCA_CLI_COMMAND
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-cli-explicit-'))
