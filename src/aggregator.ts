@@ -13,7 +13,7 @@ import {
   type SessionTranscriptState,
   type SpawnedSubagentMeta
 } from './parsers'
-import { type PricingEngine, providerLabelForAgent } from './pricing'
+import { baseModelLabel, type PricingEngine, providerLabelForAgent } from './pricing'
 import {
   type AgentKind,
   type AgentRunState,
@@ -1395,12 +1395,13 @@ function aggregatePeriod(
       const resolvedTurn = turn.model ? turn : { ...turn, model: resolvedTurnModel }
       perAgentTurns[agent].push(resolvedTurn)
 
-      const modelKey = `${agent}::${resolvedTurnModel.toLowerCase()}`
+      const modelLabel = baseModelLabel(agent, resolvedTurnModel)
+      const modelKey = `${agent}::${modelLabel.toLowerCase()}`
       let modelBucket = perModelMap.get(modelKey)
       if (!modelBucket) {
         modelBucket = {
           agent,
-          modelLabel: resolvedTurnModel,
+          modelLabel,
           turns: [],
           prov: createProvenanceAccumulator()
         }
@@ -1510,18 +1511,25 @@ function aggregatePeriod(
   }
   const avgTps = totalDurSec > 0 ? +(totalGenOut / totalDurSec).toFixed(1) : 0
 
+  const topModels = new Map<AgentKind, { label: string; tokens: number }>()
+  for (const { agent, modelLabel, turns } of perModelMap.values()) {
+    const tokens = turns.reduce((sum, t) => sum + t.total, 0)
+    if (tokens > (topModels.get(agent)?.tokens ?? 0)) topModels.set(agent, { label: modelLabel, tokens })
+  }
+
   const byAgent: AgentSummaryRow[] = agents
     .map((agent) => {
       const sub = computeTurnSummary(agent, perAgentTurns[agent], pricing, perAgentFallbackModel[agent])
       const sharePercent =
         totalTokens.total > 0 ? +((sub.tokens.total / totalTokens.total) * 100).toFixed(1) : 0
+      const topModel = topModels.get(agent)?.label ?? baseModelLabel(agent, sub.topModel)
       return {
         agent,
-        providerLabel: providerLabelForAgent(agent, sub.topModel),
+        providerLabel: providerLabelForAgent(agent, topModel),
         sharePercent,
         tokens: sub.tokens,
         tps: sub.tps,
-        topModel: sub.topModel,
+        topModel,
         ...(includeProvenance
           ? { provenance: finalizeProvenanceSummary(perAgentProv[agent], sub.tokens.costUsd) }
           : {})
