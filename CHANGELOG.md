@@ -2,6 +2,17 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.4.4] - 2026-12-26
+
+### Fixed
+
+- **Group Antigravity usage by base model instead of reasoning level (thanks @Liwiec, #55)**: Added `baseModelLabel` in `src/pricing.ts` and applied it across **Stats** "By model" (`src/aggregator.ts`), **Agent** "Top model", and **Quotas** 7-day model mix (`src/quotas.ts`) so Antigravity reasoning-effort suffixes (`-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-max`) roll up into a single base model instead of fragmenting model totals, while preserving raw per-turn pricing accuracy and Live/Sessions model labels.
+- **Antigravity-only scoping, aligned provider labels & fallback safety (#55)**: Scoped suffix stripping strictly to Antigravity so non-Antigravity models (such as `mistral-medium`) are never altered, aligned `byAgent.providerLabel` with the grouped `topModel` (with base-model fallback when a period has no turns), and added unit test coverage in `src/model-grouping.test.ts` (bringing the suite to 248 tests across 18 test files).
+
+### Notes
+
+- **Rollback note**: No manifest capabilities (still 6), settings, or storage schemas changed in `v0.4.4`; rolling back is a clean `git revert`.
+
 ## [0.4.3] - 2026-12-25
 
 ### Added

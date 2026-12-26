@@ -24,6 +24,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const CSS_PATH = path.join(__dirname, 'panel', 'styles.css')
 const HTML_PATH = path.join(__dirname, 'panel', 'index.html')
 const MANIFEST_PATH = path.join(__dirname, '..', 'orca-plugin.json')
+const CHANGELOG_PATH = path.join(__dirname, '..', 'CHANGELOG.md')
 
 function extractCssBlock(css: string, selectorHeader: string): string {
   const start = css.indexOf(selectorHeader)
@@ -443,7 +444,7 @@ describe('Christmas Festive Micro-Elements (Local Timezone & Auto-Expiry)', () =
     }
   })
 
-  test('verifies 5-theme festive color matrix (Terminal wireframe, AAA zero red), zero new backdrop-filter/blur, and manifest v0.4.3 with 6 capabilities', () => {
+  test('verifies 5-theme festive color matrix (Terminal wireframe, AAA zero red), zero new backdrop-filter/blur, and manifest semver matching CHANGELOG with 6 capabilities', () => {
     const css = fs.readFileSync(CSS_PATH, 'utf8')
     const indexHtml = fs.readFileSync(HTML_PATH, 'utf8')
     const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'))
@@ -493,8 +494,11 @@ describe('Christmas Festive Micro-Elements (Local Timezone & Auto-Expiry)', () =
     // Zero new feGaussianBlur in index.html (only the 1 pre-existing lg-edge-refract filter)
     assert.equal((indexHtml.match(/<feGaussianBlur/g) ?? []).length, 1)
 
-    // Manifest version 0.4.3 and still exactly 6 capabilities
-    assert.equal(manifest.version, '0.4.3')
+    // Manifest version is valid semver matching latest CHANGELOG heading, and still exactly 6 capabilities
+    assert.match(manifest.version, /^\d+\.\d+\.\d+$/)
+    const changelog = fs.readFileSync(CHANGELOG_PATH, 'utf8')
+    const latestChangelogVersion = changelog.match(/^## \[(\d+\.\d+\.\d+)\]/m)?.[1]
+    assert.equal(manifest.version, latestChangelogVersion)
     assert.equal(manifest.capabilities.length, 6)
   })
 })
