@@ -1,5 +1,10 @@
 import type { AgentKind, LiveAgentCard } from '../protocol'
 import type { UiMessages } from './i18n'
+import {
+  resolveAaaStateBadge,
+  resolveRaceCar3DDimensions,
+  resolveRaceCar3DSlotHex
+} from './race-car-3d'
 
 export type MascotSpecies =
   | 'shiba'
@@ -414,6 +419,41 @@ export function renderF1CarSvg(
     : ''
 
   return `<svg class="${escapeRaceHtml(className)} tp-f1-car-svg" viewBox="0 0 36 18" fill="none" aria-hidden="true"><line class="tp-f1-axle" x1="9.2" y1="3.6" x2="9.2" y2="14.4" stroke="var(--tp-car-axle, #94a3b8)" stroke-width="1.3"/><line class="tp-f1-axle" x1="25.2" y1="3.8" x2="25.2" y2="14.2" stroke="var(--tp-car-axle, #94a3b8)" stroke-width="1.2"/><rect class="tp-f1-wing" x="1.2" y="3.2" width="3" height="11.6" rx="0.9" fill="var(--tp-car-wing-fill, #3b4b63)" stroke="var(--tp-car-wing-stroke, #cbd5e1)" stroke-width="0.75"/><rect class="tp-f1-wing" x="31.4" y="3.8" width="2.8" height="10.4" rx="0.9" fill="var(--tp-car-wing-fill, #3b4b63)" stroke="var(--tp-car-wing-stroke, #cbd5e1)" stroke-width="0.75"/><rect class="tp-f1-tire" x="5.4" y="0.7" width="7.4" height="3.5" rx="1.3" fill="var(--tp-car-tire-fill, #273449)" stroke="var(--tp-car-tire-stroke, #475569)" stroke-width="var(--tp-car-tire-sw, 0.95)"/><line class="tp-f1-tire-hl" x1="7.2" y1="2.45" x2="11.0" y2="2.45" stroke="var(--tp-car-tire-hl, #e2e8f0)" stroke-width="0.75" stroke-linecap="round"/><rect class="tp-f1-tire" x="5.4" y="13.8" width="7.4" height="3.5" rx="1.3" fill="var(--tp-car-tire-fill, #273449)" stroke="var(--tp-car-tire-stroke, #475569)" stroke-width="var(--tp-car-tire-sw, 0.95)"/><line class="tp-f1-tire-hl" x1="7.2" y1="15.55" x2="11.0" y2="15.55" stroke="var(--tp-car-tire-hl, #e2e8f0)" stroke-width="0.75" stroke-linecap="round"/><rect class="tp-f1-tire" x="21.8" y="1.1" width="6.6" height="3.2" rx="1.2" fill="var(--tp-car-tire-fill, #273449)" stroke="var(--tp-car-tire-stroke, #475569)" stroke-width="var(--tp-car-tire-sw, 0.95)"/><line class="tp-f1-tire-hl" x1="23.4" y1="2.7" x2="26.8" y2="2.7" stroke="var(--tp-car-tire-hl, #e2e8f0)" stroke-width="0.75" stroke-linecap="round"/><rect class="tp-f1-tire" x="21.8" y="13.7" width="6.6" height="3.2" rx="1.2" fill="var(--tp-car-tire-fill, #273449)" stroke="var(--tp-car-tire-stroke, #475569)" stroke-width="var(--tp-car-tire-sw, 0.95)"/><line class="tp-f1-tire-hl" x1="23.4" y1="15.3" x2="26.8" y2="15.3" stroke="var(--tp-car-tire-hl, #e2e8f0)" stroke-width="0.75" stroke-linecap="round"/><path class="tp-f1-chassis" d="M4.2 5.3 L13.5 4.7 L23.5 5.7 L31.6 7.8 L31.6 10.2 L23.5 12.3 L13.5 13.3 L4.2 12.7 Z" fill="${body}" stroke="var(--tp-car-body-stroke, rgba(255, 255, 255, 0.35))" stroke-width="0.8"/>${cockpitOrStripes}<circle cx="17.8" cy="9" r="1.5" fill="var(--tp-car-helmet, #f8fafc)"/>${festiveHatSvg}</svg>`
+}
+
+function renderRaceCar3DShellHtml(params: {
+  mascot: SessionMascot
+  svgClassName: string
+  agent?: AgentKind
+  slot: number
+  visualState: RaceVisualState
+  isWingman: boolean
+  isBraking?: boolean
+  isOrphan?: boolean
+  festiveHat?: boolean
+}): string {
+  const dim = resolveRaceCar3DDimensions(params.isWingman)
+  const fallbackHex = resolveRaceCar3DSlotHex('orca-dark', params.slot)
+  const brakingAttr = params.isBraking ? '1' : '0'
+  const role = params.isWingman ? 'wingman' : 'main'
+  const shellCls = [
+    'tp-race-car-3d-shell',
+    params.isWingman ? 'tp-race-car-3d-wingman' : '',
+    params.isOrphan ? 'tp-race-mascot-orphan' : ''
+  ]
+    .filter(Boolean)
+    .join(' ')
+  const canvasCls = params.isWingman
+    ? 'tp-race-car-canvas tp-race-car-canvas-wingman'
+    : 'tp-race-car-canvas'
+  const svgOverlay = renderF1CarSvg(params.mascot, params.svgClassName, {
+    agent: params.agent,
+    small: params.isWingman,
+    slot: params.slot,
+    isOverflow: params.isWingman ? false : undefined,
+    festiveHat: params.festiveHat
+  })
+  return `<span class="${shellCls}" data-tp-car-state="${params.visualState}"><canvas class="${canvasCls}" width="${dim.width}" height="${dim.height}" data-tp-race-car-canvas="1" data-tp-car-perspective="3q-3d" data-tp-car-state="${params.visualState}" data-tp-car-role="${role}" data-tp-car-slot="${params.slot}" data-tp-car-color="${fallbackHex}" data-tp-car-color-auto="1" data-tp-car-braking="${brakingAttr}" aria-hidden="true"></canvas>${svgOverlay}</span>`
 }
 
 export function renderMascotSvg(
@@ -1115,7 +1155,7 @@ export function renderSessionRaceTrackHtml(
     ? `${msg.raceCarNumberLabel(leaderSlot ?? 1)} · ${leaderBotName ? `${leaderBotName} · ` : ''}${leader.lead.title}`
     : ''
   const leaderHtml = leader
-    ? `<span class="tp-race-leader" title="${escapeRaceHtml(leaderTitleAttr)}">${RACE_CROWN_ICON_SVG}${leaderBadgeHtml}${leaderBotHtml}<span class="tp-race-leader-text">${escapeRaceHtml(truncateRaceLabel(leader.lead.title, 18))}${leaderSuffix} · ${escapeRaceHtml(formatRate(leader.totalRate))}</span></span>`
+    ? `<span class="tp-race-leader" title="${escapeRaceHtml(leaderTitleAttr)}">${RACE_CROWN_ICON_SVG}${leaderBadgeHtml}${leaderBotHtml}<span class="tp-race-leader-text">${escapeRaceHtml(leader.lead.title.trim())}</span><span class="tp-race-leader-meta">${leaderSuffix} · ${escapeRaceHtml(formatRate(leader.totalRate))}</span></span>`
     : workingSquads.length > 0
       ? `<span class="tp-race-leader tp-race-leader-idle">${RACE_THINKING_ICON_SVG}<span class="tp-race-leader-text">${escapeRaceHtml(msg.raceThinking(workingSquads.length))}</span></span>`
       : squads.length > 0
@@ -1151,13 +1191,23 @@ export function renderSessionRaceTrackHtml(
 
       if (item.kind === 'finishing') {
         const { entry, state } = item
+        const isBraking = state.phase !== 'boost'
         const visibleSubs = state.phase !== 'fadeout' ? entry.squad.subagents.slice(0, 3) : []
         const wingmenHtml =
           visibleSubs.length > 0
             ? `<span class="tp-race-ducklings" aria-hidden="true">${visibleSubs
                 .map(
                   (child) =>
-                    `<span class="tp-race-duckling">${renderF1CarSvg(entry.mascot, 'tp-race-duckling-svg', { agent: child.agent, small: true, slot: item.slot, isOverflow: false })}</span>`
+                    `<span class="tp-race-duckling">${renderRaceCar3DShellHtml({
+                      mascot: entry.mascot,
+                      svgClassName: 'tp-race-duckling-svg',
+                      agent: child.agent,
+                      slot: item.slot,
+                      visualState: 'working',
+                      isWingman: true,
+                      isBraking,
+                      festiveHat: false
+                    })}</span>`
                 )
                 .join('')}</span>`
             : ''
@@ -1186,7 +1236,15 @@ export function renderSessionRaceTrackHtml(
             <span class="tp-race-wake tp-race-wake-nitro" aria-hidden="true"></span>
             ${wingmenHtml}
             <span class="tp-race-train-lead tp-race-train-lead-flip">
-              ${renderF1CarSvg(entry.mascot, 'tp-race-mascot', { agent: entry.squad.lead.agent, slot: item.slot })}
+              ${renderRaceCar3DShellHtml({
+                mascot: entry.mascot,
+                svgClassName: 'tp-race-mascot',
+                agent: entry.squad.lead.agent,
+                slot: item.slot,
+                visualState: 'working',
+                isWingman: false,
+                isBraking
+              })}
               ${badgeHtml}
             </span>
           </div>
@@ -1268,7 +1326,16 @@ export function renderSessionRaceTrackHtml(
             }${visibleSubs
               .map((child) => {
                 const cm = mascotByKey.get(child.sessionKey) ?? leadMascot
-                return `<span class="tp-race-duckling">${renderF1CarSvg(cm, 'tp-race-duckling-svg', { agent: child.agent, small: true, slot: item.slot, isOverflow: false })}</span>`
+                return `<span class="tp-race-duckling">${renderRaceCar3DShellHtml({
+                  mascot: cm,
+                  svgClassName: 'tp-race-duckling-svg',
+                  agent: child.agent,
+                  slot: item.slot,
+                  visualState,
+                  isWingman: true,
+                  isBraking: false,
+                  festiveHat: false
+                })}</span>`
               })
               .join('')}</span>`
           : ''
@@ -1276,6 +1343,9 @@ export function renderSessionRaceTrackHtml(
       const wakeHtml = isSprinting
         ? `<span class="tp-race-wake tp-race-wake-fast" style="--tp-car-color:var(--tp-car-${colorIdx})" aria-hidden="true"></span>`
         : ''
+      const aaaBadgeCode = resolveAaaStateBadge(visualState)
+      const aaaStateBadgeHtml = `<span class="tp-aaa-car-state-badge tp-aaa-car-state-${visualState}" data-tp-aaa-state-badge="${aaaBadgeCode}" aria-hidden="true">${aaaBadgeCode}</span>`
+      const trackFrac = Math.min(0.95, Math.max(0.05, pct / 80))
 
       return `
         <div
@@ -1289,15 +1359,25 @@ export function renderSessionRaceTrackHtml(
           data-bot-kind="${botName ? 'bot' : 'manual'}"
           data-bot="${escapeRaceHtml(botName ?? '')}"
           aria-label="${escapeRaceHtml(ariaLabel)}"
-          style="left:${pct}%;top:${laneCenterY}px;${slotCssVars}"
+          style="left:calc(var(--tp-finish-x, 81%) * ${trackFrac.toFixed(4)});top:${laneCenterY}px;${slotCssVars}"
         >
           <span class="tp-race-tip-src" hidden>${tipInnerHtml}</span>
           ${wakeHtml}
           ${wingmenHtml}
           <span class="tp-race-train-lead${flipBadge ? ' tp-race-train-lead-flip' : ''}">
             ${isLeader && visualState !== 'blocked' ? `<span class="tp-race-crown" aria-hidden="true">${RACE_RUNNER_CROWN_SVG}${RACE_RUNNER_CROWN_FESTIVE_SVG}</span>` : ''}
-            ${renderF1CarSvg(leadMascot, sq.isOrphan ? 'tp-race-mascot tp-race-mascot-orphan' : 'tp-race-mascot', { agent: sq.lead.agent, slot: item.slot, festiveHat: !isLeader && visualState !== 'blocked' })}
-            ${badgeHtml}
+            ${renderRaceCar3DShellHtml({
+              mascot: leadMascot,
+              svgClassName: sq.isOrphan ? 'tp-race-mascot tp-race-mascot-orphan' : 'tp-race-mascot',
+              agent: sq.lead.agent,
+              slot: item.slot,
+              visualState,
+              isWingman: false,
+              isBraking: false,
+              isOrphan: sq.isOrphan,
+              festiveHat: !isLeader && visualState !== 'blocked'
+            })}
+            <span class="tp-race-badge-group">${badgeHtml}${aaaStateBadgeHtml}</span>
           </span>
         </div>
       `
@@ -1346,10 +1426,11 @@ export function renderSessionRaceTrackHtml(
       <div class="tp-race-stage-wrap" data-race-stage-wrap="1">
         <div class="tp-race-stage${layout.scrollable ? ' tp-race-stage-scrollable' : ''}" data-race-stage="1" style="height:${layout.stageHeight}px">
           <div class="tp-race-stage-inner" style="height:${layout.innerHeight}px">
+            <canvas class="tp-race-asphalt-canvas" data-tp-race-asphalt="1" data-tp-lane-count="${layout.laneCount}" data-tp-stage-height="${layout.innerHeight}" aria-hidden="true"></canvas>
             <div class="tp-race-ticks" aria-hidden="true">
-              <span class="tp-race-tick" style="left:25%"></span>
-              <span class="tp-race-tick" style="left:50%"></span>
-              <span class="tp-race-tick" style="left:75%"></span>
+              <span class="tp-race-tick" style="left:calc(var(--tp-finish-x, 81%) * 0.25)"></span>
+              <span class="tp-race-tick" style="left:calc(var(--tp-finish-x, 81%) * 0.5)"></span>
+              <span class="tp-race-tick" style="left:calc(var(--tp-finish-x, 81%) * 0.75)"></span>
             </div>
             ${laneDividersHtml}
             <div class="tp-race-finish${anyFinishFlash ? ' tp-race-finish-flash' : ''}" aria-hidden="true"></div>
@@ -1360,10 +1441,10 @@ export function renderSessionRaceTrackHtml(
         <div class="${pinnedPortalCls}" data-race-tip-portal="1" role="tooltip" aria-hidden="${pinnedPortalHtml ? 'false' : 'true'}">${pinnedPortalHtml}</div>
       </div>
       <div class="tp-race-ruler" aria-hidden="true">
-        <span>${escapeRaceHtml(msg.raceRulerStart)}</span>
-        <span>25%</span>
-        <span>50%</span>
-        <span>75%</span>
+        <span class="tp-race-ruler-start">${escapeRaceHtml(msg.raceRulerStart)}</span>
+        <span class="tp-race-ruler-mark" style="left:calc(var(--tp-finish-x, 81%) * 0.25)">25%</span>
+        <span class="tp-race-ruler-mark" style="left:calc(var(--tp-finish-x, 81%) * 0.5)">50%</span>
+        <span class="tp-race-ruler-mark" style="left:calc(var(--tp-finish-x, 81%) * 0.75)">75%</span>
         <span class="tp-race-ruler-finish">${escapeRaceHtml(msg.raceRulerFinish)} ${RACE_FLAG_ICON_SVG}<span class="tp-festive-finish-flake" aria-hidden="true">${FESTIVE_SNOWFLAKE_SVG}</span></span>
       </div>
     </div>

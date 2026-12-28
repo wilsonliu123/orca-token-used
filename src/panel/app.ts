@@ -18,6 +18,11 @@ import {
   slotColorIndex
 } from './race'
 import {
+  createRaceCar3DSpriteCache,
+  hydrateRaceTrack3DCanvases,
+  type RaceCar3DTheme
+} from './race-car-3d'
+import {
   type AgentKind,
   type AgentRunState,
   type BackgroundTaskInfo,
@@ -170,6 +175,16 @@ export function applyPanelThemeToDocument(theme: PanelTheme): void {
 
 export function shouldReducePanelMotion(theme: PanelTheme, mediaMatches = false): boolean {
   return theme === 'aaa' || mediaMatches
+}
+
+function resolveRaceCar3DTheme(theme: PanelTheme): RaceCar3DTheme {
+  if (theme === 'orca') {
+    const classList = typeof document !== 'undefined' ? document.documentElement?.classList : null
+    const isLightHost =
+      Boolean(classList && typeof classList.contains === 'function' && classList.contains('light'))
+    return isLightHost ? 'orca-light' : 'orca-dark'
+  }
+  return theme
 }
 
 /**
@@ -3761,6 +3776,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
   let prevRaceActive = new Map<string, ActiveRaceSnapshotEntry>()
   let finishingRacers = new Map<string, FinishingRacerEntry>()
   let slotBySessionKey = new Map<string, number>()
+  const raceCar3DCache = createRaceCar3DSpriteCache()
   let localeSyncInFlight = false
   let livePollInFlight = false
   let collapsedGroups: Record<string, boolean> = {}
@@ -5166,7 +5182,18 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
     }
     syncCockpitGaugeControllers(renderNowMs)
     applySpotlightDom()
+    hydrateRaceTrack3D()
     syncBgElapsedTimer()
+  }
+
+  function hydrateRaceTrack3D(): void {
+    if (currentTab !== 'live' || selectedLiveAgentKey !== null || !appRoot) return
+    const dpr = typeof window.devicePixelRatio === 'number' ? window.devicePixelRatio : 2
+    hydrateRaceTrack3DCanvases(appRoot, {
+      theme: resolveRaceCar3DTheme(currentTheme),
+      dpr,
+      cache: raceCar3DCache
+    })
   }
 
   async function pollSelectedAgentOnce(): Promise<void> {
@@ -6052,6 +6079,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
 
   const handleWindowResize = (): void => {
     syncLiquidGlassNavThumb(false)
+    hydrateRaceTrack3D()
   }
   if (activeWindowResizeHandler && typeof window.removeEventListener === 'function') {
     window.removeEventListener('resize', activeWindowResizeHandler)
@@ -6105,6 +6133,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
     }
     stopStreamRaf()
     disposeAllCockpitControllers()
+    raceCar3DCache.clear()
   })
 
   renderApp()
