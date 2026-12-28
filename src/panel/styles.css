@@ -782,6 +782,8 @@ body {
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
+  min-width: 0;
+  container-type: inline-size;
 }
 
 /* ==================== Header & Compact Brand Emblem ==================== */
@@ -4472,13 +4474,20 @@ html.light:not([data-tp-theme]) .tp-provider-logo-google {
   padding: 6px 14px;
   border-top: 1px solid var(--tp-border);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  row-gap: 2px;
+  column-gap: 6px;
   font-size: 10.5px;
   color: var(--tp-muted);
   font-family: var(--tp-font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+.tp-footer > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .tp-footer-sync-btn {
@@ -5766,4 +5775,510 @@ html[data-tp-festive="1"] .tp-race-spark .tp-festive-spark-svg {
   display: block;
   width: 7px;
   height: 7px;
+}
+
+/* ==================== Photorealistic 3D GT3 Cockpit Gauges (Live & Quotas) ==================== */
+.tp-cockpit-wrap {
+  padding: 8px 10px 6px;
+}
+
+.tp-cockpit-box[data-tp-cockpit="live"] {
+  position: relative;
+  border-radius: 12px;
+  background: var(--tp-card);
+  border: 1px solid var(--tp-border);
+  overflow: visible;
+}
+
+.tp-cockpit-shoulder {
+  position: absolute;
+  top: 7px;
+  left: 16px;
+  right: 16px;
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.tp-cockpit-provider-wrap {
+  position: relative;
+  pointer-events: auto;
+  min-width: 0;
+}
+
+.tp-cockpit-prov-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  max-width: 168px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--tp-menu-border);
+  background: var(--tp-menu-bg);
+  color: var(--tp-fg);
+  font-family: var(--tp-font-sans);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: border-color 140ms ease, color 140ms ease;
+}
+
+.tp-cockpit-prov-btn:hover,
+.tp-cockpit-prov-btn.is-pinned {
+  border-color: var(--tp-accent);
+}
+
+.tp-cockpit-prov-btn:focus-visible {
+  outline: 2px solid var(--tp-focus-ring);
+  outline-offset: 2px;
+}
+
+.tp-cockpit-prov-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tp-cockpit-prov-caret {
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+.tp-cockpit-prov-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.tp-cockpit-dot-ok {
+  background: var(--tp-quota-ok);
+}
+
+.tp-cockpit-dot-warn {
+  background: var(--tp-quota-warn);
+}
+
+.tp-cockpit-dot-crit {
+  background: var(--tp-quota-crit);
+}
+
+.tp-cockpit-dot-local {
+  background: transparent;
+  border: 1.5px solid var(--tp-muted);
+}
+
+.tp-cockpit-prov-menu {
+  position: absolute;
+  top: 29px;
+  left: 0;
+  z-index: 30;
+  min-width: 224px;
+  max-width: 280px;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--tp-menu-bg);
+  border: 1px solid var(--tp-menu-border);
+  box-shadow: var(--tp-menu-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tp-cockpit-prov-opt {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--tp-fg);
+  font-family: var(--tp-font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.tp-cockpit-prov-opt:hover {
+  background: var(--tp-hover);
+}
+
+.tp-cockpit-prov-opt.is-selected {
+  background: var(--tp-menu-item-active-bg);
+  border-color: var(--tp-accent);
+  color: var(--tp-accent);
+}
+
+.tp-cockpit-prov-opt:focus-visible {
+  outline: 2px solid var(--tp-focus-ring);
+  outline-offset: 1px;
+}
+
+.tp-cockpit-opt-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tp-cockpit-opt-meta {
+  font-family: var(--tp-font-mono);
+  font-size: 10.5px;
+  color: var(--tp-muted);
+  flex-shrink: 0;
+}
+
+.tp-cockpit-today-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--tp-menu-bg);
+  border: 1px solid var(--tp-menu-border);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--tp-muted);
+  white-space: nowrap;
+}
+
+.tp-cockpit-today-val {
+  color: var(--tp-cost);
+  font-family: var(--tp-font-mono);
+}
+
+.tp-cockpit-canvas-host {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 11px 11px 0 0;
+}
+
+.tp-cockpit-canvas {
+  display: block;
+  width: 100%;
+  height: 192px;
+}
+
+.tp-cockpit-token-bar {
+  position: relative;
+  border-top: 1px solid var(--tp-border);
+  border-bottom: none;
+  padding-bottom: 6px;
+}
+
+.tp-cockpit-token-legend-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+  padding: 5px 10px 0;
+}
+
+.tp-cockpit-token-bar .tp-tri-legend {
+  padding: 0;
+  margin-top: 0;
+  gap: 3px 8px;
+}
+
+.tp-cockpit-cache-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--tp-font-mono);
+  font-size: 10.5px;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.tp-cockpit-narrow-telemetry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 10px 0;
+  font-family: var(--tp-font-mono);
+  font-size: 10.5px;
+  color: var(--tp-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tp-quota-pools-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+/* Quotas 3D Twin-Barrel Cards */
+.tp-quota-cards-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+}
+
+.tp-quota-3d-host {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 10px;
+  border: 1px solid var(--tp-border);
+  background: var(--tp-card);
+}
+
+.tp-quota-3d-canvas {
+  display: block;
+  width: 100%;
+  height: 154px;
+}
+
+/* Compact 1-line metadata strip under 3D twin-barrels (eliminates 3-line verbatim duplication while preserving semantic DOM) */
+.tp-quota-telemetry-strip {
+  padding: 2px 2px 0;
+  gap: 4px 16px;
+}
+
+.tp-quota-telemetry-strip .tp-quota-gauge-svg {
+  display: none;
+}
+
+.tp-quota-telemetry-strip .tp-quota-gauge-tile {
+  padding: 0;
+  gap: 0;
+  justify-content: center;
+}
+
+.tp-quota-telemetry-strip .tp-quota-gauge-info {
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: center;
+  flex-wrap: nowrap;
+  gap: 4px;
+  text-align: center;
+}
+
+.tp-quota-telemetry-strip .tp-quota-window-title {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.tp-quota-telemetry-strip .tp-quota-gauge-pct-row {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.tp-quota-telemetry-strip .tp-quota-gauge-pct > span:not(.tp-quota-sev-mark) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.tp-quota-telemetry-strip .tp-quota-gauge-pct {
+  position: relative;
+  font-size: 11px;
+  line-height: 1.25;
+}
+
+.tp-quota-telemetry-strip .tp-quota-reset-meta {
+  font-size: 10.5px;
+  min-width: 0;
+}
+
+.tp-quota-na-short {
+  display: none;
+}
+
+.tp-quota-telemetry-strip .tp-quota-na-tile {
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: center;
+  flex-wrap: nowrap;
+  gap: 4px;
+  padding: 0;
+  border-left: none;
+  text-align: center;
+}
+
+.tp-quota-telemetry-strip .tp-quota-na-head {
+  flex-shrink: 0;
+  gap: 4px;
+}
+
+.tp-quota-telemetry-strip .tp-quota-na-hint {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.tp-quota-telemetry-strip .tp-quota-na-short {
+  display: inline;
+  font-family: var(--tp-font-mono);
+  font-size: 10.5px;
+  color: var(--tp-muted);
+  white-space: nowrap;
+}
+
+.tp-quota-card > .tp-quota-local-strip {
+  margin-top: auto;
+  flex-wrap: wrap;
+}
+
+/* Responsive @container adaptation: narrow 360px single-col vs wide 560px+ 2-col & cockpit wings */
+@container (min-width: 560px) {
+  .tp-cockpit-wrap {
+    padding: 10px 14px 8px;
+  }
+
+  .tp-cockpit-canvas {
+    height: 216px;
+  }
+
+  .tp-cockpit-narrow-telemetry {
+    display: none;
+  }
+
+  .tp-cockpit-prov-btn {
+    max-width: 240px;
+  }
+
+  .tp-race-leader-text {
+    max-width: none;
+  }
+
+  .tp-quota-cards-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    padding: 10px 14px 12px;
+    align-items: stretch;
+  }
+
+  .tp-quota-cards-grid .tp-quota-card {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--tp-border);
+    border-radius: 12px;
+    background: var(--tp-card);
+    padding: 10px 12px;
+  }
+
+  .tp-quota-cards-grid .tp-quota-card-multi-pool {
+    grid-column: 1 / -1;
+  }
+
+  .tp-quota-cards-grid .tp-quota-card-multi-pool .tp-quota-pools-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .tp-quota-cards-grid .tp-quota-card-multi-pool .tp-quota-pool-block + .tp-quota-pool-block {
+    padding-top: 0;
+    border-top: none;
+  }
+}
+
+/* Theme Overrides: Orca Light, Terminal & AAA High-Contrast */
+html.light[data-tp-theme="orca"] .tp-cockpit-today-pill,
+html.light:not([data-tp-theme]) .tp-cockpit-today-pill {
+  border-color: #cbd5e1;
+}
+
+html[data-tp-theme="terminal"] .tp-cockpit-box[data-tp-cockpit="live"],
+html[data-tp-theme="terminal"] .tp-quota-3d-host {
+  border-radius: 4px;
+}
+
+html[data-tp-theme="terminal"] .tp-live-row-l3 {
+  padding-right: 4px;
+  gap: 6px;
+}
+
+html[data-tp-theme="aaa"] [data-tp-cockpit="live"],
+html[data-tp-theme="aaa"] .tp-quota-3d-host {
+  background: #000000;
+  border: 2px solid #ffffff;
+  border-radius: 4px;
+}
+
+html[data-tp-theme="aaa"] .tp-cockpit-prov-btn,
+html[data-tp-theme="aaa"] .tp-cockpit-today-pill,
+html[data-tp-theme="aaa"] .tp-cockpit-prov-menu {
+  background: #000000;
+  border: 2px solid #ffffff;
+  color: #ffffff;
+  box-shadow: none;
+}
+
+html[data-tp-theme="aaa"] .tp-cockpit-prov-opt.is-selected {
+  background: #18181b;
+  border: 2px solid #fde047;
+  color: #fde047;
+}
+
+html[data-tp-theme="aaa"] .tp-cockpit-token-legend-row {
+  flex-wrap: nowrap;
+  gap: 4px;
+  padding: 5px 8px 0;
+}
+
+html[data-tp-theme="aaa"] .tp-cockpit-token-bar .tp-tri-legend {
+  font-size: 10.5px;
+  gap: 2px 5px;
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+html[data-tp-theme="aaa"] .tp-cockpit-cache-meta,
+html[data-tp-theme="aaa"] .tp-cockpit-cache-meta .tp-cache-hit {
+  font-size: 10.5px;
+}
+
+html[data-tp-theme="aaa"] .tp-cockpit-narrow-telemetry {
+  font-size: 11px;
+  padding: 3px 8px 0;
+}
+
+html[data-tp-theme="aaa"] .tp-live-title-wrap .tp-aaa-status-tag {
+  font-size: 9px;
+  padding: 1px 4px;
+}
+
+html[data-tp-theme="aaa"] .tp-footer {
+  flex-wrap: wrap;
+  row-gap: 2px;
+  column-gap: 10px;
+}
+
+html[data-tp-theme="aaa"] .tp-footer-sync-btn {
+  min-height: 26px;
+  font-size: 12px;
 }
