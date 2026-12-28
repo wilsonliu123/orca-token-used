@@ -1630,10 +1630,6 @@ export function paintTrackAsphalt3D(
   const pixelH = Math.round(h * dpr)
   canvas.width = pixelW
   canvas.height = pixelH
-  if (canvas.style) {
-    canvas.style.width = `${w}px`
-    canvas.style.height = `${h}px`
-  }
 
   const ctx = canvas.getContext('2d') as Canvas2DLike | null
   if (!ctx) {
@@ -1806,6 +1802,7 @@ export function createRaceCar3DSpriteCache(
 
 interface HydrateCanvasNode extends RaceCar3DSurface {
   dataset?: Record<string, string | undefined>
+  parentElement?: { getBoundingClientRect?(): { width: number; height: number } } | null
   getAttribute?(name: string): string | null
   setAttribute?(name: string, value: string): void
   getBoundingClientRect?(): { width: number; height: number }
@@ -1829,11 +1826,21 @@ function resolveAsphaltCssSize(
   node: HydrateCanvasNode,
   dpr: number
 ): { width: number; height: number } {
-  const styleW = node.style?.width ? Number.parseFloat(node.style.width) : Number.NaN
-  const styleH = node.style?.height ? Number.parseFloat(node.style.height) : Number.NaN
+  const prevCssW = Number.parseFloat(
+    readNodeAttr(node, 'data-tp-asphalt-css-w', 'tpAsphaltCssW') ?? ''
+  )
+  const prevCssH = Number.parseFloat(
+    readNodeAttr(node, 'data-tp-asphalt-css-h', 'tpAsphaltCssH') ?? ''
+  )
   const attrH = Number.parseFloat(readNodeAttr(node, 'data-tp-stage-height', 'tpStageHeight') ?? '')
-  const rect =
+  const parentRect =
+    typeof node.parentElement?.getBoundingClientRect === 'function'
+      ? node.parentElement.getBoundingClientRect()
+      : null
+  const selfRect =
     typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null
+  const rect =
+    parentRect && Number.isFinite(parentRect.width) && parentRect.width > 0 ? parentRect : selfRect
 
   let w = rect && Number.isFinite(rect.width) && rect.width > 0 ? rect.width : node.width || 360
   let h =
@@ -1845,22 +1852,24 @@ function resolveAsphaltCssSize(
 
   // Guard against mock canvases whose getBoundingClientRect() mirrors pixel width/height
   if (
-    Number.isFinite(styleW) &&
-    styleW > 0 &&
-    Math.abs(node.width - Math.round(styleW * dpr)) <= 1 &&
+    !parentRect &&
+    Number.isFinite(prevCssW) &&
+    prevCssW > 0 &&
+    Math.abs(node.width - Math.round(prevCssW * dpr)) <= 1 &&
     Math.abs(w - node.width) <= 1 &&
     dpr > 1
   ) {
-    w = styleW
+    w = prevCssW
   }
   if (
-    Number.isFinite(styleH) &&
-    styleH > 0 &&
-    Math.abs(node.height - Math.round(styleH * dpr)) <= 1 &&
+    !parentRect &&
+    Number.isFinite(prevCssH) &&
+    prevCssH > 0 &&
+    Math.abs(node.height - Math.round(prevCssH * dpr)) <= 1 &&
     Math.abs(h - node.height) <= 1 &&
     dpr > 1
   ) {
-    h = styleH
+    h = prevCssH
   }
   return { width: Math.max(1, Math.round(w)), height: Math.max(1, Math.round(h)) }
 }
@@ -1910,6 +1919,8 @@ export function hydrateRaceTrack3DCanvases(
       })
       if (typeof asphaltCanvas.setAttribute === 'function') {
         asphaltCanvas.setAttribute('data-tp-asphalt-key', asphaltKey)
+        asphaltCanvas.setAttribute('data-tp-asphalt-css-w', String(width))
+        asphaltCanvas.setAttribute('data-tp-asphalt-css-h', String(height))
       }
     }
     paintedAsphalt = true
@@ -1967,10 +1978,6 @@ export function hydrateRaceTrack3DCanvases(
       ) {
         carCanvas.width = targetW
         carCanvas.height = targetH
-        if (carCanvas.style) {
-          carCanvas.style.width = `${dim.width}px`
-          carCanvas.style.height = `${dim.height}px`
-        }
         const ctx = carCanvas.getContext('2d') as Canvas2DLike | null
         if (ctx) {
           ctx.clearRect(0, 0, targetW, targetH)
