@@ -1791,9 +1791,9 @@ body {
 }
 
 /* Light-Mode Only (Orca Light & Glass Light) Frosted Daylight Timing Badges */
-html.light[data-tp-theme="orca"] .tp-car-badge:not(.tp-car-badge-done):not(.tp-car-badge-done-track):not(.tp-car-badge-wing),
-html.light:not([data-tp-theme]) .tp-car-badge:not(.tp-car-badge-done):not(.tp-car-badge-done-track):not(.tp-car-badge-wing),
-html[data-tp-theme="glass-light"] .tp-car-badge:not(.tp-car-badge-done):not(.tp-car-badge-done-track):not(.tp-car-badge-wing) {
+html.light[data-tp-theme="orca"] .tp-car-badge:not(.tp-car-badge-done):not(.tp-car-badge-done-track):not(.tp-car-badge-wing):not(.tp-car-badge-state-blocked),
+html.light:not([data-tp-theme]) .tp-car-badge:not(.tp-car-badge-done):not(.tp-car-badge-done-track):not(.tp-car-badge-wing):not(.tp-car-badge-state-blocked),
+html[data-tp-theme="glass-light"] .tp-car-badge:not(.tp-car-badge-done):not(.tp-car-badge-done-track):not(.tp-car-badge-wing):not(.tp-car-badge-state-blocked) {
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.14);
 }
 

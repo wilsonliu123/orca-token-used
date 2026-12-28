@@ -510,8 +510,13 @@ describe('Cockpit Light-Mode Surface Polish (Scheme A: All-Light Zero Black Slab
     // Light-mode symbol ink & elevation shadow rules exist for both orca-light and glass-light
     assert.match(
       css,
-      /html\.light\[data-tp-theme="orca"\]\s+\.tp-car-badge[\s\S]*?box-shadow:\s*0 1px 2px rgba\(15,\s*23,\s*42,\s*0\.14\)/,
-      'Light themes must apply subtle elevation shadow to .tp-car-badge'
+      /html\.light\[data-tp-theme="orca"\]\s+\.tp-car-badge:not\(\.tp-car-badge-done\):not\(\.tp-car-badge-done-track\):not\(\.tp-car-badge-wing\):not\(\.tp-car-badge-state-blocked\)[\s\S]*?box-shadow:\s*0 1px 2px rgba\(15,\s*23,\s*42,\s*0\.14\)/,
+      'Light themes must apply subtle elevation shadow to non-blocked .tp-car-badge without overriding blocked ring'
+    )
+    assert.match(
+      css,
+      /html\[data-tp-theme="glass-light"\]\s+\.tp-car-badge:not\(\.tp-car-badge-done\):not\(\.tp-car-badge-done-track\):not\(\.tp-car-badge-wing\):not\(\.tp-car-badge-state-blocked\)\s*\{/,
+      'glass-light base badge elevation shadow selector must exclude .tp-car-badge-state-blocked'
     )
     assert.match(
       css,
