@@ -1516,6 +1516,25 @@ function draw3DF1CarPerspective(
   ctx.restore()
 }
 
+function canPaintRaceCar3DContext(ctx: Canvas2DLike | null): ctx is Canvas2DLike {
+  return (
+    ctx !== null &&
+    typeof ctx.save === 'function' &&
+    typeof ctx.restore === 'function' &&
+    typeof ctx.scale === 'function' &&
+    typeof ctx.clearRect === 'function' &&
+    typeof ctx.beginPath === 'function' &&
+    typeof ctx.moveTo === 'function' &&
+    typeof ctx.lineTo === 'function' &&
+    typeof ctx.quadraticCurveTo === 'function' &&
+    typeof ctx.ellipse === 'function' &&
+    typeof ctx.fill === 'function' &&
+    typeof ctx.stroke === 'function' &&
+    typeof ctx.createLinearGradient === 'function' &&
+    typeof ctx.createRadialGradient === 'function'
+  )
+}
+
 export function paintRaceCar3D(
   canvas: RaceCar3DSurface,
   options: RaceCar3DPaintOptions
@@ -1538,7 +1557,7 @@ export function paintRaceCar3D(
   }
 
   const ctx = canvas.getContext('2d') as Canvas2DLike | null
-  if (ctx) {
+  if (canPaintRaceCar3DContext(ctx)) {
     ctx.save()
     ctx.clearRect(0, 0, pixelW, pixelH)
     ctx.scale((dim.width * dpr) / 240, (dim.height * dpr) / 110)
@@ -1979,8 +1998,10 @@ export function hydrateRaceTrack3DCanvases(
         carCanvas.width = targetW
         carCanvas.height = targetH
         const ctx = carCanvas.getContext('2d') as Canvas2DLike | null
-        if (ctx) {
-          ctx.clearRect(0, 0, targetW, targetH)
+        if (ctx && typeof ctx.drawImage === 'function') {
+          if (typeof ctx.clearRect === 'function') {
+            ctx.clearRect(0, 0, targetW, targetH)
+          }
           ctx.drawImage(entry.surface, 0, 0, targetW, targetH)
         }
         if (typeof carCanvas.setAttribute === 'function') {
