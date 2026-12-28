@@ -1768,14 +1768,27 @@ function drawLiveCluster(
 ): void {
   drawDashboardFaceplate(ctx, w, h, pal)
 
-  const isWide = w >= 540
+  const isWide = w >= 528
+  const isCompactWide = isWide && w < 590
   const cx = w / 2
-  const maxMainR = isWide ? 80 : Math.min(64, Math.floor((w - 20) * 0.195))
+  const maxMainR = isWide
+    ? isCompactWide
+      ? 68
+      : 80
+    : Math.min(64, Math.floor((w - 20) * 0.195))
   const mainR = Math.max(48, maxMainR)
-  const subR = isWide ? 55 : Math.max(36, Math.round(mainR * 0.7))
+  const subR = isWide
+    ? isCompactWide
+      ? 47
+      : 55
+    : Math.max(36, Math.round(mainR * 0.7))
   const mainY = isWide ? Math.round(h * 0.54) : Math.round(h * 0.57)
   const subY = mainY + (isWide ? 14 : 12)
-  const subOff = mainR + subR - (isWide ? 10 : 8)
+  const subOff = isWide
+    ? isCompactWide
+      ? 106
+      : 125
+    : mainR + subR - 8
 
   const q5Mode = liveData?.q5Mode ?? 'percent'
   const q7Mode = liveData?.q7Mode ?? 'percent'
@@ -1783,7 +1796,8 @@ function drawLiveCluster(
   const { warnStart, redStart } = resolveThresholdFractions(alertPct)
 
   if (isWide && liveData) {
-    const wingW = Math.min(128, Math.max(92, Math.floor((w - (subOff + subR) * 2 - 36) / 2)))
+    const rawWingW = Math.floor((w - (subOff + subR) * 2 - 36) / 2)
+    const wingW = Math.min(128, rawWingW)
     if (wingW >= 88) {
       drawTelemetryWing(
         ctx,
@@ -2031,7 +2045,7 @@ export function createCockpitGaugeController(
       (mode === 'live' ? 340 : 320)
 
     const logicalW = Math.max(240, Math.round(hostWidth))
-    const logicalH = mode === 'live' ? (logicalW >= 540 ? 216 : 192) : 154
+    const logicalH = mode === 'live' ? (logicalW >= 528 ? 216 : 192) : 154
     const pixelW = Math.round(logicalW * dpr)
     const pixelH = Math.round(logicalH * dpr)
 
@@ -2039,8 +2053,9 @@ export function createCockpitGaugeController(
       canvas.width = pixelW
       canvas.height = pixelH
     }
-    if (canvas.style) {
-      canvas.style.height = `${logicalH}px`
+    const nextStyleH = `${logicalH}px`
+    if (canvas.style && canvas.style.height !== nextStyleH) {
+      canvas.style.height = nextStyleH
     }
 
     const pal = getInternalPalette(theme, isLight)
@@ -2150,8 +2165,7 @@ export function createCockpitGaugeController(
       resizeObserver = new ResizeObserver(() => {
         if (!disposed) drawFrame()
       })
-      const observeTarget = (canvas.parentElement ?? canvas) as Element
-      resizeObserver.observe(observeTarget)
+      resizeObserver.observe(canvas as unknown as Element)
     } catch {
       resizeObserver = null
     }
