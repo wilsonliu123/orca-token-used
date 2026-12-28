@@ -65,6 +65,18 @@ import {
   type UiMessages
 } from './i18n'
 import { PROVIDER_LOGO_DATA } from './provider-logos'
+import {
+  buildProviderWindowReadings,
+  createCockpitGaugeController,
+  formatCockpitLocalSubCost,
+  formatCockpitLocalTokensShort,
+  resolveLiveQuotaGaugeSource,
+  type CockpitGaugeController,
+  type CockpitGaugeWindowReading,
+  type CockpitLiveRenderData,
+  type CockpitQuotaRenderData,
+  type ResolvedLiveQuotaGaugeSource
+} from './cockpit-gauges'
 
 export type { PanelTheme }
 export const PANEL_THEMES: readonly PanelTheme[] = [
@@ -1281,10 +1293,11 @@ export function renderStackedChartSvg(buckets: TimeBucket[], msg: UiMessages): s
   `
 }
 
-function renderHeroTpsWaveSvg(agents: readonly LiveAgentCard[]): string {
+const COCKPIT_SOURCE_STORAGE_KEY = 'tp.cockpitQuotaSource'
+
+function aggregateLiveOutSparkline(agents: readonly LiveAgentCard[]): number[] {
   const sampleCount = 16
   const sums = new Array<number>(sampleCount).fill(0)
-  let hasActive = false
   for (const agent of agents) {
     if (agent.state === 'done') continue
     const series = agent.outSeries
@@ -1295,38 +1308,85 @@ function renderHeroTpsWaveSvg(agents: readonly LiveAgentCard[]): string {
       const v = Number(tail[i])
       if (Number.isFinite(v) && v > 0) {
         sums[offset + i] += v
-        hasActive = true
       }
     }
   }
+  return sums
+}
 
-  const w = 196
-  const h = 26
-  const maxVal = Math.max(...sums, 10)
-  const xs: number[] = new Array(sampleCount)
-  const ys: number[] = new Array(sampleCount)
-  for (let i = 0; i < sampleCount; i++) {
-    xs[i] = (i / (sampleCount - 1)) * w
-    const ratio = hasActive ? Math.min(1, sums[i] / maxVal) : 0
-    ys[i] = hasActive ? 22 - ratio * 18 : 22
+function formatCockpitSubResetText(
+  win: CockpitGaugeWindowReading,
+  nowMs: number,
+  msg: UiMessages
+): string {
+  if (win.mode === 'local') {
+    return formatCockpitLocalSubCost(win.localCostUsd)
   }
-  const dLine = buildSmoothSplinePath(xs, ys, 3, 23)
-  const dArea = `${dLine} L ${w},26 L 0,26 Z`
-  const lastY = ys[sampleCount - 1].toFixed(1)
+  if (win.resetsAt && Number.isFinite(win.resetsAt)) {
+    const diff = win.resetsAt - nowMs
+    if (diff > 60_000) {
+      return formatDurationSpan(diff)
+    }
+    return msg.quotaResetSoon
+  }
+  const desc = win.resetDescription?.trim() || ''
+  if (!desc) return ''
+  return desc.replace(/^in\s+/i, '').slice(0, 12)
+}
 
-  return `
-    <svg class="tp-hero-wave" viewBox="0 0 200 26" preserveAspectRatio="none" aria-hidden="true">
-      <defs>
-        <linearGradient id="tp-hero-wave-fill" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="var(--tp-accent)" stop-opacity="0.28"/>
-          <stop offset="100%" stop-color="var(--tp-accent)" stop-opacity="0"/>
-        </linearGradient>
-      </defs>
-      <path fill="url(#tp-hero-wave-fill)" d="${dArea}"/>
-      <path fill="none" stroke="var(--tp-accent)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="${dLine}"/>
-      <circle cx="${w}" cy="${lastY}" r="2.4" fill="var(--tp-accent)" opacity="${hasActive ? '1' : '0.45'}"/>
-    </svg>
-  `
+function formatCockpitWindowBadge(win: CockpitGaugeWindowReading): string {
+  if (win.mode === 'local') {
+    return win.localTokens > 0 ? `LOC · ${formatCockpitLocalTokensShort(win.localTokens)}` : 'LOC'
+  }
+  return `${Math.round(win.percent ?? 0)}%`
+}
+
+function formatCockpitShoulderLabel(resolved: ResolvedLiveQuotaGaugeSource): string {
+  if (resolved.provider === 'antigravity' && resolved.label.startsWith('Antigravity · ')) {
+    return `AG · ${resolved.label.slice('Antigravity · '.length)}`
+  }
+  return resolved.label
+}
+
+function buildLiveCockpitRenderData(
+  snap: DashboardSnapshot,
+  resolved: ResolvedLiveQuotaGaugeSource,
+  msg: UiMessages,
+  nowMs: number
+): CockpitLiveRenderData {
+  const { tokens, tps, agents, subagents = [] } = snap.live
+  const todayTokens = snap.periods.all.day.tokens
+  const liveCacheHit = computeCacheHitPercent(tokens)
+  const activeCount = [...agents, ...subagents].filter((a) => a.state !== 'done').length
+  return {
+    q5Mode: resolved.window5h.mode,
+    q7Mode: resolved.window7d.mode,
+    q5LocalText:
+      resolved.window5h.localTokens > 0
+        ? formatCockpitLocalTokensShort(resolved.window5h.localTokens)
+        : 'LOC',
+    q7LocalText:
+      resolved.window7d.localTokens > 0
+        ? formatCockpitLocalTokensShort(resolved.window7d.localTokens)
+        : 'LOC',
+    q5SubText: formatCockpitSubResetText(resolved.window5h, nowMs, msg),
+    q7SubText: formatCockpitSubResetText(resolved.window7d, nowMs, msg),
+    alertPercent: snap.quotas?.alertPercent ?? null,
+    liveCostText: formatCostDisplay(tokens),
+    todayCostText: formatCostDisplay(todayTokens),
+    avgTpsText: `${tps.avgTps.toFixed(1)}/s`,
+    peakTpsText: `${tps.peakTps.toFixed(1)}/s`,
+    activeTokensText: formatTokens(tokens.total),
+    activeAgentsText: `${activeCount} RUN`,
+    cacheHitText: liveCacheHit !== null ? `${liveCacheHit}%` : '—',
+    avgLabel: msg.avgLabel,
+    peakLabel: msg.peakLabel,
+    liveCostLabel: msg.liveCostLabel,
+    todayLabel: msg.todayCostLabel,
+    tokensLabel: msg.activeTokensLabel,
+    cacheLabel: msg.cacheShort,
+    sparkline: aggregateLiveOutSparkline([...agents, ...subagents])
+  }
 }
 
 function renderLiveView(
@@ -1338,7 +1398,9 @@ function renderLiveView(
   pinnedTipSessionKey: string | null = null,
   finishingEntries: readonly FinishingRacerEntry[] = [],
   slotBySessionKey?: ReadonlyMap<string, number>,
-  isAaa = false
+  isAaa = false,
+  cockpitPinnedSourceId: string | null = null,
+  cockpitProviderMenuOpen = false
 ): string {
   const { tokens, tps, agents, subagents = [] } = snap.live
   const todayTokens = snap.periods.all.day.tokens
@@ -1376,38 +1438,141 @@ function renderLiveView(
     })
   }
 
+  const resolvedQuota = resolveLiveQuotaGaugeSource(snap, cockpitPinnedSourceId)
+  const autoResolved = resolveLiveQuotaGaugeSource(snap, null)
+  const q5TargetVal =
+    resolvedQuota.window5h.mode === 'percent'
+      ? (resolvedQuota.window5h.percent ?? 0)
+      : Math.round(resolvedQuota.window5h.valueNorm * 100)
+  const q7TargetVal =
+    resolvedQuota.window7d.mode === 'percent'
+      ? (resolvedQuota.window7d.percent ?? 0)
+      : Math.round(resolvedQuota.window7d.valueNorm * 100)
+  const dotSev =
+    resolvedQuota.mode === 'local'
+      ? 'local'
+      : resolvedQuota.window5h.severity === 'crit' || resolvedQuota.window7d.severity === 'crit'
+        ? 'crit'
+        : resolvedQuota.window5h.severity === 'warn' || resolvedQuota.window7d.severity === 'warn'
+          ? 'warn'
+          : 'ok'
+  const shoulderLabel = formatCockpitShoulderLabel(resolvedQuota)
+  const providerMenuHtml = cockpitProviderMenuOpen
+    ? `
+      <div class="tp-cockpit-prov-menu" data-tp-cockpit-provider-menu="1" role="listbox">
+        <button
+          type="button"
+          role="option"
+          class="tp-cockpit-prov-opt${!resolvedQuota.pinned ? ' is-selected' : ''}"
+          data-tp-cockpit-provider-opt="auto"
+          aria-selected="${!resolvedQuota.pinned ? 'true' : 'false'}"
+        >
+          <span class="tp-cockpit-opt-name">Auto</span>
+          <span class="tp-cockpit-opt-meta">${escapeHtml(formatCockpitShoulderLabel(autoResolved))}</span>
+        </button>
+        ${resolvedQuota.availableSources
+          .map((opt) => {
+            const isSel = resolvedQuota.pinned && resolvedQuota.sourceId === opt.id
+            const summary = `${formatCockpitWindowBadge(opt.window5h)} / ${formatCockpitWindowBadge(opt.window7d)}`
+            return `
+              <button
+                type="button"
+                role="option"
+                class="tp-cockpit-prov-opt${isSel ? ' is-selected' : ''}"
+                data-tp-cockpit-provider-opt="${escapeHtml(opt.id)}"
+                aria-selected="${isSel ? 'true' : 'false'}"
+              >
+                <span class="tp-cockpit-opt-name">${escapeHtml(opt.label)}</span>
+                <span class="tp-cockpit-opt-meta">${escapeHtml(summary)}</span>
+              </button>
+            `
+          })
+          .join('')}
+        ${
+          resolvedQuota.availableSources.length === 0
+            ? `
+              <button
+                type="button"
+                role="option"
+                class="tp-cockpit-prov-opt${resolvedQuota.pinned && resolvedQuota.sourceId === 'local' ? ' is-selected' : ''}"
+                data-tp-cockpit-provider-opt="local"
+                aria-selected="${resolvedQuota.pinned && resolvedQuota.sourceId === 'local' ? 'true' : 'false'}"
+              >
+                <span class="tp-cockpit-opt-name">Local</span>
+                <span class="tp-cockpit-opt-meta">${escapeHtml(`${formatCockpitWindowBadge(resolvedQuota.window5h)} / ${formatCockpitWindowBadge(resolvedQuota.window7d)}`)}</span>
+              </button>
+            `
+            : ''
+        }
+      </div>
+    `
+    : ''
+
   const liveCacheHit = computeCacheHitPercent(tokens)
-  const liveCacheHtml =
+  const liveCacheMetaHtml =
     liveCacheHit !== null
-      ? ` <span class="tp-hero-sep">·</span> <span class="tp-cache-hit${liveCacheHit < 50 ? ' tp-cache-hit-low' : ''}">${liveCacheHit}%</span>${liveCacheHit < 50 ? `<span class="tp-aaa-status-tag tp-aaa-status-cache-low" data-aaa-cache-low="1">${escapeHtml(msg.aaaStatusTags.cacheLow)}</span>` : ''}`
+      ? `<span class="tp-cockpit-cache-meta"><span class="tp-cache-hit${liveCacheHit < 50 ? ' tp-cache-hit-low' : ''}">${escapeHtml(msg.cacheShort)} ${liveCacheHit}%</span>${liveCacheHit < 50 ? `<span class="tp-aaa-status-tag tp-aaa-status-cache-low" data-aaa-cache-low="1">${escapeHtml(msg.aaaStatusTags.cacheLow)}</span>` : ''}</span>`
       : ''
+
+  const cockpitAriaLabel = `${msg.liveTpsLabel} ${tps.liveTps.toFixed(1)} tok/s · ${msg.peakLabel} ${tps.peakTps.toFixed(1)} · ${msg.avgLabel} ${tps.avgTps.toFixed(1)} · ${msg.liveCostLabel} ${formatCostDisplay(tokens)} · ${msg.activeTokensLabel} ${formatTokens(tokens.total)} · ${resolvedQuota.label} 5h ${formatCockpitWindowBadge(resolvedQuota.window5h)} 7d ${formatCockpitWindowBadge(resolvedQuota.window7d)}`
 
   const kpiHtml = `
     <div class="tp-live-kpi-sticky">
-      <div class="tp-live-hero">
-        <div class="tp-hero-left">
-          <div class="tp-kpi-label">${escapeHtml(msg.liveTpsLabel)}</div>
-          <div class="tp-hero-tps">
-            <span class="tp-kpi-value tp-kpi-tps">${tps.liveTps.toFixed(1)}</span>
-            <span class="tp-hero-unit">tok/s</span>
+      <div class="tp-cockpit-wrap">
+        <div
+          class="tp-cockpit-box"
+          data-tp-cockpit="live"
+          data-tp-cockpit-source="${escapeHtml(resolvedQuota.sourceId)}"
+          data-tp-cockpit-pinned="${resolvedQuota.pinned ? '1' : '0'}"
+        >
+          <div class="tp-cockpit-shoulder">
+            <div class="tp-cockpit-provider-wrap" data-tp-cockpit-provider-wrap="1">
+              <button
+                type="button"
+                class="tp-cockpit-prov-btn${resolvedQuota.pinned ? ' is-pinned' : ''}"
+                data-tp-cockpit-provider-btn="1"
+                aria-haspopup="listbox"
+                aria-expanded="${cockpitProviderMenuOpen ? 'true' : 'false'}"
+                title="${escapeHtml(resolvedQuota.label)}"
+              >
+                <span class="tp-cockpit-prov-dot tp-cockpit-dot-${dotSev}" aria-hidden="true"></span>
+                <span class="tp-cockpit-prov-label">${escapeHtml(shoulderLabel)}</span>
+                <span class="tp-cockpit-prov-caret" aria-hidden="true">▾</span>
+              </button>
+              ${providerMenuHtml}
+            </div>
+            <div class="tp-cockpit-today-pill" title="${escapeHtml(`${msg.liveCostLabel} ${formatCostDisplay(tokens)}`)}">
+              <span>${escapeHtml(msg.todayCostLabel)}</span>
+              <span class="tp-cockpit-today-val">${renderCostInlineHtml(todayTokens, msg)}</span>
+            </div>
           </div>
-          ${renderHeroTpsWaveSvg([...agents, ...subagents])}
-          <div class="tp-kpi-meta">${escapeHtml(msg.peakLabel)} ${tps.peakTps.toFixed(1)} · ${escapeHtml(msg.avgLabel)} ${tps.avgTps.toFixed(1)}</div>
+          <div class="tp-cockpit-canvas-host" data-tp-cockpit-canvas-host="live">
+            <canvas
+              class="tp-cockpit-canvas"
+              data-tp-cockpit-canvas="live"
+              data-tp-tps-value="${tps.liveTps.toFixed(2)}"
+              data-tp-q5-value="${q5TargetVal.toFixed(2)}"
+              data-tp-q7-value="${q7TargetVal.toFixed(2)}"
+              role="img"
+              aria-label="${escapeHtml(cockpitAriaLabel)}"
+            ></canvas>
+          </div>
+          <div class="tp-live-token-bar tp-cockpit-token-bar" data-tp-cockpit-token-bar="1">
+            ${renderTricolorBar(tokens, msg, false)}
+            <div class="tp-cockpit-token-legend-row">
+              <div class="tp-tri-legend">
+                <span><i class="tp-dot" style="background:var(--tp-in)"></i>${escapeHtml(msg.inputShort)} ${formatTokens(tokens.input + tokens.cacheWrite)}</span>
+                <span><i class="tp-dot" style="background:var(--tp-cache)"></i>${escapeHtml(msg.cacheShort)} ${formatTokens(tokens.cacheRead)}</span>
+                <span><i class="tp-dot" style="background:var(--tp-out)"></i>${escapeHtml(msg.outputShort)} ${formatTokens(tokens.output + tokens.reasoning)}</span>
+              </div>
+              ${liveCacheMetaHtml}
+            </div>
+            <div class="tp-cockpit-narrow-telemetry">
+              <span>${escapeHtml(msg.peakLabel)} ${tps.peakTps.toFixed(1)}/s · ${escapeHtml(msg.avgLabel)} ${tps.avgTps.toFixed(1)}/s</span>
+              <span>${formatTokens(tokens.total)} tok</span>
+            </div>
+          </div>
         </div>
-        <div class="tp-hero-right">
-          <div class="tp-hero-metric">
-            <div class="tp-kpi-label">${escapeHtml(msg.liveCostLabel)}</div>
-            ${renderCostKpiHtml(tokens, msg)}
-            <div class="tp-kpi-meta">${escapeHtml(msg.todayCostLabel)} ${renderCostInlineHtml(todayTokens, msg)}</div>
-          </div>
-          <div class="tp-hero-metric">
-            <div class="tp-kpi-label">${escapeHtml(msg.activeTokensLabel)}</div>
-            <div class="tp-hero-tok-val">${formatTokens(tokens.total)}${liveCacheHtml}</div>
-          </div>
-        </div>
-      </div>
-      <div class="tp-live-token-bar">
-        ${renderTricolorBar(tokens, msg, true)}
       </div>
       ${raceTrackHtml}
     </div>
@@ -2290,13 +2455,15 @@ function renderQuotaNaTile(
   const creditsHtml = resetCredits
     ? `<div class="tp-quota-credits-pill">${escapeHtml(formatResetCreditsSummary(resetCredits, nowMs, msg))}</div>`
     : ''
+  const shortHint = hint.split('·')[0].trim().replace(/\s+plan$/i, '') || hint
   return `
-    <div class="tp-quota-na-tile">
+    <div class="tp-quota-na-tile" title="${escapeHtml(hint)}">
       <div class="tp-quota-na-head">
         <span class="tp-quota-window-title">${escapeHtml(windowLabel)}</span>
         <span class="tp-quota-na-badge">${escapeHtml(msg.quotaNotApplicable)}</span>
       </div>
       <div class="tp-quota-na-hint">${escapeHtml(hint)}</div>
+      <span class="tp-quota-na-short" aria-hidden="true">· ${escapeHtml(shortHint)}</span>
       ${creditsHtml}
     </div>
   `
@@ -2553,12 +2720,45 @@ function renderLocalOnlyVisuals(
   `
 }
 
+function renderQuota3dCanvasHtml(
+  sourceId: string,
+  title: string,
+  window5h: CockpitGaugeWindowReading,
+  window7d: CockpitGaugeWindowReading
+): string {
+  const q5Label = formatCockpitWindowBadge(window5h)
+  const q7Label = formatCockpitWindowBadge(window7d)
+  const q5Val =
+    window5h.mode === 'percent' ? (window5h.percent ?? 0) : Math.round(window5h.valueNorm * 100)
+  const q7Val =
+    window7d.mode === 'percent' ? (window7d.percent ?? 0) : Math.round(window7d.valueNorm * 100)
+  return `
+    <div class="tp-quota-3d-host" data-tp-quota-gauge-host="${escapeHtml(sourceId)}">
+      <canvas
+        class="tp-quota-3d-canvas"
+        data-tp-quota-gauge-canvas="${escapeHtml(sourceId)}"
+        data-tp-quota-5h-mode="${window5h.mode}"
+        data-tp-quota-7d-mode="${window7d.mode}"
+        data-tp-quota-5h-label="${escapeHtml(q5Label)}"
+        data-tp-quota-7d-label="${escapeHtml(q7Label)}"
+        data-tp-q5-value="${q5Val.toFixed(2)}"
+        data-tp-q7-value="${q7Val.toFixed(2)}"
+        role="img"
+        aria-label="${escapeHtml(`${title} · 5h ${q5Label} · 7d ${q7Label}`)}"
+      ></canvas>
+    </div>
+  `
+}
+
 function renderQuotaPoolSection(
+  provider: QuotaProviderSnapshot,
   pool: QuotaPool,
   msg: UiMessages,
   nowMs: number,
   alertPercent?: number | null
 ): string {
+  const { window5h, window7d } = buildProviderWindowReadings(provider, pool, alertPercent)
+  const sourceId = `${provider.provider}:${pool.id}`
   const leftTile = pool.session
     ? renderQuotaWindowTile(pool.session, msg.quota5hLabel, msg, nowMs, alertPercent)
     : renderQuotaNaTile(msg.quota5hLabel, msg.quotaWeeklyOnlyHint, null, msg, nowMs)
@@ -2571,7 +2771,8 @@ function renderQuotaPoolSection(
       <div class="tp-quota-pool-title">
         <span>${escapeHtml(pool.label)}</span>
       </div>
-      <div class="tp-quota-gauge-grid">
+      ${renderQuota3dCanvasHtml(sourceId, `${provider.label} · ${pool.label}`, window5h, window7d)}
+      <div class="tp-quota-gauge-grid tp-quota-telemetry-strip">
         ${leftTile}
         ${rightTile}
       </div>
@@ -2635,10 +2836,13 @@ function renderQuotaProviderCard(
     `
   } else if (p.pools.length > 0) {
     bodyHtml = `
-      ${p.pools.map((pool) => renderQuotaPoolSection(pool, msg, nowMs, alertPercent)).join('')}
+      <div class="tp-quota-pools-grid">
+        ${p.pools.map((pool) => renderQuotaPoolSection(p, pool, msg, nowMs, alertPercent)).join('')}
+      </div>
       ${renderLocalUsageCompactStrip(p.local, msg)}
     `
   } else if (p.status === 'ok' && (p.session !== null || p.weekly !== null)) {
+    const { window5h, window7d } = buildProviderWindowReadings(p, null, alertPercent)
     const leftTile = p.session
       ? renderQuotaWindowTile(p.session, msg.quota5hLabel, msg, nowMs, alertPercent)
       : renderQuotaNaTile(msg.quota5hLabel, msg.quotaWeeklyOnlyHint, p.resetCredits, msg, nowMs)
@@ -2651,7 +2855,8 @@ function renderQuotaProviderCard(
         : ''
 
     bodyHtml = `
-      <div class="tp-quota-gauge-grid">
+      ${renderQuota3dCanvasHtml(p.provider, p.label, window5h, window7d)}
+      <div class="tp-quota-gauge-grid tp-quota-telemetry-strip">
         ${leftTile}
         ${rightTile}
       </div>
@@ -2704,7 +2909,7 @@ function renderQuotaProviderCard(
     : `<span class="tp-quota-status-pill tp-quota-status-${escapeHtml(p.status)}">${escapeHtml(statusLabel)}</span>`
 
   return `
-    <section class="tp-quota-card" aria-label="${escapeHtml(p.label)}">
+    <section class="tp-quota-card${p.pools.length > 1 ? ' tp-quota-card-multi-pool' : ''}" aria-label="${escapeHtml(p.label)}">
       <div class="tp-quota-card-hdr">
         <div class="tp-quota-provider-id">
           ${quotaProviderLogoHtml(p.provider)}
@@ -2799,7 +3004,7 @@ export function renderQuotasView(
     <div class="tp-quota-list">
       ${toolbarHtml}
       ${errorBannerHtml}
-      ${cardsHtml || `<div class="tp-empty">${escapeHtml(quotasOff ? msg.quotaSourceOff : msg.quotaNoDataLabel)}</div>`}
+      ${cardsHtml ? `<div class="tp-quota-cards-grid">${cardsHtml}</div>` : `<div class="tp-empty">${escapeHtml(quotasOff ? msg.quotaSourceOff : msg.quotaNoDataLabel)}</div>`}
     </div>
   `
 }
@@ -2915,6 +3120,8 @@ interface DashboardShellParams {
   isSyncingPricing?: boolean
   quotasError?: string | null
   collapsedGroups?: CollapsedGroups
+  cockpitPinnedSourceId?: string | null
+  cockpitProviderMenuOpen?: boolean
   statusAnnouncement?: string
   nowMs?: number
 }
@@ -2953,7 +3160,9 @@ function renderDashboardShellParts(params: DashboardShellParams): DashboardShell
     isRefreshingQuotas = false,
     isSyncingPricing = false,
     quotasError = null,
-    collapsedGroups = {}
+    collapsedGroups = {},
+    cockpitPinnedSourceId = null,
+    cockpitProviderMenuOpen = false
   } = params
   const nowMs = params.nowMs ?? Date.now()
   const msg = getMessages(locale)
@@ -3019,7 +3228,9 @@ function renderDashboardShellParts(params: DashboardShellParams): DashboardShell
           pinnedTipSessionKey,
           finishingEntries,
           slotBySessionKey,
-          normalizedTheme === 'aaa'
+          normalizedTheme === 'aaa',
+          cockpitPinnedSourceId,
+          cockpitProviderMenuOpen
         )
       }
     } else if (tab === 'sessions') {
@@ -3426,6 +3637,8 @@ export interface PanelRenderSignatureInput {
   collapsedGroups: CollapsedGroups
   themeRevision: number
   quotasRevision: number
+  cockpitPinnedSourceId?: string | null
+  cockpitProviderMenuOpen?: boolean
 }
 
 export function computePanelRenderSignature(input: PanelRenderSignatureInput): string {
@@ -3473,7 +3686,9 @@ export function computePanelRenderSignature(input: PanelRenderSignatureInput): s
     input.quotasError,
     collapsedSig,
     input.themeRevision,
-    input.quotasRevision
+    input.quotasRevision,
+    input.cockpitPinnedSourceId ?? null,
+    Boolean(input.cockpitProviderMenuOpen)
   ])
 }
 
@@ -3549,6 +3764,13 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
   let localeSyncInFlight = false
   let livePollInFlight = false
   let collapsedGroups: Record<string, boolean> = {}
+  let cockpitPinnedSourceId: string | null = null
+  let cockpitProviderMenuOpen = false
+  let liveCockpitEntry: { canvas: HTMLCanvasElement; ctrl: CockpitGaugeController } | null = null
+  const quotaGaugeEntries = new Map<
+    string,
+    { canvas: HTMLCanvasElement; ctrl: CockpitGaugeController }
+  >()
 
   interface StreamSecSample {
     outTarget: number
@@ -3593,6 +3815,10 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
     if (savedGroups) {
       const parsed = JSON.parse(savedGroups)
       if (parsed && typeof parsed === 'object') collapsedGroups = parsed
+    }
+    const savedCockpitSource = localStorage.getItem(COCKPIT_SOURCE_STORAGE_KEY)
+    if (savedCockpitSource && savedCockpitSource !== 'auto') {
+      cockpitPinnedSourceId = savedCockpitSource
     }
   } catch {
     // Ignore storage access errors in strict frames
@@ -3698,6 +3924,240 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
       mediaMatches = false
     }
     return shouldReducePanelMotion(currentTheme, mediaMatches)
+  }
+
+  function isOrcaHostLight(): boolean {
+    if (typeof document === 'undefined') return false
+    const cl = document.documentElement?.classList
+    return Boolean(cl && typeof cl.contains === 'function' && cl.contains('light'))
+  }
+
+  function disposeAllCockpitControllers(): void {
+    if (liveCockpitEntry) {
+      liveCockpitEntry.ctrl.dispose()
+      liveCockpitEntry = null
+    }
+    for (const entry of quotaGaugeEntries.values()) {
+      entry.ctrl.dispose()
+    }
+    quotaGaugeEntries.clear()
+  }
+
+  function patchMainBodyPreservingCanvases(mainEl: HTMLElement, nextHtml: string): void {
+    let preservedLive: HTMLCanvasElement | null = null
+    const preservedQuotas = new Map<string, HTMLCanvasElement>()
+
+    if (typeof mainEl.querySelector === 'function') {
+      preservedLive = mainEl.querySelector<HTMLCanvasElement>('canvas[data-tp-cockpit-canvas="live"]')
+    }
+    if (typeof mainEl.querySelectorAll === 'function') {
+      for (const el of Array.from(
+        mainEl.querySelectorAll<HTMLCanvasElement>('canvas[data-tp-quota-gauge-canvas]')
+      )) {
+        const id = el.getAttribute('data-tp-quota-gauge-canvas')
+        if (id) preservedQuotas.set(id, el)
+      }
+    }
+
+    mainEl.innerHTML = nextHtml
+
+    if (preservedLive && typeof mainEl.querySelector === 'function') {
+      const freshLive = mainEl.querySelector<HTMLCanvasElement>('canvas[data-tp-cockpit-canvas="live"]')
+      if (freshLive && freshLive !== preservedLive) {
+        const ariaLabel = freshLive.getAttribute('aria-label')
+        if (ariaLabel !== null) preservedLive.setAttribute('aria-label', ariaLabel)
+        if (typeof freshLive.replaceWith === 'function') {
+          freshLive.replaceWith(preservedLive)
+        } else if (freshLive.parentNode && typeof freshLive.parentNode.replaceChild === 'function') {
+          freshLive.parentNode.replaceChild(preservedLive, freshLive)
+        }
+      }
+    }
+
+    if (preservedQuotas.size > 0 && typeof mainEl.querySelectorAll === 'function') {
+      for (const freshQuota of Array.from(
+        mainEl.querySelectorAll<HTMLCanvasElement>('canvas[data-tp-quota-gauge-canvas]')
+      )) {
+        const id = freshQuota.getAttribute('data-tp-quota-gauge-canvas')
+        const prev = id ? preservedQuotas.get(id) : undefined
+        if (!prev || prev === freshQuota) continue
+        for (const attr of [
+          'data-tp-quota-5h-mode',
+          'data-tp-quota-7d-mode',
+          'data-tp-quota-5h-label',
+          'data-tp-quota-7d-label',
+          'aria-label'
+        ]) {
+          const v = freshQuota.getAttribute(attr)
+          if (v !== null) prev.setAttribute(attr, v)
+        }
+        if (typeof freshQuota.replaceWith === 'function') {
+          freshQuota.replaceWith(prev)
+        } else if (freshQuota.parentNode && typeof freshQuota.parentNode.replaceChild === 'function') {
+          freshQuota.parentNode.replaceChild(prev, freshQuota)
+        }
+      }
+    }
+  }
+
+  function syncCockpitGaugeControllers(renderNowMs: number): void {
+    if (!appRoot) return
+    const isLight = isOrcaHostLight()
+    const reduced = prefersReducedMotion()
+    const msg = getMessages(resolveEffectiveLocale())
+
+    // 1. Live 3D triple-barrel cockpit canvas
+    const liveCanvas =
+      currentTab === 'live' && !selectedLiveAgentKey && typeof appRoot.querySelector === 'function'
+        ? appRoot.querySelector<HTMLCanvasElement>('canvas[data-tp-cockpit-canvas="live"]')
+        : null
+
+    if (!liveCanvas || !snapshot) {
+      if (liveCockpitEntry) {
+        liveCockpitEntry.ctrl.dispose()
+        liveCockpitEntry = null
+      }
+    } else {
+      const resolved = resolveLiveQuotaGaugeSource(snapshot, cockpitPinnedSourceId)
+      const liveData = buildLiveCockpitRenderData(snapshot, resolved, msg, renderNowMs)
+      const tps = Math.max(0, Number(snapshot.live.tps.liveTps) || 0)
+      const q5 =
+        resolved.window5h.mode === 'percent'
+          ? (resolved.window5h.percent ?? 0)
+          : Math.round(resolved.window5h.valueNorm * 100)
+      const q7 =
+        resolved.window7d.mode === 'percent'
+          ? (resolved.window7d.percent ?? 0)
+          : Math.round(resolved.window7d.valueNorm * 100)
+
+      if (liveCockpitEntry && liveCockpitEntry.canvas === liveCanvas) {
+        liveCockpitEntry.ctrl.setRenderData({ liveData })
+        liveCockpitEntry.ctrl.setVisualConfig({
+          theme: currentTheme,
+          isLight,
+          prefersReducedMotion: reduced
+        })
+        liveCockpitEntry.ctrl.setTargets({ tps, q5, q7 })
+        if (!liveCockpitEntry.ctrl.isAnimating()) {
+          liveCockpitEntry.ctrl.renderNow()
+        }
+      } else {
+        if (liveCockpitEntry) {
+          liveCockpitEntry.ctrl.dispose()
+        }
+        const ctrl = createCockpitGaugeController({
+          canvas: liveCanvas,
+          mode: 'live',
+          theme: currentTheme,
+          isLight,
+          prefersReducedMotion: reduced,
+          liveData
+        })
+        liveCockpitEntry = { canvas: liveCanvas, ctrl }
+        ctrl.setTargets({ tps, q5, q7 })
+        if (!ctrl.isAnimating()) {
+          ctrl.renderNow()
+        }
+      }
+    }
+
+    // 2. Quotas 3D twin-barrel canvases
+    const activeQuotaCanvases = new Map<string, HTMLCanvasElement>()
+    if (
+      currentTab === 'quotas' &&
+      snapshot?.quotas &&
+      typeof appRoot.querySelectorAll === 'function'
+    ) {
+      for (const el of Array.from(
+        appRoot.querySelectorAll<HTMLCanvasElement>('canvas[data-tp-quota-gauge-canvas]')
+      )) {
+        const id = el.getAttribute('data-tp-quota-gauge-canvas')
+        if (id) activeQuotaCanvases.set(id, el)
+      }
+    }
+
+    for (const [id, entry] of quotaGaugeEntries.entries()) {
+      const nextCanvas = activeQuotaCanvases.get(id)
+      if (!nextCanvas || nextCanvas !== entry.canvas) {
+        entry.ctrl.dispose()
+        quotaGaugeEntries.delete(id)
+      }
+    }
+
+    if (activeQuotaCanvases.size > 0 && snapshot?.quotas) {
+      const alertPct = snapshot.quotas.alertPercent ?? null
+      const readingsById = new Map<
+        string,
+        { window5h: CockpitGaugeWindowReading; window7d: CockpitGaugeWindowReading }
+      >()
+      for (const p of snapshot.quotas.providers) {
+        if (p.pools.length > 0) {
+          for (const pool of p.pools) {
+            readingsById.set(
+              `${p.provider}:${pool.id}`,
+              buildProviderWindowReadings(p, pool, alertPct)
+            )
+          }
+        } else {
+          readingsById.set(p.provider, buildProviderWindowReadings(p, null, alertPct))
+        }
+      }
+
+      for (const [id, canvas] of activeQuotaCanvases.entries()) {
+        const pair = readingsById.get(id)
+        if (!pair) continue
+        const { window5h, window7d } = pair
+        const q5 =
+          window5h.mode === 'percent'
+            ? (window5h.percent ?? 0)
+            : Math.round(window5h.valueNorm * 100)
+        const q7 =
+          window7d.mode === 'percent'
+            ? (window7d.percent ?? 0)
+            : Math.round(window7d.valueNorm * 100)
+        const quotaData: CockpitQuotaRenderData = {
+          q5Mode: window5h.mode,
+          q7Mode: window7d.mode,
+          q5LocalText:
+            window5h.localTokens > 0 ? formatCockpitLocalTokensShort(window5h.localTokens) : 'LOC',
+          q7LocalText:
+            window7d.localTokens > 0 ? formatCockpitLocalTokensShort(window7d.localTokens) : 'LOC',
+          q5SubText: formatCockpitSubResetText(window5h, renderNowMs, msg),
+          q7SubText: formatCockpitSubResetText(window7d, renderNowMs, msg),
+          q5Title: '5h',
+          q7Title: '7d',
+          alertPercent: alertPct
+        }
+
+        const existing = quotaGaugeEntries.get(id)
+        if (existing && existing.canvas === canvas) {
+          existing.ctrl.setRenderData({ quotaData })
+          existing.ctrl.setVisualConfig({
+            theme: currentTheme,
+            isLight,
+            prefersReducedMotion: reduced
+          })
+          existing.ctrl.setTargets({ tps: 0, q5, q7 })
+          if (!existing.ctrl.isAnimating()) {
+            existing.ctrl.renderNow()
+          }
+        } else {
+          const ctrl = createCockpitGaugeController({
+            canvas,
+            mode: 'quota',
+            theme: currentTheme,
+            isLight,
+            prefersReducedMotion: reduced,
+            quotaData
+          })
+          quotaGaugeEntries.set(id, { canvas, ctrl })
+          ctrl.setTargets({ tps: 0, q5, q7 })
+          if (!ctrl.isAnimating()) {
+            ctrl.renderNow()
+          }
+        }
+      }
+    }
   }
 
   function stopFinishAnimTimer(): void {
@@ -4488,7 +4948,9 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
       quotasError,
       collapsedGroups,
       themeRevision,
-      quotasRevision
+      quotasRevision,
+      cockpitPinnedSourceId,
+      cockpitProviderMenuOpen
     })
     if (nextRenderSignature === lastRenderSignature) {
       return
@@ -4522,6 +4984,8 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
       isSyncingPricing,
       quotasError,
       collapsedGroups,
+      cockpitPinnedSourceId,
+      cockpitProviderMenuOpen,
       nowMs: renderNowMs
     })
 
@@ -4635,7 +5099,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
       // 3. Patch main content and footer slots only when their HTML changed
       mainChanged = parts.mainBodyHtml !== lastMainBodyHtml
       if (mainChanged) {
-        mainEl.innerHTML = parts.mainBodyHtml
+        patchMainBodyPreservingCanvases(mainEl, parts.mainBodyHtml)
         lastMainBodyHtml = parts.mainBodyHtml
       }
       if (parts.pricingFooterHtml !== lastFooterHtml) {
@@ -4700,6 +5164,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
     if (navChanged) {
       syncLiquidGlassNavThumb(true)
     }
+    syncCockpitGaugeControllers(renderNowMs)
     applySpotlightDom()
     syncBgElapsedTimer()
   }
@@ -4919,6 +5384,35 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
       renderApp()
     }
 
+    const cockpitProvOptBtn = target.closest<HTMLButtonElement>('[data-tp-cockpit-provider-opt]')
+    if (cockpitProvOptBtn) {
+      if (typeof ev.stopPropagation === 'function') ev.stopPropagation()
+      const opt = (cockpitProvOptBtn.dataset.tpCockpitProviderOpt ?? 'auto').trim()
+      cockpitPinnedSourceId = !opt || opt === 'auto' ? null : opt
+      cockpitProviderMenuOpen = false
+      try {
+        localStorage.setItem(COCKPIT_SOURCE_STORAGE_KEY, cockpitPinnedSourceId ?? 'auto')
+      } catch {
+        // Ignore storage errors in strict frames
+      }
+      renderApp()
+      return
+    }
+
+    const cockpitProvBtn = target.closest<HTMLButtonElement>('[data-tp-cockpit-provider-btn]')
+    if (cockpitProvBtn) {
+      if (typeof ev.stopPropagation === 'function') ev.stopPropagation()
+      if (themeMenuOpen) themeMenuOpen = false
+      cockpitProviderMenuOpen = !cockpitProviderMenuOpen
+      renderApp()
+      return
+    }
+
+    if (cockpitProviderMenuOpen && !target.closest('[data-tp-cockpit-provider-wrap]')) {
+      cockpitProviderMenuOpen = false
+      renderApp()
+    }
+
     if (target.closest('[data-live-back]')) {
       selectLiveAgent(null)
       return
@@ -4994,6 +5488,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
           selectedLiveAgentKey = null
           liveDetailAgent = null
           hoveredSpotlight = null
+          cockpitProviderMenuOpen = false
         } else {
           syncRaceFinishAnimations(snapshot, Date.now())
         }
@@ -5286,6 +5781,12 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
   }
 
   const handleDocumentKeydown = (ev: KeyboardEvent): void => {
+    if (ev.key === 'Escape' && cockpitProviderMenuOpen) {
+      if (typeof ev.preventDefault === 'function') ev.preventDefault()
+      cockpitProviderMenuOpen = false
+      renderApp()
+      return
+    }
     const action = resolveLiveEscapeAction({
       key: ev.key,
       currentTab,
@@ -5325,8 +5826,14 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
   document.addEventListener('keydown', handleDocumentKeydown)
 
   const handleDocumentClick = (ev: MouseEvent): void => {
-    if (!themeMenuOpen) return
     const target = ev.target as HTMLElement | null
+    if (cockpitProviderMenuOpen) {
+      if (!target || typeof target.closest !== 'function' || !target.closest('[data-tp-cockpit-provider-wrap]')) {
+        cockpitProviderMenuOpen = false
+        renderApp()
+      }
+    }
+    if (!themeMenuOpen) return
     if (target && typeof target.closest === 'function' && target.closest('[data-theme-menu-wrap]')) {
       return
     }
@@ -5597,6 +6104,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
       activeWindowResizeHandler = null
     }
     stopStreamRaf()
+    disposeAllCockpitControllers()
   })
 
   renderApp()
