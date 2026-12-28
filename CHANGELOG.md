@@ -2,6 +2,30 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.5.0] - 2026-12-28
+
+### Added
+
+- **Photorealistic 3D GT3 Racing Cockpit gauges for Live & Quotas (#63)**: Replaced flat hero KPI and micro-arc quota readouts with a pure Canvas 2D-PBR GT3 instrument renderer (`src/panel/cockpit-gauges.ts`, `src/panel/app.ts`, `src/panel/styles.css`):
+  - **Live triple-barrel cockpit**: Woven 2×2 carbon-fiber (dark) / brushed silver aluminum (light) faceplate housing a central spring-driven TPS tachometer flanked by 5-hour and 7-day quota dials, with responsive `@container (min-width: 560px)` wide side telemetry wings (`TELEMETRY` / `SESSION` + sparkline) and a compact 360px narrow telemetry strip, direct canvas `ResizeObserver`, strict `0-rAF` idle rendering, and zero new `backdrop-filter` layers.
+  - **Quotas 3D twin-barrel gauges**: Renders synchronized 5h / 7d 3D twin-barrel gauges across Claude, Codex (with honest `5h·LOC` rolling local tokens & USD when a provider has no 5-hour window — never faking `0%`), and Antigravity multi-pool grids (`Gemini Models` and `Claude and GPT models`), backed by 22 locked acceptance tests in `src/cockpit-gauges.acceptance.test.ts`.
+- **Photorealistic 3/4 3D F1 Live Race cars, textured asphalt & beveled curbs (#64)**: Upgraded the Live Race track (`src/panel/race-car-3d.ts`, `src/panel/race.ts`, `src/panel/app.ts`, `src/panel/styles.css`) from flat 2D silhouettes to HiDPI supersampled 3/4 elevated-perspective 3D F1 cars (`58×27` main chassis, `30×14` wingman LOD) with deep-dish rims, halo, clearcoat highlights, brake glow, and exhaust wake:
+  - **Procedural asphalt & 3D F1 curbs**: Renders textured asphalt grain with beveled red-and-white F1 curbs, high-contrast F1 timing badges, a bounded LRU sprite cache cleared on `pagehide` alongside `disposeAllCockpitControllers()`, defensive partial Canvas 2D context guards, strict `0-rAF` painting, 6-theme visual palettes (`orca-dark`, `orca-light`, `glass-dark`, `glass-light`, `terminal`, `aaa`), and 15 locked acceptance tests in `src/live-race-3d-car.acceptance.test.ts`.
+
+### Fixed
+
+- **All-Light Daylight polish across `Orca Light` & `Liquid Glass · Light` (#65)**: Eliminated dark surface slabs on light themes in `src/panel/cockpit-gauges.ts` and `src/panel/styles.css`:
+  - Replaced dark cockpit side-wing panels with frosted white-silver recessed aluminum insets and switched Live & Quotas inner dial digital windows to reflective silver-LCD insets with WCAG AA-calibrated daylight ink.
+  - Upgraded light-mode Live Race F1 timing badges (`.tp-car-badge`) to frosted white-silver daylight pills with high-contrast charcoal digits (`>= 10:1`), preserved `3.5px` team-color left strips, harmonized `waiting`/`blocked` borders (keeping the crimson alert ring intact), 100% non-light theme isolation, and 6 regression tests in `src/cockpit-light-theme.test.ts` (bringing the suite to 291 tests across 21 test files).
+
+### Changed
+
+- **Refreshed desensitized showcase screenshots**: Regenerated directory listing and README screenshots (`assets/token-pulse-*.png`, `assets/user-*.png`) directly from the compiled `v0.5.0` UI using 100% synthetic demo data across Dark, All-Light Daylight (`Orca Light` & `Liquid Glass · Light`), Quotas 3D twin-barrel gauges, Live I/O detail, Sessions, and Stats.
+
+### Notes
+
+- **Rollback note**: No manifest capabilities (still 6), settings, or storage schemas changed in `v0.5.0`; rolling back is a clean `git revert`.
+
 ## [0.4.4] - 2026-12-26
 
 ### Fixed

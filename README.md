@@ -15,8 +15,10 @@ The plugin uses Orca's `trusted-worker` profile. Orca will show the requested ac
 ## Features
 
 - Compact 4-tab navigation (**Live**, **Sessions**, **Stats** with Today/Week/Month switcher, and **Quotas**) with a slim sticky tab bar (persistent header and navigation shell patched in place across background refreshes with zero tab flicker, roving `tabindex`, and `ArrowLeft`/`ArrowRight` keyboard navigation), `>=24×24px` interactive hit targets (WCAG 2.2 AA `2.5.8`), locale-aware CJK typography and font fallbacks (`zh-TW`/`zh-CN`/`ja`/`ko`), and de-carded hairline telemetry layouts (`1px` dividers, `2px` left status/agent accent rails, `tabular-nums` alignment, and Scheme A cross-plugin semantic colors aligned with Bot Fleet across native light/dark Orca themes) engineered for 360px sidebars.
-- Frameless **Live Race** dynamic multi-lane F1 track (1 car per horizontal lane, expanding smoothly up to 6 lanes and internally scrollable at 7+ lanes with preserved scroll position) with a sticky zero-collision `[1]`–`[8]` numbered car slot pool (`9+` overflow uses hollow inverted rings and diagonal chassis stripes), 1:1 top-to-bottom numbered badges across the Leader readout, track cars, and Live Session rows (hollow `↳ N·a` badges for nested subagent wingmen, neutral `✓` chips for completed sessions), theme-aware high-contrast F1 tire rims, tread highlights, suspension axles, and wings across Orca Light, Orca Dark, Liquid Glass Light/Dark (frosted ice-groove track with 8 calibrated high-contrast racing car colors), Terminal, and Low-Vision 3A, inline orthogonal state indicators (`working`, `thinking`, `waiting`, `blocked`, plus a 4-phase checkered finish animation with 0px right-edge clipping and `prefers-reduced-motion`/3A support), neutral-marked text-underline **Orcabot** filters, bidirectional hover/focus spotlight with an unclipped external tooltip portal, click-to-open Live I/O detail, `>= 2px` `:focus-visible` outlines, and full 6-locale labels.
-- Asymmetric frameless Live Hero telemetry (Live TPS with inline waveform, Active/Today cost, Active Tokens & Cache %) plus live output and input 60-second waveforms with inline back navigation and automatic 1-second discrete waveform updates under `prefers-reduced-motion` and Low-Vision 3A.
+- **3D GT3 Racing Cockpit** on **Live** and **Quotas**: Pure Canvas 2D-PBR triple-barrel tachometer + 5h/7d quota instrument cluster on Live (carbon-fiber dark / brushed-silver daylight faceplate, damped spring needles, responsive `560px+` side `TELEMETRY` / `SESSION` wings, `360px` compact telemetry strip, strict `0-rAF` idle overhead, zero new `backdrop-filter`) paired with synchronized **Quotas 3D twin-barrel gauges** across Claude, Codex (with honest `5h·LOC` rolling local tokens & USD whenever a provider lacks a 5-hour window — never faking `0%`), and Antigravity multi-pool grids (`Gemini Models` & `Claude and GPT models`).
+- Frameless **Live Race** dynamic multi-lane **3/4 3D F1 track** (1 car per horizontal lane, expanding smoothly up to 6 lanes and internally scrollable at 7+ lanes with preserved scroll position) featuring HiDPI PBR 3/4 elevated-perspective 3D F1 cars (`58×27` main chassis, `30×14` wingman LOD, bounded LRU sprite cache), textured procedural asphalt with beveled 3D F1 curbs, high-contrast F1 timing badges (carbon on dark, frosted daylight silver on light), a sticky zero-collision `[1]`–`[8]` numbered car slot pool (`9+` overflow uses hollow inverted rings and diagonal chassis stripes), 1:1 top-to-bottom numbered badges across the Leader readout, track cars, and Live Session rows (hollow `↳ N·a` badges for nested subagent wingmen, neutral `✓` chips for completed sessions), calibrated 6-theme palettes across **Orca Dark**, **Orca Light**, **Liquid Glass · Dark**, **Liquid Glass · Light** (frosted ice-groove track with 8 calibrated high-contrast racing car colors), **Terminal**, and **Low-Vision 3A**, inline orthogonal state indicators (`working`, `thinking`, `waiting`, `blocked`, plus a 4-phase checkered finish animation with 0px right-edge clipping and `prefers-reduced-motion`/3A support), neutral-marked text-underline **Orcabot** filters, bidirectional hover/focus spotlight with an unclipped external tooltip portal, click-to-open Live I/O detail, `>= 2px` `:focus-visible` outlines, and full 6-locale labels.
+- **All-Light Daylight Mode** (`Orca Light` & `Liquid Glass · Light`): Brushed silver aluminum 3D cockpit chassis, frosted white-silver recessed telemetry wings, reflective silver-LCD dial windows with WCAG AA daylight ink, daylight asphalt / ice-groove 3D F1 track, and bright frosted-silver F1 timing badges — with zero dark slabs anywhere on light themes.
+- Live output and input 60-second waveforms in the **Live I/O** detail view with inline back navigation and automatic 1-second discrete waveform updates under `prefers-reduced-motion` and Low-Vision 3A.
 - Chart-first day, week, and month **Stats** summaries with a 50/50 **Token Mix** / **Source Mix** split band and horizontal ranked **Agent**, **Model**, **Project**, and progressive-disclosure **Orcabot** breakdowns (with dynamic headings, grouping Antigravity reasoning-effort variants under their base model in Stats and Quotas 7d model breakdowns while preserving raw per-turn pricing and Live/Sessions labels).
 - Honest 3-state usage source provenance attribution (`Orca`, `External` with concrete client labels such as `Codex App`, `AGY IDE`, `VS Code`, and `External CLI`, and `CLI` for shared-folder historical terminal sessions) with an instant **Stats** source filter (`All` / `Orca` / `External & CLI`), 3-color breakdown bars and tooltips on mixed rows (keeping 100% Orca views quiet), and subtle source badges on non-Orca **Live** and **Sessions** rows — using zero additional permissions or capabilities.
 - Inline **Cache hit rate** (`Cache XX%`, highlighted below 50%) across Live rows, Live I/O detail, Sessions history, and Stats summaries.
@@ -25,7 +27,7 @@ The plugin uses Orca's `trusted-worker` profile. Orca will show the requested ac
 - Nested subagent rows under parent sessions with parent status elevation while child subagents are active, unified status groups, and cost-focused **Sessions** history with **All** / **Worktree** scope toggle, **Newest** (`TODAY` / `EARLIER` time groups) / **Cost** sorting, non-truncating relative timestamps, and **Orcabot** attribution.
 - Orca agent and terminal titles from the host API, with decoupled non-nested Live row interactions: clicking a row opens its I/O detail view (while preserving text selection), and a sibling `↗` button focuses the linked terminal.
 - Current model labels and provider-aware USD estimates (showing `—` when a model rate is unavailable and `$x.xx*` when an aggregate includes unpriced usage, with mixed-source breakdown bars falling back to token share when cost coverage is incomplete), with one-click pricing sync in the footer.
-- Frameless **Quotas** tab with unified compact horizontal 240° micro-arc gauges (with non-color `⚠` / `!` severity markers across all themes and `role="alert"` error banners) for 5-hour and weekly (7-day) limits across Codex, Antigravity (Gemini and Claude/GPT model pools, or a `Local only` view with 5h/7d sparkbars, 7d model mix breakdown, and cache hit rate when official pools are unavailable), and Claude, paired with separated local rolling 5h/7d token/USD usage and collapsible multi-account rows.
+- **Quotas** tab with photorealistic 3D twin-barrel gauges (with non-color `⚠` / `!` severity markers across all themes and `role="alert"` error banners) for 5-hour and weekly (7-day) limits across Codex (including honest `5h·LOC` local rolling readouts on weekly-only plans), Antigravity (Gemini and Claude/GPT model pools, or a `Local only` view with 5h/7d sparkbars, 7d model mix breakdown, and cache hit rate when official pools are unavailable), and Claude, paired with separated local rolling 5h/7d token/USD usage and collapsible multi-account rows.
 - Instant in-memory snapshot rendering on sidebar open (with non-blocking background staleness/focus refresh and full-scan manual Refresh), backed by memoized model pricing, a non-blocking two-phase background startup scan with time-sliced `.jsonl` reading, and a budgeted history cache (kept within Orca's 256 KiB single-key plugin storage limit via a 240 KiB cap, exponential backoff, circuit breaker, and helper/0-turn skip markers) so large transcript histories load without stalling activation or live telemetry.
 - Status-bar summary with quota waterlines in the tooltip, a compact quota badge appended when `quotaAlertPercent` triggers, and unified warning/danger severity thresholds synced across the status bar and Quotas dashboard gauges (plus configurable daily spend warnings).
 - Online pricing refresh from OpenRouter and models.dev covering Anthropic, OpenAI, Google, and DeepSeek models (including Vertex, Bedrock, and `openai-codex` gateway IDs), with offline built-in rates and honest unavailable-cost indicators (`—` / `$x.xx*`).
@@ -48,11 +50,24 @@ its average generation rate. In the I/O detail view, the curves show the last
 
 ## Views
 
-These compact sidebar captures show the full navigation set and the status-bar summary:
+### v0.5.0 Wide Panel Highlights (3D GT3 Cockpit, 3/4 3D F1 Race, All-Light Daylight & 3D Quotas)
 
 | View | Screenshot |
 | --- | --- |
-| Live overview | ![Live overview](assets/user-live-overview.png) |
+| Live Dark — 3D GT3 Triple-Barrel Carbon Cockpit & 3/4 3D F1 Race | ![Live Dark 3D GT3 Cockpit and 3/4 3D F1 Race](assets/token-pulse-live.png) |
+| Live All-Light Daylight — Orca Light (brushed silver, frosted wings, silver-LCD dials & bright F1 badges) | ![Live All-Light Orca Light](assets/token-pulse-light.png) |
+| Live All-Light Daylight — Liquid Glass · Light (floating water-drop nav & ice-groove 3D F1 track) | ![Live Liquid Glass Light](assets/token-pulse-glass-light.png) |
+| Quotas — 3D Twin-Barrel Gauges (Claude, honest Codex `5h·LOC` & Antigravity multi-pool) | ![Quotas 3D Twin-Barrel Gauges](assets/token-pulse-quotas.png) |
+| Live I/O Detail — 60s Output/Input Waveforms & Background Tasks | ![Live I/O Detail](assets/token-pulse-detail.png) |
+
+### Compact Sidebar Views (360px)
+
+These compact sidebar captures show the narrow 360px navigation set and the status-bar summary:
+
+| View | Screenshot |
+| --- | --- |
+| Live overview (Dark) | ![Live overview Dark](assets/user-live-overview.png) |
+| Live overview (All-Light) | ![Live overview All-Light](assets/user-live-light.png) |
 | Sessions | ![Sessions](assets/user-sessions.png) |
 | Today | ![Today](assets/user-today.png) |
 | Week | ![Week](assets/user-week.png) |
@@ -60,7 +75,7 @@ These compact sidebar captures show the full navigation set and the status-bar s
 | Quotas | ![Quotas](assets/user-quotas.png) |
 | Status bar | ![Status bar](assets/user-status-bar.png) |
 
-The larger listing screenshots in the manifest are captured directly from Orca at the directory's minimum image size. These compact captures document the narrow sidebar layouts users see in normal use.
+All screenshots are rendered directly from the compiled plugin UI using 100% synthetic demo data.
 
 ## Data access and privacy
 
