@@ -162,15 +162,26 @@ export interface CockpitThemePalette {
   crit: string
   local: string
   needleColor: string
+  oledTop: string
+  oledBot: string
+  oledBorder: string
+  oledFg: string | null
+  oledSubFg: string
+  wingTop: string
+  wingBot: string
+  wingBorder: string
+  wingInsetShadow: string | null
+  wingBottomSpecular: string | null
+  wingTitleFg: string
+  wingLabelFg: string
+  wingValueFg: string
+  wingAccentFg: string
+  wingSparkline: string
 }
 
 interface InternalMaterialPalette extends CockpitThemePalette {
   dashTop: string
   dashBot: string
-  oledTop: string
-  oledBot: string
-  oledBorder: string
-  oledFg: string | null
   bezelOuter: readonly string[]
   barrelTop: string
   barrelMid: string
@@ -576,6 +587,17 @@ const MATERIAL_PALETTES: Record<CockpitVisualThemeId, InternalMaterialPalette> =
     oledBot: '#0d1119',
     oledBorder: '#2a3242',
     oledFg: null,
+    oledSubFg: '#cbd5e1',
+    wingTop: '#06080c',
+    wingBot: '#06080c',
+    wingBorder: '#2a3242',
+    wingInsetShadow: null,
+    wingBottomSpecular: null,
+    wingTitleFg: '#9aa6bc',
+    wingLabelFg: '#9aa6bc',
+    wingValueFg: '#f8fafc',
+    wingAccentFg: '#38bdf8',
+    wingSparkline: '#38bdf8',
     bezelOuter: [
       '#1a1e26',
       '#7b879c',
@@ -625,10 +647,21 @@ const MATERIAL_PALETTES: Record<CockpitVisualThemeId, InternalMaterialPalette> =
     dashBot: '#d3dce9',
     dialCenter: '#ffffff',
     dialEdge: '#dde5f0',
-    oledTop: '#161b24',
-    oledBot: '#212836',
+    oledTop: '#dde5ee',
+    oledBot: '#eef3f8',
     oledBorder: '#94a3b8',
-    oledFg: '#f8fafc',
+    oledFg: '#0f172a',
+    oledSubFg: '#334155',
+    wingTop: 'rgba(255, 255, 255, 0.82)',
+    wingBot: 'rgba(238, 243, 249, 0.92)',
+    wingBorder: 'rgba(100, 116, 139, 0.28)',
+    wingInsetShadow: 'rgba(15, 23, 42, 0.10)',
+    wingBottomSpecular: 'rgba(255, 255, 255, 0.85)',
+    wingTitleFg: '#526074',
+    wingLabelFg: '#475569',
+    wingValueFg: '#0f172a',
+    wingAccentFg: '#025c8f',
+    wingSparkline: '#0284c7',
     bezelOuter: [
       '#64748b',
       '#cbd5e1',
@@ -649,9 +682,9 @@ const MATERIAL_PALETTES: Record<CockpitVisualThemeId, InternalMaterialPalette> =
     numColor: '#1e293b',
     tickMaj: '#1e293b',
     tickMin: '#7f8ea3',
-    ok: '#047857',
-    warn: '#b45309',
-    crit: '#be123c',
+    ok: '#046c4e',
+    warn: '#a14907',
+    crit: '#b91c1c',
     accent: '#0284c7',
     local: '#475569',
     needleColor: '#ef4444',
@@ -682,6 +715,17 @@ const MATERIAL_PALETTES: Record<CockpitVisualThemeId, InternalMaterialPalette> =
     oledBot: '#0c1324',
     oledBorder: 'rgba(165, 200, 248, 0.32)',
     oledFg: null,
+    oledSubFg: '#cbd5e1',
+    wingTop: '#050811',
+    wingBot: '#050811',
+    wingBorder: 'rgba(165, 200, 248, 0.32)',
+    wingInsetShadow: null,
+    wingBottomSpecular: null,
+    wingTitleFg: '#a5b7d1',
+    wingLabelFg: '#a5b7d1',
+    wingValueFg: '#f8fafc',
+    wingAccentFg: '#7dd3fc',
+    wingSparkline: '#7dd3fc',
     bezelOuter: [
       '#1e293b',
       '#93b1d8',
@@ -731,10 +775,21 @@ const MATERIAL_PALETTES: Record<CockpitVisualThemeId, InternalMaterialPalette> =
     dashBot: '#d9e4f2',
     dialCenter: '#fcfdff',
     dialEdge: '#d9e4f3',
-    oledTop: '#141c2b',
-    oledBot: '#1f2b40',
-    oledBorder: '#9cb2cf',
-    oledFg: '#f8fafc',
+    oledTop: '#d9e3ef',
+    oledBot: '#edf3fa',
+    oledBorder: '#94a3b8',
+    oledFg: '#0f172a',
+    oledSubFg: '#334155',
+    wingTop: 'rgba(255, 255, 255, 0.84)',
+    wingBot: 'rgba(237, 243, 250, 0.92)',
+    wingBorder: 'rgba(100, 116, 139, 0.28)',
+    wingInsetShadow: 'rgba(15, 23, 42, 0.10)',
+    wingBottomSpecular: 'rgba(255, 255, 255, 0.88)',
+    wingTitleFg: '#526074',
+    wingLabelFg: '#475569',
+    wingValueFg: '#0f172a',
+    wingAccentFg: '#025c8f',
+    wingSparkline: '#0284c7',
     bezelOuter: [
       '#6e829e',
       '#d6e3f5',
@@ -755,9 +810,9 @@ const MATERIAL_PALETTES: Record<CockpitVisualThemeId, InternalMaterialPalette> =
     numColor: '#1e293b',
     tickMaj: '#1e293b',
     tickMin: '#788ca8',
-    ok: '#047857',
-    warn: '#b45309',
-    crit: '#be123c',
+    ok: '#046c4e',
+    warn: '#a14907',
+    crit: '#b91c1c',
     accent: '#025c8f',
     local: '#475569',
     needleColor: '#ef4444',
@@ -788,6 +843,17 @@ const MATERIAL_PALETTES: Record<CockpitVisualThemeId, InternalMaterialPalette> =
     oledBot: '#030604',
     oledBorder: '#388e56',
     oledFg: null,
+    oledSubFg: '#cbd5e1',
+    wingTop: '#030604',
+    wingBot: '#030604',
+    wingBorder: '#388e56',
+    wingInsetShadow: null,
+    wingBottomSpecular: null,
+    wingTitleFg: '#86efac',
+    wingLabelFg: '#86efac',
+    wingValueFg: '#4ade80',
+    wingAccentFg: '#5ce1ff',
+    wingSparkline: '#5ce1ff',
     bezelOuter: ['#388e56', '#388e56'],
     barrelTop: '#050906',
     barrelMid: '#050906',
@@ -830,6 +896,17 @@ const MATERIAL_PALETTES: Record<CockpitVisualThemeId, InternalMaterialPalette> =
     oledBot: '#000000',
     oledBorder: '#ffffff',
     oledFg: '#ffffff',
+    oledSubFg: '#ffffff',
+    wingTop: '#000000',
+    wingBot: '#000000',
+    wingBorder: '#ffffff',
+    wingInsetShadow: null,
+    wingBottomSpecular: null,
+    wingTitleFg: '#cbd5e1',
+    wingLabelFg: '#cbd5e1',
+    wingValueFg: '#ffffff',
+    wingAccentFg: '#7dd3fc',
+    wingSparkline: '#7dd3fc',
     bezelOuter: ['#ffffff', '#ffffff'],
     barrelTop: '#000000',
     barrelMid: '#000000',
@@ -1557,7 +1634,7 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     ctx.fill()
   }
 
-  // 9. Recessed Smoked-Glass Digital OLED Window (generous padding, >= 9px sublabels, zero rim grazing)
+  // 9. Recessed Smoked-Glass OLED (dark) / Reflective Silver-LCD (light) Readout Window
   if (isMain) {
     const ow = dialR * 1.24
     const oh = dialR * 0.56
@@ -1569,11 +1646,24 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     drawRoundedRectPath(ctx, ox, oy, ow, oh, 6)
     ctx.fillStyle = og
     ctx.fill()
-    ctx.lineWidth = pal.isAAA ? 1.6 : 1.2
-    ctx.strokeStyle = pal.oledBorder
-    ctx.stroke()
 
-    if (!pal.isAAA && !pal.isTerminal) {
+    if (pal.isLight) {
+      ctx.save()
+      drawRoundedRectPath(ctx, ox, oy, ow, oh, 6)
+      ctx.clip()
+      const innerShadow = ctx.createLinearGradient(ox, oy, ox, oy + 5)
+      innerShadow.addColorStop(0, 'rgba(15, 23, 42, 0.14)')
+      innerShadow.addColorStop(1, 'rgba(15, 23, 42, 0)')
+      ctx.fillStyle = innerShadow
+      ctx.fillRect(ox, oy, ow, 5)
+      ctx.beginPath()
+      ctx.moveTo(ox + 4, oy + oh - 1)
+      ctx.lineTo(ox + ow - 4, oy + oh - 1)
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)'
+      ctx.lineWidth = 1
+      ctx.stroke()
+      ctx.restore()
+    } else if (!pal.isAAA && !pal.isTerminal) {
       ctx.beginPath()
       ctx.moveTo(ox + 4, oy + 1.5)
       ctx.lineTo(ox + ow - 4, oy + 1.5)
@@ -1582,13 +1672,18 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
       ctx.stroke()
     }
 
+    drawRoundedRectPath(ctx, ox, oy, ow, oh, 6)
+    ctx.lineWidth = pal.isAAA ? 1.6 : 1.2
+    ctx.strokeStyle = pal.oledBorder
+    ctx.stroke()
+
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
     ctx.fillStyle = pal.oledFg ?? pal.fg
     ctx.font = `700 ${r >= 72 ? 19.5 : 15.5}px ui-monospace, SFMono-Regular, Menlo, monospace`
     ctx.fillText(centerText, cx, oy + oh * 0.37, ow - 10)
 
-    ctx.fillStyle = pal.oledFg ? '#e2e8f0' : pal.isAAA ? '#ffffff' : '#cbd5e1'
+    ctx.fillStyle = pal.oledSubFg
     ctx.font = `600 ${r >= 72 ? 10 : 9.2}px Inter, system-ui, sans-serif`
     ctx.fillText(subText, cx, oy + oh * 0.75, ow - 10)
   } else {
@@ -1602,6 +1697,26 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     drawRoundedRectPath(ctx, ox, oy, ow, oh, 5)
     ctx.fillStyle = og
     ctx.fill()
+
+    if (pal.isLight) {
+      ctx.save()
+      drawRoundedRectPath(ctx, ox, oy, ow, oh, 5)
+      ctx.clip()
+      const innerShadow = ctx.createLinearGradient(ox, oy, ox, oy + 4)
+      innerShadow.addColorStop(0, 'rgba(15, 23, 42, 0.14)')
+      innerShadow.addColorStop(1, 'rgba(15, 23, 42, 0)')
+      ctx.fillStyle = innerShadow
+      ctx.fillRect(ox, oy, ow, 4)
+      ctx.beginPath()
+      ctx.moveTo(ox + 3, oy + oh - 0.8)
+      ctx.lineTo(ox + ow - 3, oy + oh - 0.8)
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.70)'
+      ctx.lineWidth = 0.9
+      ctx.stroke()
+      ctx.restore()
+    }
+
+    drawRoundedRectPath(ctx, ox, oy, ow, oh, 5)
     ctx.lineWidth = pal.isAAA ? 1.5 : 1
     ctx.strokeStyle = pal.oledBorder
     ctx.stroke()
@@ -1621,7 +1736,7 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     ctx.fillText(centerText, cx, oy + oh * (topSub ? 0.33 : 0.5), ow - 8)
 
     if (topSub) {
-      ctx.fillStyle = pal.isAAA ? '#ffffff' : '#cbd5e1'
+      ctx.fillStyle = pal.oledSubFg
       ctx.font = `600 ${dialR >= 38 ? 9.2 : 8.8}px ui-monospace, SFMono-Regular, Menlo, monospace`
       ctx.fillText(topSub, cx, oy + oh * 0.76, ow - 8)
     }
@@ -1689,13 +1804,44 @@ function drawTelemetryWing(
 ): void {
   ctx.save()
   drawRoundedRectPath(ctx, x, y, w, h, 8)
-  ctx.fillStyle = pal.oledTop
+  if (pal.wingTop !== pal.wingBot) {
+    const wg = ctx.createLinearGradient(x, y, x, y + h)
+    wg.addColorStop(0, pal.wingTop)
+    wg.addColorStop(1, pal.wingBot)
+    ctx.fillStyle = wg
+  } else {
+    ctx.fillStyle = pal.wingTop
+  }
   ctx.fill()
+
+  if (pal.wingInsetShadow) {
+    ctx.save()
+    drawRoundedRectPath(ctx, x, y, w, h, 8)
+    ctx.clip()
+    const inset = ctx.createLinearGradient(x, y, x, y + 5)
+    inset.addColorStop(0, pal.wingInsetShadow)
+    inset.addColorStop(1, 'rgba(15, 23, 42, 0)')
+    ctx.fillStyle = inset
+    ctx.fillRect(x, y, w, 5)
+    ctx.restore()
+  }
+
+  drawRoundedRectPath(ctx, x, y, w, h, 8)
   ctx.lineWidth = pal.isAAA ? 1.5 : 1
-  ctx.strokeStyle = pal.oledBorder
+  ctx.strokeStyle = pal.wingBorder
   ctx.stroke()
 
-  ctx.fillStyle = pal.oledFg ? '#cbd5e1' : pal.muted
+  if (pal.wingBottomSpecular) {
+    ctx.beginPath()
+    ctx.moveTo(x + 7, y + h + 0.75)
+    ctx.lineTo(x + w - 7, y + h + 0.75)
+    ctx.strokeStyle = pal.wingBottomSpecular
+    ctx.lineWidth = 1.1
+    ctx.lineCap = 'round'
+    ctx.stroke()
+  }
+
+  ctx.fillStyle = pal.wingTitleFg
   ctx.font = '700 9px Inter, system-ui, sans-serif'
   ctx.textAlign = 'left'
   ctx.textBaseline = 'top'
@@ -1703,11 +1849,11 @@ function drawTelemetryWing(
 
   let ry = y + 26
   for (const [k, v, c] of rows) {
-    ctx.fillStyle = pal.oledFg ? '#cbd5e1' : pal.muted
+    ctx.fillStyle = pal.wingLabelFg
     ctx.font = '600 9px Inter, system-ui, sans-serif'
     ctx.textAlign = 'left'
     ctx.fillText(k, x + 9, ry)
-    ctx.fillStyle = c === pal.fg && pal.oledFg ? pal.oledFg : c
+    ctx.fillStyle = c
     ctx.font = '700 10.5px ui-monospace, monospace'
     ctx.textAlign = 'right'
     ctx.fillText(v, x + w - 9, ry - 0.5)
@@ -1731,8 +1877,10 @@ function drawTelemetryWing(
       if (i === 0) ctx.moveTo(px, py)
       else ctx.lineTo(px, py)
     })
-    ctx.strokeStyle = pal.accent
+    ctx.strokeStyle = pal.wingSparkline
     ctx.lineWidth = 1.8
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
     ctx.stroke()
   }
   ctx.restore()
@@ -1808,8 +1956,8 @@ function drawLiveCluster(
         pal,
         'TELEMETRY',
         [
-          [liveData.avgLabel.toUpperCase().slice(0, 6), liveData.avgTpsText, pal.fg],
-          [liveData.peakLabel.toUpperCase().slice(0, 6), liveData.peakTpsText, pal.accent]
+          [liveData.avgLabel.toUpperCase().slice(0, 6), liveData.avgTpsText, pal.wingValueFg],
+          [liveData.peakLabel.toUpperCase().slice(0, 6), liveData.peakTpsText, pal.wingAccentFg]
         ],
         liveData.sparkline,
         cur.tps
@@ -1824,7 +1972,7 @@ function drawLiveCluster(
         'SESSION',
         [
           ['LIVE', liveData.liveCostText, pal.warn],
-          ['TOKENS', liveData.activeTokensText, pal.fg],
+          ['TOKENS', liveData.activeTokensText, pal.wingValueFg],
           ['ACTIVE', liveData.activeAgentsText, pal.ok]
         ]
       )
