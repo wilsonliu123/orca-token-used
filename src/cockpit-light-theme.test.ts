@@ -453,4 +453,82 @@ describe('Cockpit Light-Mode Surface Polish (Scheme A: All-Light Zero Black Slab
       ['workspace:read', 'workspace:write', 'agent:read', 'history:read', 'storage:own', 'settings:own']
     )
   })
+
+  test('L6: Light-mode Live Race F1 timing badges (.tp-car-badge) use frosted white-silver surfaces with >=7:1 charcoal ink while dark/terminal/AAA remain untouched', () => {
+    const css = fs.readFileSync(CSS_PATH, 'utf8')
+
+    const extractBlock = (selectorRe: RegExp): string => {
+      const m = css.match(selectorRe)
+      assert.ok(m && m[1], `Expected CSS block matching ${selectorRe}`)
+      return m[1]
+    }
+
+    const orcaLightVars = extractBlock(/html\.light\[data-tp-theme="orca"\],\s*html\.light:not\(\[data-tp-theme\]\)\s*\{([^}]+)\}/)
+    const glassLightVars = extractBlock(/html\[data-tp-theme="glass-light"\]\s*\{([^}]+)\}/)
+    const orcaDarkVars = extractBlock(/:root\s*\{([^}]+)\}/)
+    const glassDarkVars = extractBlock(/html\[data-tp-theme="glass-dark"\]\s*\{([^}]+)\}/)
+    const terminalVars = extractBlock(/html\[data-tp-theme="terminal"\]\s*\{([^}]+)\}/)
+    const aaaVars = extractBlock(/html\[data-tp-theme="aaa"\]\s*\{([^}]+)\}/)
+
+    for (const [label, block] of [
+      ['orca-light', orcaLightVars],
+      ['glass-light', glassLightVars]
+    ] as const) {
+      const bgMatch = block.match(/--tp-badge-bg:\s*([^;]+);/)
+      const fgMatch = block.match(/--tp-badge-fg:\s*([^;]+);/)
+      const borderMatch = block.match(/--tp-badge-border:\s*([^;]+);/)
+      assert.ok(bgMatch, `${label} must define --tp-badge-bg`)
+      assert.ok(fgMatch, `${label} must define --tp-badge-fg`)
+      assert.ok(borderMatch, `${label} must define --tp-badge-border`)
+
+      const badgeBg = bgMatch[1].trim()
+      const badgeFg = fgMatch[1].trim()
+      assert.equal(
+        /var\(--tp-slot-color\b/.test(badgeBg),
+        false,
+        `${label} --tp-badge-bg must not use var(--tp-slot-color)`
+      )
+      assert.equal(
+        /#(?:0f172a|1e293b|0b0f17)\b/i.test(badgeBg),
+        false,
+        `${label} --tp-badge-bg must not be a dark slab (got ${badgeBg})`
+      )
+      assert.ok(
+        /rgba\(\s*255\s*,\s*255\s*,\s*255\b|#f8fafc/i.test(badgeBg),
+        `${label} --tp-badge-bg must use frosted white-silver surface (got ${badgeBg})`
+      )
+
+      const fgRgb = colorToRgb(badgeFg)
+      const badgeBottomBg = compositeOver('rgba(241, 245, 250, 0.94)', '#dbe5f4')
+      const numCr = contrastRatio(fgRgb, badgeBottomBg)
+      assert.ok(
+        numCr >= 10,
+        `${label} --tp-badge-fg (${badgeFg}) must achieve >=10:1 contrast on frosted badge, got ${numCr.toFixed(2)}:1`
+      )
+    }
+
+    // Light-mode symbol ink & elevation shadow rules exist for both orca-light and glass-light
+    assert.match(
+      css,
+      /html\.light\[data-tp-theme="orca"\]\s+\.tp-car-badge[\s\S]*?box-shadow:\s*0 1px 2px rgba\(15,\s*23,\s*42,\s*0\.14\)/,
+      'Light themes must apply subtle elevation shadow to .tp-car-badge'
+    )
+    assert.match(
+      css,
+      /html\[data-tp-theme="glass-light"\]\s+\.tp-car-badge[\s\S]*?\.tp-badge-sym[\s\S]*?color:\s*#334155/,
+      'Light themes must style .tp-badge-sym (thinking/waiting symbols) with high-contrast #334155'
+    )
+    const symCr = contrastRatio(colorToRgb('#334155'), compositeOver('rgba(241, 245, 250, 0.94)', '#dbe5f4'))
+    assert.ok(symCr >= 7, `Light badge symbol #334155 must achieve >=7:1 contrast, got ${symCr.toFixed(2)}:1`)
+
+    // Non-light themes remain 100% unchanged
+    assert.match(orcaDarkVars, /--tp-badge-bg:\s*#0b0f17;/)
+    assert.match(orcaDarkVars, /--tp-badge-fg:\s*#f8fafc;/)
+    assert.match(glassDarkVars, /--tp-badge-bg:\s*#08101e;/)
+    assert.match(glassDarkVars, /--tp-badge-fg:\s*#f8fafc;/)
+    assert.match(terminalVars, /--tp-badge-bg:\s*#050906;/)
+    assert.match(terminalVars, /--tp-badge-fg:\s*#86efac;/)
+    assert.match(aaaVars, /--tp-badge-bg:\s*#000000;/)
+    assert.match(aaaVars, /--tp-badge-fg:\s*#ffffff;/)
+  })
 })
