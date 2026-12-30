@@ -114,28 +114,34 @@ function emptyTokenStub(): TokenBreakdown {
   }
 }
 
-function emptyPeriodStub(tokens?: TokenBreakdown, tps?: { liveTps: number; avgTps: number; peakTps: number }): PeriodSummary {
+function emptyPeriodStub(
+  tokens?: TokenBreakdown,
+  tps?: { liveTps: number; avgTps: number; peakTps: number },
+  provenance?: PeriodSummary['provenance']
+): PeriodSummary {
   return {
     tokens: tokens ? { ...tokens } : emptyTokenStub(),
     tps: tps ? { ...tps } : { liveTps: 0, avgTps: 0, peakTps: 0 },
     previousTotalTokens: null,
     deltaPercent: null,
     buckets: [],
-    byAgent: []
+    byAgent: [],
+    ...(provenance ? { provenance } : {})
   }
 }
 
-function minimalScopedPeriods(daySummary?: PeriodSummary): ScopedPeriodsSnapshot {
+function minimalScopedPeriods(sourcePeriods?: ScopedPeriodsSnapshot): ScopedPeriodsSnapshot {
+  const dayAll = sourcePeriods?.all.day
   return {
     all: {
-      day: emptyPeriodStub(daySummary?.tokens, daySummary?.tps),
-      week: emptyPeriodStub(),
-      month: emptyPeriodStub()
+      day: emptyPeriodStub(dayAll?.tokens, dayAll?.tps, dayAll?.provenance),
+      week: emptyPeriodStub(undefined, undefined, sourcePeriods?.all.week.provenance),
+      month: emptyPeriodStub(undefined, undefined, sourcePeriods?.all.month.provenance)
     },
     worktree: {
-      day: emptyPeriodStub(),
-      week: emptyPeriodStub(),
-      month: emptyPeriodStub()
+      day: emptyPeriodStub(undefined, undefined, sourcePeriods?.worktree.day.provenance),
+      week: emptyPeriodStub(undefined, undefined, sourcePeriods?.worktree.week.provenance),
+      month: emptyPeriodStub(undefined, undefined, sourcePeriods?.worktree.month.provenance)
     }
   }
 }
@@ -153,7 +159,6 @@ export function sliceDashboardSnapshotForView(
     return boundDashboardSnapshotForIpc(fullSnap, MAX_PANEL_IPC_PAYLOAD_BYTES)
   }
 
-  const dayAll = fullSnap.periods.all.day
   const base: DashboardSnapshot = {
     generatedAt: fullSnap.generatedAt,
     workspace: fullSnap.workspace,
@@ -168,7 +173,7 @@ export function sliceDashboardSnapshotForView(
       subagents: []
     },
     sessions: [],
-    periods: minimalScopedPeriods(dayAll)
+    periods: minimalScopedPeriods(fullSnap.periods)
   }
 
   if (view.tab === 'live') {
@@ -231,9 +236,10 @@ export function sliceDashboardSnapshotForView(
     }
     base.periodsBySource[view.sourceFilter][scopeKey][periodKey] =
       fullSnap.periodsBySource[view.sourceFilter][scopeKey][periodKey]
-    // Keep non-filtered active period tokens empty stub; active data is in periodsBySource[sourceFilter]
-    base.periods[scopeKey][periodKey] = fullSnap.periods[scopeKey][periodKey]
-      ? emptyPeriodStub(fullSnap.periods[scopeKey][periodKey].tokens, fullSnap.periods[scopeKey][periodKey].tps)
+    // Keep non-filtered active period tokens + provenance stub; active filtered data is in periodsBySource[sourceFilter]
+    const activeUnfiltered = fullSnap.periods[scopeKey][periodKey]
+    base.periods[scopeKey][periodKey] = activeUnfiltered
+      ? emptyPeriodStub(activeUnfiltered.tokens, activeUnfiltered.tps, activeUnfiltered.provenance)
       : emptyPeriodStub()
   }
 
@@ -2309,7 +2315,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           liveAgentKey: activeLiveAgentKey
         }
       }
-      const viewChanged = applyOptionalViewInput(input)
+      const prevTab = activePanelTab
+      let viewChanged = applyOptionalViewInput(input)
       if (input?.tab && VALID_TABS.includes(input.tab)) {
         if (input.tab !== 'live' && input.liveAgentKey === undefined) {
           activeLiveAgentKey = null
@@ -2322,6 +2329,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             ? rawKey.trim()
             : null
         if (activeLiveAgentKey !== null) {
+          if (prevTab !== 'live') viewChanged = true
           activePanelTab = 'live'
         }
       }

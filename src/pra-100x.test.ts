@@ -21,11 +21,14 @@ import {
   getAntigravitySummaryDbCacheStats,
   getAntigravitySummaryDbRowsReadTotal,
   inferAgentFromTerminalTitle,
+  isGenericTerminalTabLabel,
   type JournalIndex,
+  peekDirtyAntigravitySummaryDbEntries,
   readOrcaJournalIndex
 } from './journal'
 import {
   computePanelRenderSignature,
+  mergeDashboardSnapshotSlice,
   patchMainBodyPreservingCanvases,
   renderDashboardShellHtml,
   type PanelRenderSignatureInput
@@ -66,6 +69,21 @@ function writeClaudeJsonl(
   fs.writeFileSync(filePath, `${lines.join('\n')}\n`, 'utf8')
   const sec = mtimeMs / 1000
   fs.utimesSync(filePath, sec, sec)
+}
+
+function writeAgySummaryDb(
+  dbPath: string,
+  rows: Array<{ convId: string; title: string; wsPath: string; updatedMs: number }>
+): void {
+  writeSummaryDb(
+    dbPath,
+    rows.map((r) => ({
+      conversation_id: r.convId,
+      title: r.title,
+      workspace_uris: JSON.stringify([`file://${r.wsPath}`]),
+      last_modified_time: new Date(r.updatedMs).toISOString()
+    }))
+  )
 }
 
 function writeSummaryDb(
@@ -485,8 +503,8 @@ describe('PR-A Aggregator incremental rollup parity, IPC tab slicing, readTabTit
     const now = Date.now()
     const dayMs = 86_400_000
     try {
-      // Create 25 historical sessions (>16 threshold to activate immutable base cache) + 2 today sessions
-      for (let i = 0; i < 25; i++) {
+      // Create 36 historical sessions (>=32 threshold to activate historicalEnrichCache + fullPeriodsMemo + immutable base cache) + today sessions
+      for (let i = 0; i < 36; i++) {
         const ts = now - (i + 2) * dayMs
         writeClaudeJsonl(
           path.join(homeDir, '.claude', 'projects', 'ws-a', `hist-${i}.jsonl`),
@@ -496,6 +514,32 @@ describe('PR-A Aggregator incremental rollup parity, IPC tab slicing, readTabTit
           ts
         )
       }
+      // Cross-midnight parent (historical yesterday) -> child subagent (today) to verify inheritance across split boundary
+      const yesterdayTs = now - dayMs - 3600_000
+      writeClaudeJsonl(
+        path.join(homeDir, '.claude', 'projects', 'ws-a', 'cross-parent.jsonl'),
+        'cross-parent',
+        wsPath,
+        [{ tsMs: yesterdayTs, model: 'claude-sonnet-4-6', input: 2000, output: 800 }],
+        yesterdayTs
+      )
+      const childPath = path.join(homeDir, '.claude', 'projects', 'ws-a', 'cross-parent', 'subagents', 'agent-sub1.jsonl')
+      fs.mkdirSync(path.dirname(childPath), { recursive: true })
+      fs.writeFileSync(
+        childPath,
+        `${JSON.stringify({
+          type: 'assistant',
+          sessionId: 'cross-parent',
+          isSidechain: true,
+          agentId: 'sub1',
+          cwd: wsPath,
+          timestamp: new Date(now - 15_000).toISOString(),
+          message: { id: 'msg-sub1', model: 'claude-sonnet-4-6', usage: { input_tokens: 900, output_tokens: 300 } }
+        })}\n`,
+        'utf8'
+      )
+      fs.utimesSync(childPath, (now - 15_000) / 1000, (now - 15_000) / 1000)
+
       writeClaudeJsonl(
         path.join(homeDir, '.claude', 'projects', 'ws-a', 'today-1.jsonl'),
         'today-1',
@@ -506,6 +550,11 @@ describe('PR-A Aggregator incremental rollup parity, IPC tab slicing, readTabTit
 
       const scanner = new TranscriptScanner({ homeDir, orcaAppDirs: [orcaDir] })
       const sessions = await scanner.scanAsync({ forceFullDiscovery: true, now })
+      // Mark cross-midnight parent as Orca-observed so today's subagent must inherit Orca provenance
+      const parentState = sessions.find((s) => s.sessionId === 'cross-parent' && !s.isSubagent)
+      assert.ok(parentState, 'Cross-midnight parent session must exist')
+      parentState!.orcaObserved = true
+      assert.ok(sessions.length >= 38, `Expected >=38 sessions to exercise >=32 cache path, got ${sessions.length}`)
       const journal = scanner.getJournalIndex()
       const pricing = new PricingEngine()
       const runtime: WorkspaceRuntimeContext = {
@@ -522,8 +571,28 @@ describe('PR-A Aggregator incremental rollup parity, IPC tab slicing, readTabTit
 
       clearAggregatorCache()
       const snapCold = buildDashboardSnapshot(sessions, journal, pricing, runtime, now)
-      // Second call hits historicalPeriodBaseCache
+      // Second call hits BOTH historicalEnrichCache and fullPeriodsMemo
       const snapWarm = buildDashboardSnapshot(sessions, journal, pricing, runtime, now)
+
+      // Verify sessions.active decays when `now` advances past 5m silence timeout (never frozen by fullPeriodsMemo)
+      const todayItemBefore = snapWarm.sessions.find((s) => s.sessionId === 'today-1')
+      assert.ok(todayItemBefore, 'today-1 must appear in sessions list')
+      // Simulate working state right now, then advance 10 minutes without modifying turns
+      const todayState = sessions.find((s) => s.sessionId === 'today-1')!
+      todayState.lastEventState = 'working'
+      const snapActiveNow = buildDashboardSnapshot(sessions, journal, pricing, runtime, now)
+      const snapDecayedLater = buildDashboardSnapshot(sessions, journal, pricing, runtime, now + 10 * 60_000)
+      assert.equal(
+        snapActiveNow.sessions.find((s) => s.sessionId === 'today-1')?.active,
+        true,
+        'today-1 must be active while within silence window'
+      )
+      assert.equal(
+        snapDecayedLater.sessions.find((s) => s.sessionId === 'today-1')?.active,
+        false,
+        'today-1 active flag must decay to false once silence timeout passes even on warm memo'
+      )
+
       // Mutate today session by adding a turn, compare warm-cache incremental vs cleared full recompute
       writeClaudeJsonl(
         path.join(homeDir, '.claude', 'projects', 'ws-a', 'today-1.jsonl'),
@@ -546,7 +615,11 @@ describe('PR-A Aggregator incremental rollup parity, IPC tab slicing, readTabTit
         snapFullAfterTodayEdit.periods,
         'Incremental today fold over cached historical base must match full recompute with 0 diff'
       )
-      assert.deepEqual(snapWarmAfterTodayEdit.periodsBySource, snapFullAfterTodayEdit.periodsBySource)
+      assert.deepEqual(
+        snapWarmAfterTodayEdit.periodsBySource,
+        snapFullAfterTodayEdit.periodsBySource,
+        'Cross-midnight parent->child provenance inheritance must match full recompute with 0 diff'
+      )
     } finally {
       clearAggregatorCache()
       fs.rmSync(tmpRoot, { recursive: true, force: true })
@@ -879,5 +952,533 @@ describe('PR-A Panel optimizations: Canvas preservation & Zero-CLS historyHydrat
     const sig3 = computePanelRenderSignature({ ...baseInput, showSyncDot: true })
     assert.equal(sig1, sig2, 'generatedAt-only bump must produce identical render signature')
     assert.notEqual(sig1, sig3, 'showSyncDot toggle must produce distinct render signature')
+  })
+})
+
+describe('PR-A R2 Review Fixes: SQLite handle reuse, inode swap, livePoll non-starvation, WAL mtime, multi-wingman & slice merge', () => {
+  test('R2-1: DiskIndexCache warm boot reuses single SQLite handle across loadLastSnapshotOnly() -> load()', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-r2-sqlite-reuse-'))
+    const cacheDir = path.join(tmpRoot, 'cache')
+    const now = Date.now()
+    try {
+      const writer = new DiskIndexCache({ cacheDir })
+      writer.load(now - 65 * 86_400_000)
+      const emptySnap = buildDashboardSnapshot([], { byNativeId: new Map(), accountHomes: new Map() }, new PricingEngine(), {
+        focusedId: null,
+        focusedProject: null,
+        focusedName: null,
+        focusedBranch: null,
+        focusedPath: null,
+        knownWorkspaces: [],
+        liveAgents: []
+      }, now)
+      writer.flush({ nowMs: now, cutoffMs: now - 65 * 86_400_000, lastSnapshot: emptySnap })
+      writer.close()
+
+      const reader = new DiskIndexCache({ cacheDir })
+      const fast = reader.loadLastSnapshotOnly()
+      assert.ok(fast?.snapshot, 'Warm boot must read last_snapshot')
+      const full = reader.load(now - 65 * 86_400_000)
+      assert.equal(full.engine, 'sqlite')
+      assert.equal(
+        reader.getSqliteOpenCountForTests(),
+        1,
+        'loadLastSnapshotOnly() followed by load() must reuse the single SQLite handle without leaking'
+      )
+      reader.close()
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('R2-2: Atomic file replacement (inode change with size >= oldOffset) resets offset and parses full new turns', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-r2-inode-swap-'))
+    const homeDir = path.join(tmpRoot, 'home')
+    const orcaDir = path.join(tmpRoot, 'orca')
+    const wsPath = path.join(tmpRoot, 'ws')
+    fs.mkdirSync(wsPath, { recursive: true })
+    const now = Date.now()
+    try {
+      const filePath = path.join(homeDir, '.claude', 'projects', 'ws', 'rot-1.jsonl')
+      writeClaudeJsonl(
+        filePath,
+        'rot-1',
+        wsPath,
+        [{ tsMs: now - 10_000, model: 'claude-sonnet-4-6', input: 1000, output: 200 }],
+        now - 10_000
+      )
+
+      const scanner = new TranscriptScanner({ homeDir, orcaAppDirs: [orcaDir] })
+      const s1 = await scanner.scanAsync({ forceFullDiscovery: true, now })
+      assert.equal(s1.length, 1)
+      assert.equal(s1[0].turnsByKey.size, 1)
+
+      // Atomically replace file via temp + rename with DIFFERENT inode and size >= old offset
+      // Keep the EXACT same mtime to prove inode detection works even without mtime change!
+      const origStat = fs.statSync(filePath)
+      const tmpSwap = path.join(path.dirname(filePath), 'rot-1.jsonl.swap')
+      writeClaudeJsonl(
+        tmpSwap,
+        'rot-1',
+        wsPath,
+        [
+          { tsMs: now - 9_000, model: 'claude-opus-4-6', input: 7777, output: 3333 },
+          { tsMs: now - 8_000, model: 'claude-opus-4-6', input: 2222, output: 1111 }
+        ],
+        origStat.mtimeMs
+      )
+      fs.renameSync(tmpSwap, filePath)
+      fs.utimesSync(filePath, origStat.mtimeMs / 1000, origStat.mtimeMs / 1000)
+
+      // Both pollHotFiles and full scan must detect inode change and parse BOTH turns from byte 0
+      const s2 = scanner.pollHotFiles(now + 2000)
+      const updated = s2.find((s) => s.sessionId === 'rot-1')
+      assert.ok(updated, 'Session must exist after atomic file replacement')
+      const totalIn = Array.from(updated!.turnsByKey.values()).reduce((sum, t) => sum + t.input, 0)
+      assert.equal(
+        totalIn,
+        9999,
+        `Atomic file replacement must reset offset to 0 and read all turns (expected 9999, got ${totalIn})`
+      )
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('R2-3: Repeated 800ms refreshJournalForLiveAgent does not starve general 2s journal refresh or lose newly created AGY slots', () => {
+    clearAntigravitySummaryDbCache()
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-r2-livepoll-starve-'))
+    const homeDir = path.join(tmpRoot, 'home')
+    const orcaDir = path.join(tmpRoot, 'orca')
+    const wsPath = path.join(tmpRoot, 'ws')
+    fs.mkdirSync(wsPath, { recursive: true })
+    const now = Date.now()
+    try {
+      const slot1 = path.join(orcaDir, 'agy-sessions', 'slot-live-1')
+      writeAgySummaryDb(path.join(slot1, 'conversation_summaries.db'), [
+        { convId: 'conv-live-1', title: 'Live Slot 1', wsPath, updatedMs: now - 5_000 }
+      ])
+      fs.mkdirSync(path.join(slot1, 'brain', 'conv-live-1', '.system_generated', 'logs'), { recursive: true })
+      fs.writeFileSync(
+        path.join(slot1, 'brain', 'conv-live-1', '.system_generated', 'logs', 'transcript.jsonl'),
+        `${JSON.stringify({ timestamp: new Date(now - 5_000).toISOString(), model: 'gemini-4-neon', usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 50 } })}\n`,
+        'utf8'
+      )
+
+      const scanner = new TranscriptScanner({ homeDir, orcaAppDirs: [orcaDir] })
+      scanner.scan({ forceFullDiscovery: true, now })
+      assert.equal(scanner.getJournalIndex().antigravitySummaries?.get('conv-live-1')?.title, 'Live Slot 1')
+
+      // Create a brand new 2nd AGY slot while livePoll ticks every 800ms on slot-live-1
+      const slot2 = path.join(orcaDir, 'agy-sessions', 'slot-new-2')
+      writeAgySummaryDb(path.join(slot2, 'conversation_summaries.db'), [
+        { convId: 'conv-new-2', title: 'Brand New Slot 2', wsPath, updatedMs: now + 500 }
+      ])
+      fs.mkdirSync(path.join(slot2, 'brain', 'conv-new-2'), { recursive: true })
+      // Touch agy-sessions root dir mtime to ensure new slot triggers root-dir change
+      fs.utimesSync(path.join(orcaDir, 'agy-sessions'), (now + 1000) / 1000, (now + 1000) / 1000)
+
+      scanner.refreshJournalForLiveAgent(now + 900, 'antigravity:conv-live-1', 800)
+      scanner.refreshJournalForLiveAgent(now + 1700, 'antigravity:conv-live-1', 800)
+
+      // At now + 2200 (>= 2000ms since last general scan), scan() MUST NOT be starved and MUST discover slot-new-2!
+      scanner.scan({ now: now + 2200 })
+      assert.equal(
+        scanner.getJournalIndex().antigravitySummaries?.get('conv-new-2')?.title,
+        'Brand New Slot 2',
+        'General 2s journal refresh must not be starved by 800ms livePoll and must discover newly created AGY slot'
+      )
+    } finally {
+      clearAntigravitySummaryDbCache()
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('R2-4: WAL-only mtimeMs keeps active DBs from cutoff pruning, unstable -shm bypasses stale hot memo, and scopedIdsKey change triggers re-query', () => {
+    clearAntigravitySummaryDbCache()
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-r2-wal-shm-'))
+    const homeDir = path.join(tmpRoot, 'home')
+    const orcaDir = path.join(tmpRoot, 'orca')
+    const wsPath = path.join(tmpRoot, 'ws')
+    const cacheDir = path.join(tmpRoot, 'cache')
+    fs.mkdirSync(wsPath, { recursive: true })
+    const now = Date.now()
+    const oldMs = now - 90 * 86_400_000 // older than 65d cutoff!
+    try {
+      const slotDir = path.join(orcaDir, 'agy-sessions', 'slot-wal-active')
+      const dbPath = path.join(slotDir, 'conversation_summaries.db')
+      writeAgySummaryDb(dbPath, [
+        { convId: 'conv-wal-1', title: 'Initial WAL Title', wsPath, updatedMs: now - 10_000 },
+        { convId: 'conv-wal-2', title: 'Second Brain Conv', wsPath, updatedMs: now - 5_000 }
+      ])
+      fs.mkdirSync(path.join(slotDir, 'brain', 'conv-wal-1'), { recursive: true })
+
+      // Put the DB into real SQLite WAL mode and write a WAL commit while keeping main .db mtime >65d old!
+      const walWriter = new DatabaseSync(dbPath)
+      try {
+        walWriter.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;')
+        walWriter
+          .prepare('UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?')
+          .run('Initial WAL Title', 'conv-wal-1')
+        // Keep walWriter open while setting old mtime on main .db and fresh mtime on -wal
+        fs.utimesSync(dbPath, oldMs / 1000, oldMs / 1000)
+        if (fs.existsSync(`${dbPath}-wal`)) {
+          fs.utimesSync(`${dbPath}-wal`, now / 1000, now / 1000)
+        }
+
+        const cutoffMs = now - 65 * 86_400_000
+        const idx1 = readOrcaJournalIndex([orcaDir], homeDir, [wsPath], new Set(), { cutoffMs, now })
+        assert.equal(
+          idx1.antigravitySummaries?.get('conv-wal-1')?.title,
+          'Initial WAL Title',
+          'Active WAL mtime must keep DB inside 65d cutoff even when main .db mtime is >65d old'
+        )
+
+        // Persist into DiskIndexCache and verify cutoff pruning retains WAL-active entry
+        const diskCache = new DiskIndexCache({ cacheDir })
+        diskCache.load(cutoffMs)
+        const delta = peekDirtyAntigravitySummaryDbEntries()
+        assert.ok(delta.upserts.length >= 1, 'WAL-active DB must be marked dirty')
+        diskCache.flush({ nowMs: now, cutoffMs, upsertAgySummaries: delta.upserts })
+        const reloaded = diskCache.load(cutoffMs)
+        const realDbPath = fs.realpathSync.native(dbPath)
+        assert.ok(
+          reloaded.agySummaries.some((a) => a.dbPath === dbPath || a.dbPath === realDbPath),
+          'DiskIndexCache must retain AGY DB whose walMtimeMs is inside cutoff'
+        )
+        diskCache.close()
+
+        // Now add a second brain/<id> dir WITHOUT changing DB mtime: scopedIdsKey check must re-query and find conv-wal-2
+        fs.mkdirSync(path.join(slotDir, 'brain', 'conv-wal-2'), { recursive: true })
+        const idx2 = readOrcaJournalIndex([orcaDir], homeDir, [wsPath], new Set(), { hotOnly: true, cutoffMs, now: now + 1000 })
+        assert.equal(
+          idx2.antigravitySummaries?.get('conv-wal-2')?.title,
+          'Second Brain Conv',
+          'Adding a brain/<id> subdir must invalidate cached scopedIdsKey and fetch the new conversation row'
+        )
+
+        // Now update DB title AND write a torn/unstable -shm header: hotOnly MUST bypass stale memo and return fresh title!
+        walWriter
+          .prepare('UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?')
+          .run('Fresh Under Torn SHM', 'conv-wal-1')
+        fs.utimesSync(dbPath, oldMs / 1000, oldMs / 1000)
+        if (fs.existsSync(`${dbPath}-wal`)) {
+          fs.utimesSync(`${dbPath}-wal`, (now + 2000) / 1000, (now + 2000) / 1000)
+        }
+      } finally {
+        walWriter.close()
+      }
+      // After close, write a torn 96-byte -shm (two differing 48B copies) to trigger unstable read on hotOnly
+      const tornShm = Buffer.alloc(96)
+      tornShm.fill(0x11, 0, 48)
+      tornShm.fill(0x22, 48, 96)
+      fs.writeFileSync(`${dbPath}-shm`, tornShm)
+
+      const idx3 = readOrcaJournalIndex([orcaDir], homeDir, [wsPath], new Set(), {
+        hotOnly: true,
+        cutoffMs: now - 65 * 86_400_000,
+        now: now + 2000
+      })
+      assert.equal(
+        idx3.antigravitySummaries?.get('conv-wal-1')?.title,
+        'Fresh Under Torn SHM',
+        'hotOnly must bypass stale journalHotMemo when -shm header is unstable'
+      )
+    } finally {
+      clearAntigravitySummaryDbCache()
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('R2-6 & R2-7: Multi-wingman (>=2) canvases stay preserved without detachment, render sig tracks KPI/breakdown fields, and slice merge avoids empty flash', () => {
+    const makeFakeCanvas = (attrs: Record<string, string>) => {
+      const map = new Map<string, string>(Object.entries(attrs))
+      const el: any = {
+        attrs: map,
+        replacedBy: null as any,
+        parentNode: null as any,
+        getAttribute: (k: string) => map.get(k) ?? null,
+        setAttribute: (k: string, v: string) => map.set(k, v),
+        removeAttribute: (k: string) => map.delete(k),
+        closest: (sel: string) =>
+          sel === '[data-race-agent-key]'
+            ? { getAttribute: () => attrs['data-owner'] ?? 'claude:lead-1' }
+            : null,
+        replaceWith: (replacement: any) => {
+          el.replacedBy = replacement
+          replacement.replaceCount = (replacement.replaceCount ?? 0) + 1
+        }
+      }
+      return el
+    }
+
+    const oldLead = makeFakeCanvas({ 'data-tp-race-car-canvas': '1', 'data-tp-car-role': 'main', 'data-tp-car-slot': '0', 'data-tp-car-state': 'working' })
+    const oldWing1 = makeFakeCanvas({ 'data-tp-race-car-canvas': '1', 'data-tp-car-role': 'wingman', 'data-tp-car-slot': '0', 'data-tp-car-wingman-key': 'claude:sub-1', 'data-tp-car-state': 'working' })
+    const oldWing2 = makeFakeCanvas({ 'data-tp-race-car-canvas': '1', 'data-tp-car-role': 'wingman', 'data-tp-car-slot': '0', 'data-tp-car-wingman-key': 'claude:sub-2', 'data-tp-car-state': 'working' })
+
+    const freshLead = makeFakeCanvas({ 'data-tp-race-car-canvas': '1', 'data-tp-car-role': 'main', 'data-tp-car-slot': '0', 'data-tp-car-state': 'waiting' })
+    const freshWing1 = makeFakeCanvas({ 'data-tp-race-car-canvas': '1', 'data-tp-car-role': 'wingman', 'data-tp-car-slot': '0', 'data-tp-car-wingman-key': 'claude:sub-1', 'data-tp-car-state': 'waiting' })
+    const freshWing2 = makeFakeCanvas({ 'data-tp-race-car-canvas': '1', 'data-tp-car-role': 'wingman', 'data-tp-car-slot': '0', 'data-tp-car-wingman-key': 'claude:sub-2', 'data-tp-car-state': 'waiting' })
+
+    let swapped = false
+    const fakeMain: any = {
+      _html: 'old',
+      get innerHTML() { return this._html },
+      set innerHTML(v: string) { this._html = v; swapped = true },
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => {
+        if (sel === 'canvas[data-tp-race-car-canvas="1"]') {
+          return swapped ? [freshLead, freshWing1, freshWing2] : [oldLead, oldWing1, oldWing2]
+        }
+        return []
+      }
+    }
+
+    patchMainBodyPreservingCanvases(fakeMain, 'next-multi-wingman')
+    assert.equal(freshLead.replacedBy, oldLead, 'Lead car canvas must be preserved')
+    assert.equal(freshWing1.replacedBy, oldWing1, 'First wingman canvas must be preserved')
+    assert.equal(freshWing2.replacedBy, oldWing2, 'Second wingman canvas must be preserved distinctly')
+    assert.equal(oldWing1.replaceCount, 1, 'First wingman canvas must be placed exactly once (never detached)')
+    assert.equal(oldWing2.replaceCount, 1, 'Second wingman canvas must be placed exactly once (never detached)')
+
+    // Test mergeDashboardSnapshotSlice + Stats provenance retention across slices
+    const pricing = new PricingEngine()
+    const now = Date.now()
+    const full = buildDashboardSnapshot([], { byNativeId: new Map(), accountHomes: new Map() }, pricing, {
+      focusedId: 'ws-1',
+      focusedProject: 'demo',
+      focusedName: 'main',
+      focusedBranch: 'main',
+      focusedPath: '/tmp/demo',
+      knownWorkspaces: [],
+      liveAgents: []
+    }, now)
+    full.periods.all.week.tokens.total = 9999
+    full.periods.all.week.provenance = {
+      orca: { tokens: 5000, costUsd: 0.5 },
+      external: { tokens: 4999, costUsd: 0.4 },
+      cli: { tokens: 0, costUsd: 0 }
+    }
+    full.periodsBySource = {
+      orca: JSON.parse(JSON.stringify(full.periods)),
+      external: JSON.parse(JSON.stringify(full.periods))
+    }
+    full.sessions = [{
+      sessionId: 's1', agent: 'claude', providerLabel: 'Anthropic', modelLabel: 'claude-sonnet-4-6',
+      title: 'Test', projectName: 'demo', workspaceName: 'main', workspacePath: '/tmp/demo',
+      updatedAt: now, createdAt: now, active: true,
+      tps: { liveTps: 10, avgTps: 10, peakTps: 10 },
+      tokens: { input: 100, output: 50, reasoning: 0, cacheRead: 20, cacheWrite: 0, total: 170, costUsd: 0.01 }
+    }]
+
+    const daySlice = workerModule.sliceDashboardSnapshotForView(full, {
+      tab: 'day', scope: 'all', sourceFilter: 'all', sessionsScope: 'worktree'
+    })
+    // Even on 'day' slice, week's provenance metadata must be preserved so source filter bar stays visible
+    const dayHtml = renderDashboardShellHtml({ snap: daySlice, tab: 'day', scope: 'all', locale: 'en' })
+    assert.ok(dayHtml.includes('data-source-filter="orca"'), 'Stats source filter bar must stay visible on day slice when week has external tokens')
+
+    // Merging a live slice over a previously loaded full snapshot must NOT wipe week/sessions data
+    const liveSlice = workerModule.sliceDashboardSnapshotForView(
+      { ...full, generatedAt: now + 2000 },
+      { tab: 'live', scope: 'all', sourceFilter: 'all', sessionsScope: 'worktree' }
+    )
+    const merged = mergeDashboardSnapshotSlice(full, liveSlice, {
+      tab: 'live', scope: 'all', sourceFilter: 'all', sessionsScope: 'worktree'
+    })
+    assert.equal(merged.periods.all.week.tokens.total, 9999, 'Live slice merge must preserve previously loaded week data')
+    assert.equal(merged.sessions.length, 1, 'Live slice merge must preserve previously loaded sessions list')
+
+    // Signature completeness: mutating Today KPI on Live tab or modelLabel on Sessions tab must change signature
+    const baseSigInput: PanelRenderSignatureInput = {
+      snap: full,
+      tab: 'live',
+      scope: 'all',
+      locale: 'en',
+      lastPeriodTab: 'day',
+      statsBreakdown: 'agent',
+      sourceFilter: 'all',
+      sessionsScope: 'worktree',
+      selectedLiveAgentKey: null,
+      liveDetailAgentKey: null,
+      liveDetailGeneratedAt: 0,
+      liveBotFilter: { kind: 'all' },
+      pinnedTipSessionKey: null,
+      isRefreshing: false,
+      showSyncDot: false,
+      isRefreshingQuotas: false,
+      isSyncingPricing: false,
+      quotasError: null,
+      collapsedGroups: {},
+      themeRevision: 0,
+      quotasRevision: 0
+    }
+    const liveSig1 = computePanelRenderSignature(baseSigInput)
+    const fullDayCostBump: DashboardSnapshot = JSON.parse(JSON.stringify(full))
+    fullDayCostBump.periods.all.day.tokens.costUsd = 12.34
+    const liveSig2 = computePanelRenderSignature({ ...baseSigInput, snap: fullDayCostBump })
+    assert.notEqual(liveSig1, liveSig2, 'Live tab render signature must change when Today KPI costUsd updates')
+
+    const sessSig1 = computePanelRenderSignature({ ...baseSigInput, tab: 'sessions' })
+    const fullModelBump: DashboardSnapshot = JSON.parse(JSON.stringify(full))
+    fullModelBump.sessions[0].modelLabel = 'claude-opus-4-6'
+    const sessSig2 = computePanelRenderSignature({ ...baseSigInput, tab: 'sessions', snap: fullModelBump })
+    assert.notEqual(sessSig1, sessSig2, 'Sessions tab render signature must change when modelLabel updates')
+  })
+
+  test('R2-8: Claude config dir rejects relative/root/homeDir/symlink-escape, isGenericTerminalTabLabel recognizes claude-agent-teams, and failed flush preserves dirty AGY delta', () => {
+    clearAntigravitySummaryDbCache()
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-r2-bounds-'))
+    const homeDir = path.join(tmpRoot, 'home')
+    const orcaDir = path.join(tmpRoot, 'orca')
+    const outsideDir = path.join(tmpRoot, 'outside-secret')
+    fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true })
+    fs.mkdirSync(orcaDir, { recursive: true })
+    fs.mkdirSync(outsideDir, { recursive: true })
+    try {
+      const symlinkEscape = path.join(homeDir, 'escape-claude')
+      fs.symlinkSync(outsideDir, symlinkEscape)
+      fs.writeFileSync(
+        path.join(orcaDir, 'claude-observed-config-dirs.json'),
+        JSON.stringify(['relative/dir', '/', homeDir, symlinkEscape]),
+        'utf8'
+      )
+      const discovered = discoverClaudeConfigHomes(homeDir, [orcaDir], 'relative-env')
+      assert.equal(discovered.length, 1, `Only ~/.claude should survive boundary checks, got ${JSON.stringify(discovered)}`)
+      assert.ok(discovered[0].endsWith('.claude'))
+
+      assert.equal(isGenericTerminalTabLabel('claude-agent-teams'), true)
+
+      // Failed diskCache.flush (memory-only) must NOT clear dirty AGY delta!
+      const slotDir = path.join(orcaDir, 'agy-sessions', 'slot-flush-retry')
+      writeAgySummaryDb(path.join(slotDir, 'conversation_summaries.db'), [
+        { convId: 'conv-retry', title: 'Retry Title', wsPath: tmpRoot, updatedMs: Date.now() }
+      ])
+      readOrcaJournalIndex([orcaDir], homeDir, [tmpRoot])
+      assert.equal(peekDirtyAntigravitySummaryDbEntries().upserts.length, 1)
+
+      const scanner = new TranscriptScanner({ homeDir, orcaAppDirs: [orcaDir] })
+      const failingCache = new DiskIndexCache({ cacheDir: null }) // memory-only -> flush returns false
+      const okFail = scanner.flushToDiskCache(failingCache, Date.now())
+      assert.equal(okFail, false)
+      assert.equal(
+        peekDirtyAntigravitySummaryDbEntries().upserts.length,
+        1,
+        'Dirty AGY entries must NOT be lost when diskCache.flush() returns false'
+      )
+
+      const realCache = new DiskIndexCache({ cacheDir: path.join(tmpRoot, 'real-cache') })
+      const okReal = scanner.flushToDiskCache(realCache, Date.now())
+      assert.equal(okReal, true)
+      assert.equal(
+        peekDirtyAntigravitySummaryDbEntries().upserts.length,
+        0,
+        'Dirty AGY entries must be cleared after diskCache.flush() succeeds'
+      )
+      realCache.close()
+    } finally {
+      clearAntigravitySummaryDbCache()
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
+
+  test('R2-7b: view.set with only liveAgentKey switches from month to live and immediately posts live slice', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-r2-viewset-livekey-'))
+    const homeDir = path.join(tmpRoot, 'home')
+    const orcaDir = path.join(tmpRoot, 'orca')
+    const wsPath = path.join(tmpRoot, 'ws')
+    const cacheDir = path.join(tmpRoot, 'cache')
+    fs.mkdirSync(wsPath, { recursive: true })
+    const now = Date.now()
+    const origHome = process.env.TOKEN_PULSE_HOME_DIR
+    const origOrca = process.env.TOKEN_PULSE_ORCA_DATA_DIR
+    const origCache = process.env.TOKEN_PULSE_CACHE_DIR
+    const origNeedsSync = PricingEngine.prototype.needsSync
+    PricingEngine.prototype.needsSync = () => false
+    try {
+      process.env.TOKEN_PULSE_HOME_DIR = homeDir
+      process.env.TOKEN_PULSE_ORCA_DATA_DIR = orcaDir
+      process.env.TOKEN_PULSE_CACHE_DIR = cacheDir
+      writeClaudeJsonl(
+        path.join(homeDir, '.claude', 'projects', 'ws', 'sess-live-focus.jsonl'),
+        'sess-live-focus',
+        wsPath,
+        [{ tsMs: now - 5_000, model: 'claude-sonnet-4-6', input: 1500, output: 500 }],
+        now - 5_000
+      )
+      workerModule.setWorktreePsRunnerForTests(async () => ({ ok: true, result: { worktrees: [] } }))
+      workerModule.setTabTitleRunnerForTests(async () => ({ ok: true, result: { visualLayouts: [] } }))
+      workerModule.setQuotaEngineOptionsForTests({
+        execCli: async () => '{}',
+        warmupRetryDelaysMs: []
+      })
+      const host = mockHost({
+        settings: { pricingSyncHours: 24, livePollSeconds: 10 },
+        storage: {
+          'pricingCatalog.v1': {
+            version: 1,
+            syncedAt: now,
+            rates: { 'claude-sonnet-4-6': { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } }
+          },
+          'quotasCache.v1': { version: 1, syncedAt: now, providers: [] }
+        },
+        results: {
+          'workspace.list': () => ({
+            workspaces: [
+              { id: 'ws-1', kind: 'worktree' as const, name: 'ws', project: 'demo', branch: 'main', path: wsPath, hostId: 'local' }
+            ],
+            truncated: false
+          }),
+          'workspace.readContext': () => ({
+            workspaceId: 'ws-1',
+            branch: 'main',
+            displayName: 'ws',
+            terminals: []
+          }),
+          'agents.list': () => ({ agents: [] }),
+          'terminal.list': () => ({ terminals: [] })
+        }
+      })
+      const worker = await mountWorker(workerModule, { host })
+      try {
+        // Start on 'month' tab
+        await worker.request('dashboard.get', {
+          forceScan: true,
+          tab: 'month',
+          scope: 'all',
+          sourceFilter: 'all',
+          sessionsScope: 'worktree'
+        })
+        const postsBefore = worker.posts.filter((e: any) => e.event === 'dashboard.updated').length
+
+        // Call view.set with ONLY liveAgentKey (no explicit tab) -> must switch to 'live' AND push live slice immediately
+        const res = await worker.request('view.set', { liveAgentKey: 'claude:sess-live-focus' })
+        assert.equal(res.tab, 'live')
+        const postsAfter = worker.posts.filter((e: any) => e.event === 'dashboard.updated')
+        assert.ok(
+          postsAfter.length > postsBefore,
+          'view.set switching from month to live via liveAgentKey alone must push dashboard.updated live slice'
+        )
+        const lastPayload = postsAfter[postsAfter.length - 1].payload as DashboardSnapshot
+        assert.ok(
+          lastPayload.live.agents.some((a) => a.sessionKey === 'claude:sess-live-focus'),
+          'Pushed live slice must contain the active live agent'
+        )
+      } finally {
+        await worker.deactivate()
+      }
+    } finally {
+      PricingEngine.prototype.needsSync = origNeedsSync
+      workerModule.setWorktreePsRunnerForTests(null)
+      workerModule.setTabTitleRunnerForTests(null)
+      workerModule.setQuotaEngineOptionsForTests(null)
+      if (origHome === undefined) delete process.env.TOKEN_PULSE_HOME_DIR
+      else process.env.TOKEN_PULSE_HOME_DIR = origHome
+      if (origOrca === undefined) delete process.env.TOKEN_PULSE_ORCA_DATA_DIR
+      else process.env.TOKEN_PULSE_ORCA_DATA_DIR = origOrca
+      if (origCache === undefined) delete process.env.TOKEN_PULSE_CACHE_DIR
+      else process.env.TOKEN_PULSE_CACHE_DIR = origCache
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
   })
 })

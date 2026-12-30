@@ -57,6 +57,7 @@ export interface DiskAgySummaryEntry {
   walMtimeMs: number
   walSize: number
   shmHeaderHex: string
+  scopedIdsKey?: string
   updatedAtMs: number
   rows: DiskAgySummaryRow[]
 }
@@ -257,6 +258,7 @@ export class DiskIndexCache {
   private sqlitePath: string | null = null
   private jsonPath: string | null = null
   private opened = false
+  private sqliteOpenCount = 0
 
   constructor(options: DiskIndexCacheOptions = {}) {
     this.cacheDir =
@@ -266,6 +268,10 @@ export class DiskIndexCache {
     this.maxBytes = Math.max(256 * 1024, Math.floor(options.maxBytes ?? DEFAULT_DISK_CACHE_MAX_BYTES))
     this.forceJsonFallback = Boolean(options.forceJsonFallback)
     this.log = options.log
+  }
+
+  getSqliteOpenCountForTests(): number {
+    return this.sqliteOpenCount
   }
 
   getCacheDir(): string | null {
@@ -320,6 +326,7 @@ export class DiskIndexCache {
         wal_mtime_ms REAL NOT NULL,
         wal_size INTEGER NOT NULL,
         shm_header_hex TEXT NOT NULL,
+        scoped_ids_key TEXT NOT NULL DEFAULT '',
         updated_at_ms REAL NOT NULL,
         rows_json TEXT NOT NULL
       );
@@ -335,6 +342,11 @@ export class DiskIndexCache {
         payload_json TEXT NOT NULL
       );
     `)
+    const agyCols = db.prepare('PRAGMA table_info(agy_summary_cache)').all()
+    const hasScopedIdsKey = agyCols.some((c) => c.name === 'scoped_ids_key')
+    if (!hasScopedIdsKey) {
+      db.exec("ALTER TABLE agy_summary_cache ADD COLUMN scoped_ids_key TEXT NOT NULL DEFAULT ''")
+    }
     db.prepare(`INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)`).run(
       String(DISK_CACHE_SCHEMA_VERSION)
     )
@@ -347,12 +359,17 @@ export class DiskIndexCache {
 
   private openOrRecoverSqlite(SqliteCtor: SqliteDbCtor): { ok: boolean; recovered: boolean } {
     if (!this.sqlitePath) return { ok: false, recovered: false }
+    if (this.db) {
+      // Reuse already-open handle (e.g. warm boot loadLastSnapshotOnly() followed by load())
+      return { ok: true, recovered: false }
+    }
     let recovered = false
 
     const tryOpen = (allowReset: boolean): boolean => {
       let handle: SqliteDbLike | null = null
       try {
         handle = new SqliteCtor(this.sqlitePath!, { timeout: 1000 })
+        this.sqliteOpenCount++
         // Check integrity quickly on existing DB
         const checkRow = handle.prepare('PRAGMA quick_check(1)').get()
         const checkVal = checkRow ? String(Object.values(checkRow)[0] ?? '') : ''
@@ -513,10 +530,10 @@ export class DiskIndexCache {
       const savedRow = db.prepare("SELECT value FROM meta WHERE key='last_saved_at'").get()
       const lastSavedAtMs = Number(savedRow?.value ?? 0) || 0
 
-      // Prune entries older than cutoffMs on load
+      // Prune entries older than cutoffMs on load (WAL-aware for agy_summary_cache)
       if (cutoffMs > 0) {
         db.prepare('DELETE FROM transcript_index WHERE mtime_ms < ?').run(cutoffMs)
-        db.prepare('DELETE FROM agy_summary_cache WHERE mtime_ms < ?').run(cutoffMs)
+        db.prepare('DELETE FROM agy_summary_cache WHERE MAX(mtime_ms, wal_mtime_ms, updated_at_ms) < ?').run(cutoffMs)
       }
 
       const transcripts: DiskTranscriptEntry[] = []
@@ -572,7 +589,7 @@ export class DiskIndexCache {
       const staleDbs: string[] = []
       const aRows = db
         .prepare(
-          'SELECT db_path, mtime_ms, size_bytes, wal_mtime_ms, wal_size, shm_header_hex, updated_at_ms, rows_json FROM agy_summary_cache'
+          'SELECT db_path, mtime_ms, size_bytes, wal_mtime_ms, wal_size, shm_header_hex, scoped_ids_key, updated_at_ms, rows_json FROM agy_summary_cache ORDER BY MAX(mtime_ms, wal_mtime_ms, updated_at_ms) DESC'
         )
         .all()
       for (const r of aRows) {
@@ -598,6 +615,7 @@ export class DiskIndexCache {
           walMtimeMs: Number(r.wal_mtime_ms) || 0,
           walSize: Number(r.wal_size) || 0,
           shmHeaderHex: typeof r.shm_header_hex === 'string' ? r.shm_header_hex : '',
+          scopedIdsKey: typeof r.scoped_ids_key === 'string' ? r.scoped_ids_key : undefined,
           updatedAtMs: Number(r.updated_at_ms) || 0,
           rows
         })
@@ -758,7 +776,7 @@ export class DiskIndexCache {
         delete this.jsonState.agySummaries[dbPath]
         continue
       }
-      if (cutoffMs > 0 && entry.mtimeMs < cutoffMs) {
+      if (cutoffMs > 0 && Math.max(entry.mtimeMs, entry.walMtimeMs, entry.updatedAtMs) < cutoffMs) {
         delete this.jsonState.agySummaries[dbPath]
         continue
       }
@@ -768,6 +786,11 @@ export class DiskIndexCache {
       }
       agySummaries.push(entry)
     }
+    agySummaries.sort(
+      (a, b) =>
+        Math.max(b.mtimeMs, b.walMtimeMs, b.updatedAtMs) -
+        Math.max(a.mtimeMs, a.walMtimeMs, a.updatedAtMs)
+    )
 
     const observedOrca: Array<{ sessionKey: string; agent: AgentKind; seenAtMs: number }> = []
     for (const [sessionKey, rec] of Object.entries(this.jsonState.observedOrca)) {
@@ -813,7 +836,7 @@ export class DiskIndexCache {
       try {
         if (batch.cutoffMs > 0) {
           db.prepare('DELETE FROM transcript_index WHERE mtime_ms < ?').run(batch.cutoffMs)
-          db.prepare('DELETE FROM agy_summary_cache WHERE mtime_ms < ?').run(batch.cutoffMs)
+          db.prepare('DELETE FROM agy_summary_cache WHERE MAX(mtime_ms, wal_mtime_ms, updated_at_ms) < ?').run(batch.cutoffMs)
         }
 
         if (batch.deleteTranscriptPaths && batch.deleteTranscriptPaths.length > 0) {
@@ -851,11 +874,12 @@ export class DiskIndexCache {
         if (batch.upsertAgySummaries && batch.upsertAgySummaries.length > 0) {
           const upA = db.prepare(`
             INSERT OR REPLACE INTO agy_summary_cache
-              (db_path, mtime_ms, size_bytes, wal_mtime_ms, wal_size, shm_header_hex, updated_at_ms, rows_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+              (db_path, mtime_ms, size_bytes, wal_mtime_ms, wal_size, shm_header_hex, scoped_ids_key, updated_at_ms, rows_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
           `)
           for (const a of batch.upsertAgySummaries) {
-            if (batch.cutoffMs > 0 && a.mtimeMs < batch.cutoffMs) continue
+            const effectiveMtime = Math.max(a.mtimeMs, a.walMtimeMs, a.updatedAtMs)
+            if (batch.cutoffMs > 0 && effectiveMtime < batch.cutoffMs) continue
             upA.run(
               a.dbPath,
               a.mtimeMs,
@@ -863,6 +887,7 @@ export class DiskIndexCache {
               a.walMtimeMs,
               a.walSize,
               a.shmHeaderHex,
+              a.scopedIdsKey ?? '',
               a.updatedAtMs,
               JSON.stringify(a.rows)
             )
@@ -961,7 +986,9 @@ export class DiskIndexCache {
           if (entry.mtimeMs < batch.cutoffMs) delete state.transcripts[fp]
         }
         for (const [dbPath, entry] of Object.entries(state.agySummaries)) {
-          if (entry.mtimeMs < batch.cutoffMs) delete state.agySummaries[dbPath]
+          if (Math.max(entry.mtimeMs, entry.walMtimeMs, entry.updatedAtMs) < batch.cutoffMs) {
+            delete state.agySummaries[dbPath]
+          }
         }
       }
       for (const fp of batch.deleteTranscriptPaths ?? []) {
@@ -975,7 +1002,7 @@ export class DiskIndexCache {
         delete state.agySummaries[p]
       }
       for (const a of batch.upsertAgySummaries ?? []) {
-        if (batch.cutoffMs > 0 && a.mtimeMs < batch.cutoffMs) continue
+        if (batch.cutoffMs > 0 && Math.max(a.mtimeMs, a.walMtimeMs, a.updatedAtMs) < batch.cutoffMs) continue
         state.agySummaries[a.dbPath] = a
       }
       for (const o of batch.upsertObservedOrca ?? []) {

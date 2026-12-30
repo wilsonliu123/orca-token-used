@@ -2080,11 +2080,34 @@ interface FullPeriodsSnapshotMemo {
     orca: ScopedPeriodsSnapshot
     external: ScopedPeriodsSnapshot
   }
-  sessions: WorktreeSessionItem[]
-  sessionsAll: WorktreeSessionItem[]
+  /** Top <=80 selected EnrichedSession refs (immutable order for this key); `toSessionItem` ALWAYS runs fresh with current `now` so `active` decays accurately. */
+  selectedWorktreeSessions: EnrichedSession[]
+  selectedAllSessions: EnrichedSession[]
+}
+
+interface RawHistDigestEntry {
+  agent: AgentKind
+  sessionId: string
+  filePath: string
+  cwd: string | null
+  latestModel: string | null
+  parentSessionId: string | null
+  cliCustomTitle: string | null
+  titleHint: string | null
+  subagentName: string | null
+  subagentRole: string | null
+  isSubagent: boolean
+  orcaObserved: boolean
+  provDir: string | undefined
+  provClient: string | undefined
+  provOrigin: string | undefined
+  provExt: boolean | undefined
+  digest: number
 }
 
 let fullPeriodsMemo: FullPeriodsSnapshotMemo | null = null
+const journalContentDigestCache = new WeakMap<JournalIndex, string>()
+const rawHistSessionDigestCache = new WeakMap<SessionTranscriptState, RawHistDigestEntry>()
 
 export function clearAggregatorCache(): void {
   historicalPeriodBaseCache.clear()
@@ -2092,44 +2115,145 @@ export function clearAggregatorCache(): void {
   fullPeriodsMemo = null
 }
 
+function getJournalContentDigest(journal: JournalIndex): string {
+  const cached = journalContentDigestCache.get(journal)
+  if (cached !== undefined) return cached
+
+  let h1 = 2166136261
+  let h2 = 0x9e3779b9
+  if (journal.cliConfiguredModels) {
+    const entries = Object.entries(journal.cliConfiguredModels).sort(([a], [b]) => a.localeCompare(b))
+    for (const [k, v] of entries) {
+      h1 = hashStr32(h1, `${k}=${v ?? ''};`)
+    }
+  }
+  for (const [id, meta] of journal.byNativeId.entries()) {
+    let eh = 2166136261
+    eh = hashStr32(eh, id)
+    eh = hashStr32(eh, meta.agent)
+    if (meta.title) eh = hashStr32(eh, meta.title)
+    if (meta.workspacePath) eh = hashStr32(eh, meta.workspacePath)
+    h1 = (h1 ^ eh) >>> 0
+    h2 = (h2 + eh) >>> 0
+  }
+  if (journal.antigravitySummaries) {
+    for (const [cid, s] of journal.antigravitySummaries.entries()) {
+      let eh = 2166136261
+      eh = hashStr32(eh, cid)
+      if (s.title) eh = hashStr32(eh, s.title)
+      if (s.agentName) eh = hashStr32(eh, s.agentName)
+      if (s.parentConversationId) eh = hashStr32(eh, s.parentConversationId)
+      if (s.workspacePath) eh = hashStr32(eh, s.workspacePath)
+      eh = (eh ^ (s.isSubagent ? 1 : 0) ^ (s.updatedAtMs | 0)) >>> 0
+      h1 = (h1 ^ eh) >>> 0
+      h2 = (h2 + eh) >>> 0
+    }
+  }
+  if (journal.antigravityHistoryByConversationId) {
+    for (const [cid, ws] of journal.antigravityHistoryByConversationId.entries()) {
+      const eh = hashStr32(hashStr32(2166136261, cid), ws)
+      h1 = (h1 ^ eh) >>> 0
+      h2 = (h2 + eh) >>> 0
+    }
+  }
+  const digest = `${journal.byNativeId.size}:${journal.antigravitySummaries?.size ?? 0}:${h1.toString(36)}:${h2.toString(36)}`
+  journalContentDigestCache.set(journal, digest)
+  return digest
+}
+
 function computeRawHistoricalSessionsKey(
-  sessions: readonly SessionTranscriptState[],
+  pureHistorical: readonly SessionTranscriptState[],
   todayStartMs: number,
   pricing: PricingEngine,
   journal: JournalIndex,
   indexedWorkspaces: readonly IndexedWorkspace[],
-  botMap: ReadonlyMap<string, string | null> | undefined
-): { key: string; historicalRaw: SessionTranscriptState[]; mutableRaw: SessionTranscriptState[] } {
-  const historicalRaw: SessionTranscriptState[] = []
-  const mutableRaw: SessionTranscriptState[] = []
+  botMap: ReadonlyMap<string, string | null> | undefined,
+  homeDir?: string,
+  orcaAppDirs?: readonly string[]
+): string {
   let h1 = 2166136261
   let h2 = 0x9e3779b9
   let totalTurns = 0
 
-  for (let i = 0; i < sessions.length; i++) {
-    const s = sessions[i]
-    if (s.lastMtimeMs < todayStartMs && s.updatedAtMs < todayStartMs) {
-      historicalRaw.push(s)
-      totalTurns += s.turnsByKey.size
-      h1 = hashStr32(h1, s.sessionId)
-      if (s.cwd) h1 = hashStr32(h1, s.cwd)
-      if (s.latestModel) h1 = hashStr32(h1, s.latestModel)
-      if (s.orcaObserved) h1 = (h1 ^ 0x5a5a5a5a) >>> 0
-      h2 = (Math.imul(h2 ^ ((s.lastMtimeMs | 0) ^ (s.lastSizeBytes | 0) ^ s.turnsByKey.size), 2654435761) + i) >>> 0
+  for (let i = 0; i < pureHistorical.length; i++) {
+    const s = pureHistorical[i]
+    totalTurns += s.turnsByKey.size
+    const prov = s.provenanceSignals
+    const cached = rawHistSessionDigestCache.get(s)
+    let sd: number
+    if (
+      cached &&
+      cached.agent === s.agent &&
+      cached.sessionId === s.sessionId &&
+      cached.filePath === s.filePath &&
+      cached.cwd === s.cwd &&
+      cached.latestModel === s.latestModel &&
+      cached.parentSessionId === s.parentSessionId &&
+      cached.cliCustomTitle === s.cliCustomTitle &&
+      cached.titleHint === s.titleHint &&
+      cached.subagentName === s.subagentName &&
+      cached.subagentRole === s.subagentRole &&
+      cached.isSubagent === s.isSubagent &&
+      cached.orcaObserved === Boolean(s.orcaObserved) &&
+      cached.provDir === prov?.sourceDirKind &&
+      cached.provClient === prov?.clientHint &&
+      cached.provOrigin === prov?.entryOrigin &&
+      cached.provExt === prov?.explicitExternal
+    ) {
+      sd = cached.digest
     } else {
-      mutableRaw.push(s)
+      sd = 2166136261
+      sd = hashStr32(sd, s.agent)
+      sd = hashStr32(sd, s.sessionId)
+      sd = hashStr32(sd, s.filePath)
+      if (s.cwd) sd = hashStr32(sd, s.cwd)
+      if (s.latestModel) sd = hashStr32(sd, s.latestModel)
+      if (s.parentSessionId) sd = hashStr32(sd, s.parentSessionId)
+      if (s.cliCustomTitle) sd = hashStr32(sd, s.cliCustomTitle)
+      if (s.titleHint) sd = hashStr32(sd, s.titleHint)
+      if (s.subagentName) sd = hashStr32(sd, s.subagentName)
+      if (s.subagentRole) sd = hashStr32(sd, s.subagentRole)
+      if (s.isSubagent) sd = (sd ^ 0x33333333) >>> 0
+      if (s.orcaObserved) sd = (sd ^ 0x5a5a5a5a) >>> 0
+      if (prov) {
+        if (prov.sourceDirKind) sd = hashStr32(sd, prov.sourceDirKind)
+        if (prov.clientHint) sd = hashStr32(sd, prov.clientHint)
+        if (prov.entryOrigin) sd = hashStr32(sd, prov.entryOrigin)
+        if (prov.explicitExternal) sd = (sd ^ 0x6c6c6c6c) >>> 0
+      }
+      rawHistSessionDigestCache.set(s, {
+        agent: s.agent,
+        sessionId: s.sessionId,
+        filePath: s.filePath,
+        cwd: s.cwd,
+        latestModel: s.latestModel,
+        parentSessionId: s.parentSessionId,
+        cliCustomTitle: s.cliCustomTitle,
+        titleHint: s.titleHint,
+        subagentName: s.subagentName,
+        subagentRole: s.subagentRole,
+        isSubagent: s.isSubagent,
+        orcaObserved: Boolean(s.orcaObserved),
+        provDir: prov?.sourceDirKind,
+        provClient: prov?.clientHint,
+        provOrigin: prov?.entryOrigin,
+        provExt: prov?.explicitExternal,
+        digest: sd
+      })
     }
+    h1 = (Math.imul(h1 ^ sd, 16777619) + i) >>> 0
+    h2 = (Math.imul(h2 ^ ((s.lastMtimeMs | 0) ^ (s.lastSizeBytes | 0) ^ s.turnsByKey.size), 2654435761) + i) >>> 0
   }
 
   let wsSig = ''
-  for (const w of indexedWorkspaces) wsSig += `${w.id}:${w.normPath};`
+  for (const w of indexedWorkspaces) wsSig += `${w.id}:${w.normPath}:${w.project ?? ''}:${w.name ?? ''};`
   let botSig = ''
   if (botMap && botMap.size > 0) {
     for (const [k, v] of botMap) botSig += `${k}=${v ?? ''};`
   }
-  const jSig = `${journal.byNativeId.size}:${journal.antigravitySummaries?.size ?? 0}`
-  const key = `${todayStartMs}|${pricing.getRateVersion()}|${jSig}|${wsSig}|${botSig}|${historicalRaw.length}:${totalTurns}:${h1.toString(36)}:${h2.toString(36)}`
-  return { key, historicalRaw, mutableRaw }
+  const jSig = getJournalContentDigest(journal)
+  const envSig = `${homeDir ?? ''}|${(orcaAppDirs ?? []).join(',')}`
+  return `${todayStartMs}|${pricing.getRateVersion()}|${envSig}|${jSig}|${wsSig}|${botSig}|${pureHistorical.length}:${totalTurns}:${h1.toString(36)}:${h2.toString(36)}`
 }
 
 function hashStr32(h: number, s: string): number {
@@ -2151,12 +2275,17 @@ function computeHistoricalSessionsFingerprint(sessions: readonly EnrichedSession
     let d = s.histDigest
     if (d === undefined) {
       d = 2166136261
+      d = hashStr32(d, s.state.agent)
       d = hashStr32(d, s.state.sessionId)
       d = hashStr32(d, s.modelLabel)
       if (s.projectName) d = hashStr32(d, s.projectName)
       if (s.workspaceName) d = hashStr32(d, s.workspaceName)
       if (s.botName) d = hashStr32(d, s.botName)
+      d = hashStr32(d, s.provenance.bucket)
       d = hashStr32(d, s.provenance.client)
+      if (s.provenance.label) d = hashStr32(d, s.provenance.label)
+      d = hashStr32(d, String(s.tokens.costUsd))
+      d = (d ^ (s.tokens.costUnavailable ? 1 : 0) ^ (s.tokens.hasUnpricedCost ? 2 : 0)) >>> 0
       s.histDigest = d
     }
     h1 = (Math.imul(h1 ^ d, 16777619) + i) >>> 0
@@ -2275,28 +2404,70 @@ export function buildDashboardSnapshot(
   let enrichedAll: EnrichedSession[]
   let matchedHistEnrichKey: string | null = null
   if (rawSessions.length >= 32) {
-    const split = computeRawHistoricalSessionsKey(
-      rawSessions,
-      todayStart,
-      pricing,
-      journal,
-      indexedWorkspaces,
-      runtime.botByWorkspacePath
-    )
-    // Only split into cached historical + fresh mutable when no live agent references a historical session
-    // and no sessionId straddles both sets (e.g., multi-rollout Codex segments sharing one sessionId).
-    const mutableIds = new Set<string>(split.mutableRaw.map((s) => `${s.agent}:${s.sessionId}`))
-    for (const k of liveBySessionKey.keys()) mutableIds.add(k)
-    const straddlers: SessionTranscriptState[] = []
-    const pureHistorical: SessionTranscriptState[] = []
-    for (const s of split.historicalRaw) {
-      if (mutableIds.has(`${s.agent}:${s.sessionId}`)) straddlers.push(s)
-      else pureHistorical.push(s)
+    const historicalCandidates: SessionTranscriptState[] = []
+    const mutableRaw: SessionTranscriptState[] = []
+    for (let i = 0; i < rawSessions.length; i++) {
+      const s = rawSessions[i]
+      if (s.lastMtimeMs < todayStart && s.updatedAtMs < todayStart) {
+        historicalCandidates.push(s)
+      } else {
+        mutableRaw.push(s)
+      }
     }
 
-    if (pureHistorical.length >= 16 && straddlers.length === 0) {
+    // Partition out any historical session sharing a sessionId OR parent/child ancestry
+    // with a today/live session (e.g. cross-midnight parent -> child subagent inheritance,
+    // or multi-rollout Codex segments sharing one sessionId), so both sides of a cross-midnight
+    // edge are enriched together with full provenance/bot/spawnedSubagents inheritance.
+    const relatedToMutable = new Set<string>()
+    for (const m of mutableRaw) {
+      relatedToMutable.add(`${m.agent}:${m.sessionId}`)
+      if (m.parentSessionId) relatedToMutable.add(`${m.agent}:${m.parentSessionId}`)
+    }
+    for (const k of liveBySessionKey.keys()) relatedToMutable.add(k)
+
+    const straddlerSet = new Set<SessionTranscriptState>()
+    for (let pass = 0; pass < 4; pass++) {
+      let added = false
+      for (const h of historicalCandidates) {
+        if (straddlerSet.has(h)) continue
+        const hKey = `${h.agent}:${h.sessionId}`
+        const pKey = h.parentSessionId ? `${h.agent}:${h.parentSessionId}` : null
+        if (relatedToMutable.has(hKey) || (pKey !== null && relatedToMutable.has(pKey))) {
+          straddlerSet.add(h)
+          if (!relatedToMutable.has(hKey)) {
+            relatedToMutable.add(hKey)
+            added = true
+          }
+          if (pKey !== null && !relatedToMutable.has(pKey)) {
+            relatedToMutable.add(pKey)
+            added = true
+          }
+        }
+      }
+      if (!added) break
+    }
+
+    const pureHistorical: SessionTranscriptState[] = []
+    const effectiveMutable: SessionTranscriptState[] = [...mutableRaw]
+    for (const h of historicalCandidates) {
+      if (straddlerSet.has(h)) effectiveMutable.push(h)
+      else pureHistorical.push(h)
+    }
+
+    if (pureHistorical.length >= 16) {
+      const histKey = computeRawHistoricalSessionsKey(
+        pureHistorical,
+        todayStart,
+        pricing,
+        journal,
+        indexedWorkspaces,
+        runtime.botByWorkspacePath,
+        runtime.homeDir,
+        runtime.orcaAppDirs
+      )
       let cachedHistEnriched: EnrichedSession[]
-      if (historicalEnrichCache && historicalEnrichCache.key === split.key) {
+      if (historicalEnrichCache && historicalEnrichCache.key === histKey) {
         cachedHistEnriched = historicalEnrichCache.enriched
       } else {
         cachedHistEnriched = enrichSessions(
@@ -2313,18 +2484,18 @@ export function buildDashboardSnapshot(
             orcaAppDirs: runtime.orcaAppDirs
           }
         )
-        historicalEnrichCache = { key: split.key, enriched: cachedHistEnriched }
+        historicalEnrichCache = { key: histKey, enriched: cachedHistEnriched }
       }
-      matchedHistEnrichKey = split.key
+      matchedHistEnrichKey = histKey
       const mutableEnriched =
-        split.mutableRaw.length > 0
+        effectiveMutable.length > 0
           ? enrichSessions(
-              split.mutableRaw,
+              effectiveMutable,
               journal,
               pricing,
               indexedWorkspaces,
               liveBySessionKey,
-              split.mutableRaw,
+              rawSessions,
               {
                 botByWorkspacePath: runtime.botByWorkspacePath,
                 liveAgents: runtime.liveAgents,
@@ -2401,7 +2572,8 @@ export function buildDashboardSnapshot(
 
   const activeParents = buildActiveParentIndex(enrichedAll, now)
 
-  // Compute fast memo key for periods + sessions lists when historical enrich cache matched
+  // Compute fast memo key for periods + periodsBySource when historical enrich cache matched.
+  // Note: `sessions` and `sessionsAll` are NEVER memoized here because `item.active` decays with `now`.
   const fullMemoKey = matchedHistEnrichKey
     ? (() => {
         let mh = 2166136261
@@ -2409,7 +2581,10 @@ export function buildDashboardSnapshot(
         for (const s of enrichedAll) {
           if (s.state.lastMtimeMs >= todayStart || s.maxTurnTimestampMs >= todayStart) {
             todayCount++
-            mh = hashStr32(mh, `${s.state.sessionId}:${s.modelLabel}:${s.botName ?? ''}:${s.provenance.client}`)
+            mh = hashStr32(
+              mh,
+              `${s.state.agent}:${s.state.sessionId}:${s.modelLabel}:${s.workspacePath ?? ''}:${s.projectName ?? ''}:${s.botName ?? ''}:${s.provenance.bucket}:${s.provenance.client}:${s.provenance.label ?? ''}:${s.tokens.costUsd}:${s.tokens.costUnavailable ? 1 : 0}:${s.tokens.hasUnpricedCost ? 1 : 0}:${s.state.lastEventState ?? ''}:${s.state.activeBackgroundTasks?.length ?? 0}`
+            )
             mh = (Math.imul(mh ^ (s.tokens.total | 0) ^ ((s.state.updatedAtMs | 0) << 1), 16777619) ^ s.state.turnsByKey.size) >>> 0
           }
         }
@@ -2485,23 +2660,27 @@ export function buildDashboardSnapshot(
     return Array.from(deduped.values()).sort((a, b) => b.state.updatedAtMs - a.state.updatedAtMs)
   }
 
-  const sessionsList: WorktreeSessionItem[] = canReuseFullPeriodsMemo
-    ? fullPeriodsMemo!.sessions
+  const selectedWorktreeSessions: EnrichedSession[] = canReuseFullPeriodsMemo
+    ? fullPeriodsMemo!.selectedWorktreeSessions
     : selectDualAxisSessions(
         disabledAgents?.size
           ? worktreeUserSessions.filter((s) => !disabledAgents.has(s.state.agent))
           : worktreeUserSessions,
         MAX_SESSIONS_LIST
-      ).map(toSessionItem)
+      )
 
-  const sessionsAllList: WorktreeSessionItem[] = canReuseFullPeriodsMemo
-    ? fullPeriodsMemo!.sessionsAll
+  const selectedAllSessions: EnrichedSession[] = canReuseFullPeriodsMemo
+    ? fullPeriodsMemo!.selectedAllSessions
     : selectDualAxisSessions(
         disabledAgents?.size
           ? userSessions.filter((s) => !disabledAgents.has(s.state.agent))
           : userSessions,
         MAX_SESSIONS_LIST
-      ).map(toSessionItem)
+      )
+
+  // Always map selected <=80 sessions fresh with current `now` and `activeParents` so `active` decays accurately!
+  const sessionsList: WorktreeSessionItem[] = selectedWorktreeSessions.map(toSessionItem)
+  const sessionsAllList: WorktreeSessionItem[] = selectedAllSessions.map(toSessionItem)
 
   // Route each exact host match to its transcript's group.
   const subagentSessions = enrichedAll.filter((s) => s.isSubagent)
@@ -2710,8 +2889,8 @@ export function buildDashboardSnapshot(
         key: fullMemoKey,
         periods: periodsResult,
         periodsBySource: periodsBySourceResult,
-        sessions: sessionsList,
-        sessionsAll: sessionsAllList
+        selectedWorktreeSessions,
+        selectedAllSessions
       }
     }
   }
