@@ -1,6 +1,7 @@
 import {
   classifyQuotaSeverity,
   DEFAULT_QUOTA_ALERT_PERCENT,
+  providerHasLocalTracking,
   resolveQuotaAlertThresholds,
   type DashboardSnapshot,
   type LiveAgentCard,
@@ -18,7 +19,7 @@ import { formatTokens, formatUsd } from './i18n'
 // ============================================================================
 
 export type CockpitGaugeSeverity = 'ok' | 'warn' | 'crit'
-export type CockpitWindowMode = 'percent' | 'local'
+export type CockpitWindowMode = 'percent' | 'local' | 'na'
 export type CockpitVisualThemeId =
   | 'orca-dark'
   | 'orca-light'
@@ -224,7 +225,7 @@ export function classifyCockpitGaugeSeverity(
   mode: CockpitWindowMode = 'percent',
   alertPercent: number | null | undefined = DEFAULT_QUOTA_ALERT_PERCENT
 ): CockpitGaugeSeverity {
-  if (mode === 'local') return 'ok'
+  if (mode === 'local' || mode === 'na') return 'ok'
   const clamped = clampNumber(percent, 0, 100)
   const sev = classifyQuotaSeverity(clamped, alertPercent)
   return sev === 'normal' ? 'ok' : sev
@@ -242,7 +243,8 @@ export function computeCockpitNeedleAngleDeg(
 export function formatCockpitAaaStatusTag(
   mode: CockpitWindowMode,
   severity: CockpitGaugeSeverity
-): 'OK' | 'WARN' | 'CRIT' | 'LOCAL' {
+): 'OK' | 'WARN' | 'CRIT' | 'LOCAL' | 'N/A' {
+  if (mode === 'na') return 'N/A'
   if (mode === 'local') return 'LOCAL'
   if (severity === 'crit') return 'CRIT'
   if (severity === 'warn') return 'WARN'
@@ -288,6 +290,20 @@ function makeLocalWindowReading(
     localTag: 'LOC',
     localTokens: tokens,
     localCostUsd: cost,
+    resetsAt: null,
+    resetDescription: null
+  }
+}
+
+function makeNaWindowReading(): CockpitGaugeWindowReading {
+  return {
+    mode: 'na',
+    percent: null,
+    valueNorm: 0,
+    severity: 'ok',
+    localTag: null,
+    localTokens: 0,
+    localCostUsd: 0,
     resetsAt: null,
     resetDescription: null
   }
@@ -355,19 +371,24 @@ export function buildProviderWindowReadings(
   alertPercent: number | null | undefined
 ): { window5h: CockpitGaugeWindowReading; window7d: CockpitGaugeWindowReading } {
   const sessionWin = pool ? pool.session : provider.session
-  const weeklyWin = pool ? pool.weekly : provider.weekly
+  const weeklyWin = pool ? pool.weekly : (provider.weekly ?? provider.monthly ?? null)
+  const hasLocal = provider.hasLocalTracking ?? providerHasLocalTracking(provider.provider)
   const window5h = sessionWin
     ? makePercentWindowReading(sessionWin, provider.local?.window5h, alertPercent)
-    : makeLocalWindowReading(
-        safePositive(provider.local?.window5h?.totalTokens),
-        safePositive(provider.local?.window5h?.costUsd)
-      )
+    : hasLocal
+      ? makeLocalWindowReading(
+          safePositive(provider.local?.window5h?.totalTokens),
+          safePositive(provider.local?.window5h?.costUsd)
+        )
+      : makeNaWindowReading()
   const window7d = weeklyWin
     ? makePercentWindowReading(weeklyWin, provider.local?.window7d, alertPercent)
-    : makeLocalWindowReading(
-        safePositive(provider.local?.window7d?.totalTokens),
-        safePositive(provider.local?.window7d?.costUsd)
-      )
+    : hasLocal
+      ? makeLocalWindowReading(
+          safePositive(provider.local?.window7d?.totalTokens),
+          safePositive(provider.local?.window7d?.costUsd)
+        )
+      : makeNaWindowReading()
   return { window5h, window7d }
 }
 
@@ -1134,6 +1155,7 @@ interface DrawGaugeParams {
   topSub: string | null
   isMain: boolean
   isLocal: boolean
+  isNa?: boolean
   aaaBadge?: string
 }
 
@@ -1151,7 +1173,7 @@ function drawBarrelCapBadge(
   ctx.textBaseline = 'middle'
 
   if (pal.showTextStatusTags && aaaBadge) {
-    const text = `${label} · ${aaaBadge}`
+    const text = label.endsWith(aaaBadge) ? label : `${label} · ${aaaBadge}`
     ctx.font = '700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace'
     const textW = Math.ceil(ctx.measureText(text).width)
     const pw = Math.max(54, textW + 12)
@@ -1213,6 +1235,7 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     topSub,
     isMain,
     isLocal,
+    isNa = false,
     aaaBadge
   } = opts
 
@@ -1220,7 +1243,7 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
   const startRad = toRad(startDeg)
   const endRad = toRad(endDeg)
   const sweepRad = endRad - startRad
-  const v = isLocal ? 0 : clampNumber(valueNorm, 0, 1)
+  const v = isLocal || isNa ? 0 : clampNumber(valueNorm, 0, 1)
   const needleRad = toRad(computeCockpitNeedleAngleDeg(v * 100, startDeg, endDeg))
 
   // 1. Deep Grounded Contact Shadow & Recessed Dash Well
@@ -1387,7 +1410,7 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
   ctx.lineCap = 'round'
   ctx.stroke()
 
-  if (!isLocal && warnStart !== null && redStart !== null) {
+  if (!isLocal && !isNa && warnStart !== null && redStart !== null) {
     const wR = startRad + sweepRad * clampNumber(warnStart, 0, 1)
     const rR = startRad + sweepRad * clampNumber(redStart, 0, 1)
     if (rR > wR) {
@@ -1449,7 +1472,7 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     const y1 = cy + Math.sin(a) * (tickOuter - len)
     const x2 = cx + Math.cos(a) * tickOuter
     const y2 = cy + Math.sin(a) * tickOuter
-    const inRed = !isLocal && redStart !== null && f >= redStart
+    const inRed = !isLocal && !isNa && redStart !== null && f >= redStart
 
     if (isMaj && pal.useShadows) {
       ctx.beginPath()
@@ -1540,7 +1563,13 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     ctx.lineTo(nLen, -tipW)
     ctx.lineTo(nLen, 0)
     ctx.closePath()
-    ctx.fillStyle = isMain ? pal.needleTop : pal.isAAA ? pal.needleColor : accentColor
+    ctx.fillStyle = isMain
+      ? pal.needleTop
+      : pal.isAAA
+        ? isNa
+          ? pal.muted
+          : pal.needleColor
+        : accentColor
     ctx.fill()
     ctx.beginPath()
     ctx.moveTo(-nTail, 0)
@@ -1548,7 +1577,13 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     ctx.lineTo(nLen, tipW)
     ctx.lineTo(-nTail, baseW)
     ctx.closePath()
-    ctx.fillStyle = isMain ? pal.needleBot : pal.isAAA ? pal.needleColor : accentColor
+    ctx.fillStyle = isMain
+      ? pal.needleBot
+      : pal.isAAA
+        ? isNa
+          ? pal.muted
+          : pal.needleColor
+        : accentColor
     ctx.globalAlpha = pal.isAAA ? 1 : 0.82
     ctx.fill()
     ctx.globalAlpha = 1
@@ -1569,7 +1604,7 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
       if (i % minorPerMajor !== 0) continue
       const f = i / totalTicks
       const a = startRad + sweepRad * f
-      const inRed = !isLocal && redStart !== null && f >= redStart
+      const inRed = !isLocal && !isNa && redStart !== null && f >= redStart
       const cosA = Math.cos(a)
       // Pull horizontal side numerals (40 & 200) slightly further inward so "200" never touches 3-o'clock tick
       const sidePull = Math.abs(cosA) > 0.85 ? (r >= 70 ? 5.5 : 4.5) : 0
@@ -1892,6 +1927,7 @@ function severityColorFor(
   pct: number,
   alertPercent: number | null | undefined
 ): string {
+  if (mode === 'na') return pal.muted
   if (mode === 'local') return pal.local
   const sev = classifyCockpitGaugeSeverity(pct, 'percent', alertPercent)
   return sev === 'crit' ? pal.crit : sev === 'warn' ? pal.warn : pal.ok
@@ -1992,21 +2028,27 @@ function drawLiveCluster(
     cx: cx - subOff,
     cy: subY,
     r: subR,
-    valueNorm: cur.q5 / 100,
+    valueNorm: q5Mode === 'na' ? 0 : cur.q5 / 100,
     startDeg: DEFAULT_START_DEG,
     endDeg: DEFAULT_END_DEG,
     pal,
     majorCount: 4,
     minorPerMajor: 3,
     maxNum: q5Mode === 'percent' ? 100 : null,
-    warnStart,
-    redStart,
+    warnStart: q5Mode === 'percent' ? warnStart : null,
+    redStart: q5Mode === 'percent' ? redStart : null,
     accentColor: q5Col,
-    centerText: q5Mode === 'local' ? liveData?.q5LocalText || 'LOC' : `${Math.round(cur.q5)}%`,
-    subText: q5Mode === 'local' ? '5h·LOC' : '5h',
-    topSub: liveData?.q5SubText || null,
+    centerText:
+      q5Mode === 'na'
+        ? 'N/A'
+        : q5Mode === 'local'
+          ? liveData?.q5LocalText || 'LOC'
+          : `${Math.round(cur.q5)}%`,
+    subText: q5Mode === 'na' ? '5h · N/A' : q5Mode === 'local' ? '5h·LOC' : '5h',
+    topSub: q5Mode === 'na' ? null : liveData?.q5SubText || null,
     isMain: false,
     isLocal: q5Mode === 'local',
+    isNa: q5Mode === 'na',
     aaaBadge: formatCockpitAaaStatusTag(q5Mode, q5Sev)
   })
 
@@ -2015,21 +2057,27 @@ function drawLiveCluster(
     cx: cx + subOff,
     cy: subY,
     r: subR,
-    valueNorm: cur.q7 / 100,
+    valueNorm: q7Mode === 'na' ? 0 : cur.q7 / 100,
     startDeg: DEFAULT_START_DEG,
     endDeg: DEFAULT_END_DEG,
     pal,
     majorCount: 4,
     minorPerMajor: 3,
     maxNum: q7Mode === 'percent' ? 100 : null,
-    warnStart,
-    redStart,
+    warnStart: q7Mode === 'percent' ? warnStart : null,
+    redStart: q7Mode === 'percent' ? redStart : null,
     accentColor: q7Col,
-    centerText: q7Mode === 'local' ? liveData?.q7LocalText || 'LOC' : `${Math.round(cur.q7)}%`,
-    subText: q7Mode === 'local' ? '7d·LOC' : '7d',
-    topSub: liveData?.q7SubText || null,
+    centerText:
+      q7Mode === 'na'
+        ? 'N/A'
+        : q7Mode === 'local'
+          ? liveData?.q7LocalText || 'LOC'
+          : `${Math.round(cur.q7)}%`,
+    subText: q7Mode === 'na' ? '7d · N/A' : q7Mode === 'local' ? '7d·LOC' : '7d',
+    topSub: q7Mode === 'na' ? null : liveData?.q7SubText || null,
     isMain: false,
     isLocal: q7Mode === 'local',
+    isNa: q7Mode === 'na',
     aaaBadge: formatCockpitAaaStatusTag(q7Mode, q7Sev)
   })
 
@@ -2075,28 +2123,39 @@ function drawQuotaCluster(
   const q5Sev = classifyCockpitGaugeSeverity(cur.q5, q5Mode, alertPct)
   const q7Sev = classifyCockpitGaugeSeverity(cur.q7, q7Mode, alertPct)
 
-  const r = Math.max(42, Math.min(52, Math.floor(Math.min(w * 0.21, (h - 24) * 0.42))))
+  const r = Math.max(30, Math.min(52, Math.floor(Math.min(w * 0.195, (h - 24) * 0.42))))
   const cy = Math.round(h * 0.58)
 
   drawPhotorealGauge(ctx, {
     cx: Math.round(w * 0.28),
     cy,
     r,
-    valueNorm: cur.q5 / 100,
+    valueNorm: q5Mode === 'na' ? 0 : cur.q5 / 100,
     startDeg: DEFAULT_START_DEG,
     endDeg: DEFAULT_END_DEG,
     pal,
     majorCount: 4,
     minorPerMajor: 3,
     maxNum: q5Mode === 'percent' ? 100 : null,
-    warnStart,
-    redStart,
+    warnStart: q5Mode === 'percent' ? warnStart : null,
+    redStart: q5Mode === 'percent' ? redStart : null,
     accentColor: severityColorFor(pal, q5Mode, cur.q5, alertPct),
-    centerText: q5Mode === 'local' ? quotaData?.q5LocalText || 'LOC' : `${Math.round(cur.q5)}%`,
-    subText: q5Mode === 'local' ? '5h·LOC' : quotaData?.q5Title || '5h',
-    topSub: quotaData?.q5SubText || null,
+    centerText:
+      q5Mode === 'na'
+        ? 'N/A'
+        : q5Mode === 'local'
+          ? quotaData?.q5LocalText || 'LOC'
+          : `${Math.round(cur.q5)}%`,
+    subText:
+      q5Mode === 'na'
+        ? `${quotaData?.q5Title || '5h'} · N/A`
+        : q5Mode === 'local'
+          ? '5h·LOC'
+          : quotaData?.q5Title || '5h',
+    topSub: q5Mode === 'na' ? null : quotaData?.q5SubText || null,
     isMain: false,
     isLocal: q5Mode === 'local',
+    isNa: q5Mode === 'na',
     aaaBadge: formatCockpitAaaStatusTag(q5Mode, q5Sev)
   })
 
@@ -2104,21 +2163,32 @@ function drawQuotaCluster(
     cx: Math.round(w * 0.72),
     cy,
     r,
-    valueNorm: cur.q7 / 100,
+    valueNorm: q7Mode === 'na' ? 0 : cur.q7 / 100,
     startDeg: DEFAULT_START_DEG,
     endDeg: DEFAULT_END_DEG,
     pal,
     majorCount: 4,
     minorPerMajor: 3,
     maxNum: q7Mode === 'percent' ? 100 : null,
-    warnStart,
-    redStart,
+    warnStart: q7Mode === 'percent' ? warnStart : null,
+    redStart: q7Mode === 'percent' ? redStart : null,
     accentColor: severityColorFor(pal, q7Mode, cur.q7, alertPct),
-    centerText: q7Mode === 'local' ? quotaData?.q7LocalText || 'LOC' : `${Math.round(cur.q7)}%`,
-    subText: q7Mode === 'local' ? '7d·LOC' : quotaData?.q7Title || '7d',
-    topSub: quotaData?.q7SubText || null,
+    centerText:
+      q7Mode === 'na'
+        ? 'N/A'
+        : q7Mode === 'local'
+          ? quotaData?.q7LocalText || 'LOC'
+          : `${Math.round(cur.q7)}%`,
+    subText:
+      q7Mode === 'na'
+        ? `${quotaData?.q7Title || '7d'} · N/A`
+        : q7Mode === 'local'
+          ? '7d·LOC'
+          : quotaData?.q7Title || '7d',
+    topSub: q7Mode === 'na' ? null : quotaData?.q7SubText || null,
     isMain: false,
     isLocal: q7Mode === 'local',
+    isNa: q7Mode === 'na',
     aaaBadge: formatCockpitAaaStatusTag(q7Mode, q7Sev)
   })
 }

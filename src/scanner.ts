@@ -22,6 +22,7 @@ import {
   applyAntigravityLines,
   applyClaudeLines,
   applyCodexLines,
+  applyPiLines,
   cleanProvenanceToken,
   cleanSubagentLabel,
   createEmptySessionState,
@@ -195,7 +196,13 @@ function resolveCanonicalPathCached(
 }
 
 function isAgentKind(value: unknown): value is AgentKind {
-  return value === 'claude' || value === 'codex' || value === 'antigravity' || value === 'gemini'
+  return (
+    value === 'claude' ||
+    value === 'codex' ||
+    value === 'antigravity' ||
+    value === 'gemini' ||
+    value === 'pi'
+  )
 }
 
 function mapScannerAgentKind(raw: string | null | undefined): AgentKind | null {
@@ -208,6 +215,7 @@ function mapScannerAgentKind(raw: string | null | undefined): AgentKind | null {
     case 'codex': case 'openai-codex': case 'openai codex': return 'codex'
     case 'antigravity': case 'agy': return 'antigravity'
     case 'gemini': case 'gemini-cli': case 'gemini cli': return 'gemini'
+    case 'pi': return 'pi'
     default: return null
   }
 }
@@ -246,6 +254,7 @@ export function inferSourceDirKind(
   if (agent === 'codex') return 'codex-shared'
   if (agent === 'claude') return 'claude-home'
   if (agent === 'gemini') return 'gemini-cli'
+  if (agent === 'pi') return 'pi-agent'
   if (agent === 'antigravity') {
     const rawFile = filePath.replace(/\\/g, '/').replace(/\/+$/, '')
     const normFile = normalizePathForPrefix(filePath)
@@ -928,6 +937,9 @@ function ingestJsonlTranscript(
         case 'gemini':
           applyAntigravityLines(state, chunk.lines)
           break
+        case 'pi':
+          applyPiLines(state, chunk.lines)
+          break
       }
     }
     state.offsetBytes = chunk.nextOffset
@@ -1129,6 +1141,7 @@ export class TranscriptScanner {
 
   private statesByFile = new Map<string, SessionTranscriptState>()
   private fileInoByPath = new Map<string, { dev: number; ino: number }>()
+  private hydratedArchivePaths = new Set<string>()
   private subagentMetaByFile = new Map<string, SubagentMetaStamp | null>()
   private skippedFiles = new Map<string, SkippedFileMarker>()
   private incompleteFiles = new Set<string>()
@@ -1692,6 +1705,7 @@ export class TranscriptScanner {
         }
         st.isCompacted = Boolean(item.compacted) || sawSyntheticKey
         this.statesByFile.set(filePath, st)
+        this.hydratedArchivePaths.add(filePath)
       }
     }
 
@@ -2337,6 +2351,7 @@ export class TranscriptScanner {
       if (!next.has(st.agent)) continue
       this.statesByFile.delete(filePath)
       this.fileInoByPath.delete(filePath)
+      this.hydratedArchivePaths.delete(filePath)
       this.subagentMetaByFile.delete(filePath)
       this.incompleteFiles.delete(filePath)
       this.dirtyDiskPaths.delete(filePath)
@@ -2491,16 +2506,38 @@ export class TranscriptScanner {
     }
   }
 
-  private pruneInactiveFiles(activePaths: Set<string>): void {
-    for (const filePath of this.statesByFile.keys()) {
-      if (!activePaths.has(filePath)) {
-        this.statesByFile.delete(filePath)
-        this.fileInoByPath.delete(filePath)
-        this.subagentMetaByFile.delete(filePath)
-        this.incompleteFiles.delete(filePath)
-        this.dirtyDiskPaths.delete(filePath)
-        this.deletedDiskPaths.add(filePath)
+  private pruneInactiveFiles(activePaths: Set<string>, cutoffMs?: number): void {
+    const roots = this.collectDiscoveryRoots()
+    const scannedPrefixes = [
+      ...roots.claudeHomes.map((d) => normalizePathForPrefix(path.join(d, 'projects'))),
+      ...roots.codexSessionDirs.map((d) => normalizePathForPrefix(d)),
+      ...roots.agBrainDirs.map((d) => normalizePathForPrefix(d)),
+      ...(fs.existsSync(roots.geminiTmp) ? [normalizePathForPrefix(roots.geminiTmp)] : []),
+      ...(fs.existsSync(roots.piSessionsDir) ? [normalizePathForPrefix(roots.piSessionsDir)] : [])
+    ].filter(Boolean)
+
+    const isUnderScannedRoot = (filePath: string): boolean => {
+      const norm = normalizePathForPrefix(filePath)
+      return scannedPrefixes.some((prefix) => pathMatchesPrefix(norm, prefix))
+    }
+
+    for (const [filePath, st] of this.statesByFile) {
+      if (activePaths.has(filePath)) continue
+      if (
+        this.hydratedArchivePaths.has(filePath) &&
+        !this.disabledAgents.has(st.agent) &&
+        (cutoffMs === undefined || st.updatedAtMs >= cutoffMs) &&
+        !isUnderScannedRoot(filePath)
+      ) {
+        continue
       }
+      this.statesByFile.delete(filePath)
+      this.fileInoByPath.delete(filePath)
+      this.hydratedArchivePaths.delete(filePath)
+      this.subagentMetaByFile.delete(filePath)
+      this.incompleteFiles.delete(filePath)
+      this.dirtyDiskPaths.delete(filePath)
+      this.deletedDiskPaths.add(filePath)
     }
     for (const filePath of this.skippedFiles.keys()) {
       if (!activePaths.has(filePath)) {
@@ -2725,7 +2762,7 @@ export class TranscriptScanner {
     }
 
     if (doFullWalk) {
-      this.pruneInactiveFiles(activePaths)
+      this.pruneInactiveFiles(activePaths, cutoffMs)
     }
 
     this.applyJournalSessionHints(now)
@@ -2812,7 +2849,7 @@ export class TranscriptScanner {
         this.hasCompletedDiscovery = true
         this.lastFullDiscoveryMs = now
         const activePaths = new Set<string>(discovered.map((d) => d.filePath))
-        this.pruneInactiveFiles(activePaths)
+        this.pruneInactiveFiles(activePaths, cutoffMs)
       } else if (!options.reuseDiscovery) {
         const hotCutoff = now - 2 * 3600_000
         for (let i = 0; i < this.cachedDiscovered.length; i++) {
@@ -2943,6 +2980,7 @@ export class TranscriptScanner {
     agBrainDirs: string[]
     geminiRoot: string
     geminiTmp: string
+    piSessionsDir: string
   } {
     const rawClaudeHomes = this.disabledAgents.has('claude')
       ? []
@@ -3008,7 +3046,8 @@ export class TranscriptScanner {
       codexSessionDirs: uniqueExistingDirs(rawCodexSessionDirs),
       agBrainDirs: uniqueExistingDirs(rawAgBrainDirs),
       geminiRoot,
-      geminiTmp: path.join(geminiRoot, 'tmp')
+      geminiTmp: path.join(geminiRoot, 'tmp'),
+      piSessionsDir: path.join(this.homeDir, '.pi', 'agent', 'sessions')
     }
   }
 
@@ -3168,6 +3207,29 @@ export class TranscriptScanner {
       }
     }
 
+    // 5. Pi (`~/.pi/agent/sessions/<encoded-dir>/*.jsonl`)
+    if (!this.disabledAgents.has('pi') && fs.existsSync(roots.piSessionsDir)) {
+      const found: Array<{ filePath: string; mtimeMs: number; sizeBytes: number; stat: Stats }> = []
+      walkMatchingFiles(
+        roots.piSessionsDir,
+        4,
+        (_fp, ent) => ent.name.endsWith('.jsonl'),
+        skipCommon,
+        cutoffMs,
+        found
+      )
+      for (const f of found) {
+        pushUnique(
+          'pi',
+          f.filePath,
+          extractPiSessionIdHint(f.filePath),
+          f.mtimeMs,
+          f.sizeBytes,
+          f.stat
+        )
+      }
+    }
+
     return discovered
   }
 
@@ -3302,8 +3364,42 @@ export class TranscriptScanner {
       }
     }
 
+    // 5. Pi (`~/.pi/agent/sessions/<encoded-dir>/*.jsonl`)
+    if (!this.disabledAgents.has('pi') && fs.existsSync(roots.piSessionsDir)) {
+      const found: Array<{ filePath: string; mtimeMs: number; sizeBytes: number; stat: Stats }> = []
+      const ok = await walkMatchingFilesAsync(
+        roots.piSessionsDir,
+        4,
+        (_fp, ent) => ent.name.endsWith('.jsonl'),
+        skipCommon,
+        cutoffMs,
+        found,
+        yieldState
+      )
+      if (!ok) return null
+      for (const f of found) {
+        pushUnique(
+          'pi',
+          f.filePath,
+          extractPiSessionIdHint(f.filePath),
+          f.mtimeMs,
+          f.sizeBytes,
+          f.stat
+        )
+      }
+    }
+
     return discovered
   }
+}
+
+function extractPiSessionIdHint(filePath: string): string {
+  const base = path.basename(filePath, '.jsonl')
+  const idx = base.indexOf('_')
+  if (idx > 0 && idx < base.length - 1) {
+    return base.slice(idx + 1)
+  }
+  return base
 }
 
 function pushUniqueClaudeOrSubagentHint(filePath: string): { sessionId: string } {

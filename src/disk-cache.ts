@@ -223,7 +223,7 @@ function atomicWriteJsonFile(targetPath: string, data: unknown): number {
 }
 
 function isValidAgentKind(v: unknown): v is AgentKind {
-  return v === 'claude' || v === 'codex' || v === 'antigravity' || v === 'gemini'
+  return v === 'claude' || v === 'codex' || v === 'antigravity' || v === 'gemini' || v === 'pi'
 }
 
 interface JsonStoreShape {

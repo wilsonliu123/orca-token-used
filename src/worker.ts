@@ -1040,7 +1040,8 @@ const AGENT_ENABLE_SETTING: ReadonlyArray<readonly [AgentKind, string]> = [
   ['claude', 'enableClaude'],
   ['codex', 'enableCodex'],
   ['antigravity', 'enableAntigravity'],
-  ['gemini', 'enableGemini']
+  ['gemini', 'enableGemini'],
+  ['pi', 'enablePi']
 ]
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
@@ -1251,7 +1252,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       runtime.disabledAgents = disabled
       scanner.setDisabledAgents(disabled)
       quotas.setDisabledProviders(
-        [...disabled].filter((a): a is 'claude' | 'codex' | 'antigravity' => a === 'claude' || a === 'codex' || a === 'antigravity')
+        [...disabled].filter(
+          (a): a is 'claude' | 'codex' | 'antigravity' | 'gemini' =>
+            a === 'claude' || a === 'codex' || a === 'antigravity' || a === 'gemini'
+        )
       )
     } catch {
       // Use defaults if settings:own unavailable
