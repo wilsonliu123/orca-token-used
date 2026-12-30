@@ -1440,7 +1440,7 @@ export class QuotaEngine {
   }
 
   private lastLocalUsageCacheKey: string | null = null
-  private lastLocalUsageResult: LocalUsageByProvider | null = null
+  private lastLocalUsageResult: Record<QuotaProviderKind, LocalUsageByProvider> | null = null
 
   private activeProviders(): QuotaProviderKind[] {
     return QUOTA_PROVIDERS.filter((p) => !this.disabledProviders.has(p))
@@ -1450,7 +1450,7 @@ export class QuotaEngine {
     sessions: SessionTranscriptState[],
     pricing: PricingEngine,
     now: number
-  ): LocalUsageByProvider {
+  ): Record<QuotaProviderKind, LocalUsageByProvider> {
     // Memoize local 5h/7d usage across 2s polls when no <=8d session changed and pricing/minute bucket are unchanged
     const cutoff8d = now - 8 * 86_400_000
     let count = 0

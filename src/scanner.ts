@@ -2378,12 +2378,12 @@ export class TranscriptScanner {
     changed = true,
     inoStamp?: { dev: number; ino: number }
   ): void {
+    if (inoStamp && (inoStamp.dev || inoStamp.ino)) {
+      this.fileInoByPath.set(filePath, { dev: inoStamp.dev, ino: inoStamp.ino })
+    }
     if (hasMore) {
       this.incompleteFiles.add(filePath)
       return
-    }
-    if (inoStamp && (inoStamp.dev || inoStamp.ino)) {
-      this.fileInoByPath.set(filePath, { dev: inoStamp.dev, ino: inoStamp.ino })
     }
     const wasIncomplete = this.incompleteFiles.delete(filePath)
     if (state.isInternalHelper || state.turnsByKey.size === 0) {

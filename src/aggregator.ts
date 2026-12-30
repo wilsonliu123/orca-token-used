@@ -33,6 +33,7 @@ import {
   type ProvenanceClient,
   type ProvenanceClientBreakdownEntry,
   type ProvenanceSummary,
+  type ScopedPeriodsSnapshot,
   type TimeBucket,
   type TokenBreakdown,
   type TpsStats,
@@ -2099,9 +2100,12 @@ interface RawHistDigestEntry {
   isSubagent: boolean
   orcaObserved: boolean
   provDir: string | undefined
-  provClient: string | undefined
-  provOrigin: string | undefined
-  provExt: boolean | undefined
+  provOriginator: string | null | undefined
+  provSource: string | null | undefined
+  provEntrypoint: string | null | undefined
+  provPromptSource: string | null | undefined
+  provTurnOrigin: string | null | undefined
+  provOrcaMarker: boolean | undefined
   digest: number
 }
 
@@ -2130,9 +2134,11 @@ function getJournalContentDigest(journal: JournalIndex): string {
   for (const [id, meta] of journal.byNativeId.entries()) {
     let eh = 2166136261
     eh = hashStr32(eh, id)
-    eh = hashStr32(eh, meta.agent)
+    if (meta.provider) eh = hashStr32(eh, meta.provider)
     if (meta.title) eh = hashStr32(eh, meta.title)
     if (meta.workspacePath) eh = hashStr32(eh, meta.workspacePath)
+    if (meta.model) eh = hashStr32(eh, meta.model)
+    eh = (eh ^ (meta.updatedAt | 0)) >>> 0
     h1 = (h1 ^ eh) >>> 0
     h2 = (h2 + eh) >>> 0
   }
@@ -2196,9 +2202,12 @@ function computeRawHistoricalSessionsKey(
       cached.isSubagent === s.isSubagent &&
       cached.orcaObserved === Boolean(s.orcaObserved) &&
       cached.provDir === prov?.sourceDirKind &&
-      cached.provClient === prov?.clientHint &&
-      cached.provOrigin === prov?.entryOrigin &&
-      cached.provExt === prov?.explicitExternal
+      cached.provOriginator === prov?.originator &&
+      cached.provSource === prov?.source &&
+      cached.provEntrypoint === prov?.entrypoint &&
+      cached.provPromptSource === prov?.promptSource &&
+      cached.provTurnOrigin === prov?.turnOrigin &&
+      cached.provOrcaMarker === prov?.orcaMarker
     ) {
       sd = cached.digest
     } else {
@@ -2217,9 +2226,12 @@ function computeRawHistoricalSessionsKey(
       if (s.orcaObserved) sd = (sd ^ 0x5a5a5a5a) >>> 0
       if (prov) {
         if (prov.sourceDirKind) sd = hashStr32(sd, prov.sourceDirKind)
-        if (prov.clientHint) sd = hashStr32(sd, prov.clientHint)
-        if (prov.entryOrigin) sd = hashStr32(sd, prov.entryOrigin)
-        if (prov.explicitExternal) sd = (sd ^ 0x6c6c6c6c) >>> 0
+        if (prov.originator) sd = hashStr32(sd, prov.originator)
+        if (prov.source) sd = hashStr32(sd, prov.source)
+        if (prov.entrypoint) sd = hashStr32(sd, prov.entrypoint)
+        if (prov.promptSource) sd = hashStr32(sd, prov.promptSource)
+        if (prov.turnOrigin) sd = hashStr32(sd, prov.turnOrigin)
+        if (prov.orcaMarker) sd = (sd ^ 0x6c6c6c6c) >>> 0
       }
       rawHistSessionDigestCache.set(s, {
         agent: s.agent,
@@ -2235,9 +2247,12 @@ function computeRawHistoricalSessionsKey(
         isSubagent: s.isSubagent,
         orcaObserved: Boolean(s.orcaObserved),
         provDir: prov?.sourceDirKind,
-        provClient: prov?.clientHint,
-        provOrigin: prov?.entryOrigin,
-        provExt: prov?.explicitExternal,
+        provOriginator: prov?.originator,
+        provSource: prov?.source,
+        provEntrypoint: prov?.entrypoint,
+        provPromptSource: prov?.promptSource,
+        provTurnOrigin: prov?.turnOrigin,
+        provOrcaMarker: prov?.orcaMarker,
         digest: sd
       })
     }
@@ -2583,7 +2598,7 @@ export function buildDashboardSnapshot(
             todayCount++
             mh = hashStr32(
               mh,
-              `${s.state.agent}:${s.state.sessionId}:${s.modelLabel}:${s.workspacePath ?? ''}:${s.projectName ?? ''}:${s.botName ?? ''}:${s.provenance.bucket}:${s.provenance.client}:${s.provenance.label ?? ''}:${s.tokens.costUsd}:${s.tokens.costUnavailable ? 1 : 0}:${s.tokens.hasUnpricedCost ? 1 : 0}:${s.state.lastEventState ?? ''}:${s.state.activeBackgroundTasks?.length ?? 0}`
+              `${s.state.agent}:${s.state.sessionId}:${s.modelLabel}:${s.workspacePath ?? ''}:${s.projectName ?? ''}:${s.botName ?? ''}:${s.provenance.bucket}:${s.provenance.client}:${s.provenance.label ?? ''}:${s.tokens.costUsd}:${s.tokens.costUnavailable ? 1 : 0}:${s.tokens.hasUnpricedCost ? 1 : 0}:${s.state.lastEventState ?? ''}:${s.state.activeBackgroundTasks?.size ?? 0}`
             )
             mh = (Math.imul(mh ^ (s.tokens.total | 0) ^ ((s.state.updatedAtMs | 0) << 1), 16777619) ^ s.state.turnsByKey.size) >>> 0
           }

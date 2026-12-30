@@ -3750,10 +3750,10 @@ export function mergeDashboardSnapshotSlice(
   const mergedQuotas = next.quotas ?? prev.quotas
 
   const mergeScopePeriods = (
-    prevScoped: ScopedPeriodsSnapshot,
-    nextScoped: ScopedPeriodsSnapshot,
+    prevScoped: DashboardSnapshot['periods'],
+    nextScoped: DashboardSnapshot['periods'],
     sourceKey: 'all' | 'orca' | 'external'
-  ): ScopedPeriodsSnapshot => {
+  ): DashboardSnapshot['periods'] => {
     const mergeSide = (sc: ScopeMode) => {
       const out = { ...nextScoped[sc] }
       for (const pk of ['day', 'week', 'month'] as const) {
@@ -3852,17 +3852,17 @@ function buildSnapshotContentSignature(
     const bucketsSig = period.buckets
       .map(
         (b) =>
-          `${b.startMs}:${b.total}:${b.costUsd}:${b.byAgent.claude ?? 0}/${b.byAgent.codex ?? 0}/${b.byAgent.antigravity ?? 0}/${b.byAgent.gemini ?? 0}`
+          `${b.startMs}:${b.totalTokens}:${b.costUsd}:${b.byAgent.claude ?? 0}/${b.byAgent.codex ?? 0}/${b.byAgent.antigravity ?? 0}/${b.byAgent.gemini ?? 0}`
       )
       .join(';')
     const modelsSig = (period.byModel ?? [])
-      .map((m) => `${m.model}:${m.tokens.total}:${m.tokens.costUsd}:${m.tokens.costUnavailable ? 1 : 0}`)
+      .map((m) => `${m.agent}:${m.modelLabel}:${m.tokens.total}:${m.tokens.costUsd}:${m.tokens.costUnavailable ? 1 : 0}`)
       .join(';')
     const projectsSig = (period.byProject ?? [])
-      .map((p) => `${p.project}:${p.tokens.total}:${p.tokens.costUsd}:${p.tokens.costUnavailable ? 1 : 0}`)
+      .map((p) => `${p.projectKey}:${p.label}:${p.sessionCount}:${p.tokens.total}:${p.tokens.costUsd}:${p.tokens.costUnavailable ? 1 : 0}`)
       .join(';')
     const botsSig = (period.byBot ?? [])
-      .map((b) => `${b.bot}:${b.tokens.total}:${b.tokens.costUsd}:${b.tokens.costUnavailable ? 1 : 0}`)
+      .map((b) => `${b.botKey}:${b.label}:${b.sessionCount}:${b.tokens.total}:${b.tokens.costUsd}:${b.tokens.costUnavailable ? 1 : 0}`)
       .join(';')
     tabDataSig =
       `${period.tokens.total}|${period.tokens.costUsd}|${period.tokens.costUnavailable ? 1 : 0}|${period.tokens.hasUnpricedCost ? 1 : 0}|${period.tokens.input}|${period.tokens.output}|${period.tokens.reasoning}|${period.tokens.cacheRead}|${period.tokens.cacheWrite}|${period.tps.avgTps}|${period.tps.peakTps}|${period.deltaPercent ?? ''}|${provSig}|${Boolean(snap.periodsBySource)}|` +

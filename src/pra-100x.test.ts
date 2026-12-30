@@ -556,6 +556,22 @@ describe('PR-A Aggregator incremental rollup parity, IPC tab slicing, readTabTit
       parentState!.orcaObserved = true
       assert.ok(sessions.length >= 38, `Expected >=38 sessions to exercise >=32 cache path, got ${sessions.length}`)
       const journal = scanner.getJournalIndex()
+      // Populate non-empty journal.byNativeId (real JournalSessionMeta shape) to verify getJournalContentDigest never crashes & invalidates on title/workspace change
+      const journalWithMeta: JournalIndex = {
+        ...journal,
+        byNativeId: new Map([
+          [
+            'hist-0',
+            {
+              provider: 'claude',
+              title: 'Journal Initial Title',
+              workspacePath: wsPath,
+              model: 'claude-sonnet-4-6',
+              updatedAt: now - 2 * dayMs
+            }
+          ]
+        ])
+      }
       const pricing = new PricingEngine()
       const runtime: WorkspaceRuntimeContext = {
         focusedId: 'ws-a',
@@ -570,9 +586,37 @@ describe('PR-A Aggregator incremental rollup parity, IPC tab slicing, readTabTit
       }
 
       clearAggregatorCache()
-      const snapCold = buildDashboardSnapshot(sessions, journal, pricing, runtime, now)
+      const snapCold = buildDashboardSnapshot(sessions, journalWithMeta, pricing, runtime, now)
       // Second call hits BOTH historicalEnrichCache and fullPeriodsMemo
-      const snapWarm = buildDashboardSnapshot(sessions, journal, pricing, runtime, now)
+      const snapWarm = buildDashboardSnapshot(sessions, journalWithMeta, pricing, runtime, now)
+      assert.equal(
+        snapWarm.sessionsAll?.find((s) => s.sessionId === 'hist-0')?.title,
+        'Journal Initial Title',
+        'Journal metadata must enrich historical session'
+      )
+
+      // Mutating journal.byNativeId title (same Map size!) must invalidate historicalEnrichCache
+      const journalUpdatedTitle: JournalIndex = {
+        ...journal,
+        byNativeId: new Map([
+          [
+            'hist-0',
+            {
+              provider: 'claude',
+              title: 'Journal Renamed Title',
+              workspacePath: wsPath,
+              model: 'claude-sonnet-4-6',
+              updatedAt: now - 2 * dayMs + 1000
+            }
+          ]
+        ])
+      }
+      const snapAfterJournalTitleChange = buildDashboardSnapshot(sessions, journalUpdatedTitle, pricing, runtime, now)
+      assert.equal(
+        snapAfterJournalTitleChange.sessionsAll?.find((s) => s.sessionId === 'hist-0')?.title,
+        'Journal Renamed Title',
+        'Changing journal.byNativeId title (same map size) must invalidate historicalEnrichCache'
+      )
 
       // Verify sessions.active decays when `now` advances past 5m silence timeout (never frozen by fullPeriodsMemo)
       const todayItemBefore = snapWarm.sessions.find((s) => s.sessionId === 'today-1')
@@ -580,8 +624,8 @@ describe('PR-A Aggregator incremental rollup parity, IPC tab slicing, readTabTit
       // Simulate working state right now, then advance 10 minutes without modifying turns
       const todayState = sessions.find((s) => s.sessionId === 'today-1')!
       todayState.lastEventState = 'working'
-      const snapActiveNow = buildDashboardSnapshot(sessions, journal, pricing, runtime, now)
-      const snapDecayedLater = buildDashboardSnapshot(sessions, journal, pricing, runtime, now + 10 * 60_000)
+      const snapActiveNow = buildDashboardSnapshot(sessions, journalWithMeta, pricing, runtime, now)
+      const snapDecayedLater = buildDashboardSnapshot(sessions, journalWithMeta, pricing, runtime, now + 10 * 60_000)
       assert.equal(
         snapActiveNow.sessions.find((s) => s.sessionId === 'today-1')?.active,
         true,
@@ -605,9 +649,9 @@ describe('PR-A Aggregator incremental rollup parity, IPC tab slicing, readTabTit
         now - 2_000
       )
       const sessions2 = await scanner.scanAsync({ forceFullDiscovery: true, now: now + 2000 })
-      const snapWarmAfterTodayEdit = buildDashboardSnapshot(sessions2, journal, pricing, runtime, now + 2000)
+      const snapWarmAfterTodayEdit = buildDashboardSnapshot(sessions2, journalWithMeta, pricing, runtime, now + 2000)
       clearAggregatorCache()
-      const snapFullAfterTodayEdit = buildDashboardSnapshot(sessions2, journal, pricing, runtime, now + 2000)
+      const snapFullAfterTodayEdit = buildDashboardSnapshot(sessions2, journalWithMeta, pricing, runtime, now + 2000)
 
       assert.deepEqual(snapWarm.periods, snapCold.periods, 'Warm cached snapshot must match cold snapshot with 0 diff')
       assert.deepEqual(
@@ -1040,6 +1084,35 @@ describe('PR-A R2 Review Fixes: SQLite handle reuse, inode swap, livePoll non-st
         9999,
         `Atomic file replacement must reset offset to 0 and read all turns (expected 9999, got ${totalIn})`
       )
+
+      // R3 regression: Atomic replacement where new file > maxBytesPerSlice MUST terminate across slices (no infinite while(true) loop!)
+      const multiSwap = path.join(path.dirname(filePath), 'rot-1.jsonl.multiswap')
+      const multiTurns = Array.from({ length: 12 }, (_, idx) => ({
+        tsMs: now - 7_000 + idx * 100,
+        model: 'claude-opus-4-6',
+        input: 1000,
+        output: 200
+      }))
+      writeClaudeJsonl(multiSwap, 'rot-1', wsPath, multiTurns, origStat.mtimeMs)
+      fs.renameSync(multiSwap, filePath)
+      fs.utimesSync(filePath, origStat.mtimeMs / 1000, origStat.mtimeMs / 1000)
+      const multiSize = fs.statSync(filePath).size
+      const smallSliceBytes = Math.max(300, Math.floor(multiSize / 3))
+      assert.ok(multiSize > smallSliceBytes, 'Replaced file must span multiple scanAsync slices')
+
+      const s3 = await scanner.scanAsync({
+        forceFullDiscovery: true,
+        now: now + 4000,
+        maxBytesPerSlice: smallSliceBytes
+      })
+      const multiUpdated = s3.find((s) => s.sessionId === 'rot-1')
+      assert.ok(multiUpdated, 'Session must finish multi-slice atomic replacement cleanly')
+      const multiTotalIn = Array.from(multiUpdated!.turnsByKey.values()).reduce((sum, t) => sum + t.input, 0)
+      assert.equal(
+        multiTotalIn,
+        12_000,
+        `Multi-slice atomic replacement must parse all 12 turns without looping (expected 12000, got ${multiTotalIn})`
+      )
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }
@@ -1324,6 +1397,55 @@ describe('PR-A R2 Review Fixes: SQLite handle reuse, inode swap, livePoll non-st
     fullModelBump.sessions[0].modelLabel = 'claude-opus-4-6'
     const sessSig2 = computePanelRenderSignature({ ...baseSigInput, tab: 'sessions', snap: fullModelBump })
     assert.notEqual(sessSig1, sessSig2, 'Sessions tab render signature must change when modelLabel updates')
+
+    // R3 regression: Stats tab render signature must track TimeBucket.totalTokens, ModelSummaryRow.modelLabel, ProjectSummaryRow.label, and BotSummaryRow.label
+    const statsBaseSnap: DashboardSnapshot = JSON.parse(JSON.stringify(full))
+    statsBaseSnap.periods.all.day.buckets = [
+      { key: '00', label: '00:00', startMs: now - 3600_000, endMs: now, totalTokens: 1000, costUsd: 0.1, byAgent: { claude: 1000, codex: 0, antigravity: 0, gemini: 0 } }
+    ]
+    statsBaseSnap.periods.all.day.byModel = [
+      { modelLabel: 'claude-sonnet-4-6', providerLabel: 'Anthropic', agent: 'claude', sharePercent: 100, tokens: { input: 600, output: 400, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 1000, costUsd: 0.1 }, tps: { liveTps: 0, avgTps: 10, peakTps: 10 } }
+    ]
+    statsBaseSnap.periods.all.day.byProject = [
+      { projectKey: 'proj-a', label: 'Project A', sharePercent: 100, tokens: { input: 600, output: 400, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 1000, costUsd: 0.1 }, sessionCount: 1 }
+    ]
+    statsBaseSnap.periods.all.day.byBot = [
+      { botKey: '__manual__', label: 'Manual workspace', isManual: true, sharePercent: 100, tokens: { input: 600, output: 400, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 1000, costUsd: 0.1 }, sessionCount: 1 }
+    ]
+    const statsSigBase = computePanelRenderSignature({ ...baseSigInput, tab: 'day', snap: statsBaseSnap })
+
+    const statsBotRenamed: DashboardSnapshot = JSON.parse(JSON.stringify(statsBaseSnap))
+    statsBotRenamed.periods.all.day.byBot![0].botKey = 'bot-alpha'
+    statsBotRenamed.periods.all.day.byBot![0].label = 'Bot Alpha'
+    assert.notEqual(
+      statsSigBase,
+      computePanelRenderSignature({ ...baseSigInput, tab: 'day', snap: statsBotRenamed }),
+      'Stats signature must change when byBot label/botKey changes with identical totals'
+    )
+
+    const statsModelRenamed: DashboardSnapshot = JSON.parse(JSON.stringify(statsBaseSnap))
+    statsModelRenamed.periods.all.day.byModel![0].modelLabel = 'claude-opus-4-6'
+    assert.notEqual(
+      statsSigBase,
+      computePanelRenderSignature({ ...baseSigInput, tab: 'day', snap: statsModelRenamed }),
+      'Stats signature must change when byModel modelLabel changes'
+    )
+
+    const statsProjRenamed: DashboardSnapshot = JSON.parse(JSON.stringify(statsBaseSnap))
+    statsProjRenamed.periods.all.day.byProject![0].label = 'Project B'
+    assert.notEqual(
+      statsSigBase,
+      computePanelRenderSignature({ ...baseSigInput, tab: 'day', snap: statsProjRenamed }),
+      'Stats signature must change when byProject label changes'
+    )
+
+    const statsBucketChanged: DashboardSnapshot = JSON.parse(JSON.stringify(statsBaseSnap))
+    statsBucketChanged.periods.all.day.buckets[0].totalTokens = 2000
+    assert.notEqual(
+      statsSigBase,
+      computePanelRenderSignature({ ...baseSigInput, tab: 'day', snap: statsBucketChanged }),
+      'Stats signature must change when TimeBucket.totalTokens changes'
+    )
   })
 
   test('R2-8: Claude config dir rejects relative/root/homeDir/symlink-escape, isGenericTerminalTabLabel recognizes claude-agent-teams, and failed flush preserves dirty AGY delta', () => {
