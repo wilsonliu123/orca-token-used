@@ -50,6 +50,7 @@ export interface CockpitGaugeSourceOption {
   pressurePercent: number
   window5h: CockpitGaugeWindowReading
   window7d: CockpitGaugeWindowReading
+  q7Title?: string
 }
 
 export interface ResolvedLiveQuotaGaugeSource {
@@ -63,6 +64,7 @@ export interface ResolvedLiveQuotaGaugeSource {
   pressurePercent: number
   window5h: CockpitGaugeWindowReading
   window7d: CockpitGaugeWindowReading
+  q7Title?: string
   availableSources: CockpitGaugeSourceOption[]
 }
 
@@ -92,6 +94,7 @@ export interface CockpitLiveRenderData {
   q7LocalText: string
   q5SubText: string
   q7SubText: string
+  q7Title?: string
   alertPercent: number | null
   liveCostText: string
   todayCostText: string
@@ -440,7 +443,8 @@ export function resolveLiveQuotaGaugeSource(
         isActive: isProviderActive(allAgents, p.provider, null),
         pressurePercent: computePressurePercent(window5h, window7d),
         window5h,
-        window7d
+        window7d,
+        ...(!p.weekly && p.monthly != null ? { q7Title: '30d' } : {})
       })
     }
   }
@@ -490,6 +494,7 @@ export function resolveLiveQuotaGaugeSource(
         pressurePercent: found.pressurePercent,
         window5h: found.window5h,
         window7d: found.window7d,
+        ...(found.q7Title ? { q7Title: found.q7Title } : {}),
         availableSources
       }
     }
@@ -517,6 +522,7 @@ export function resolveLiveQuotaGaugeSource(
       pressurePercent: best.pressurePercent,
       window5h: best.window5h,
       window7d: best.window7d,
+      ...(best.q7Title ? { q7Title: best.q7Title } : {}),
       availableSources
     }
   }
@@ -2052,7 +2058,8 @@ function drawLiveCluster(
     aaaBadge: formatCockpitAaaStatusTag(q5Mode, q5Sev)
   })
 
-  // Right 7d sub-barrel
+  // Right 7d / 30d sub-barrel
+  const q7Title = liveData?.q7Title || '7d'
   drawPhotorealGauge(ctx, {
     cx: cx + subOff,
     cy: subY,
@@ -2073,7 +2080,7 @@ function drawLiveCluster(
         : q7Mode === 'local'
           ? liveData?.q7LocalText || 'LOC'
           : `${Math.round(cur.q7)}%`,
-    subText: q7Mode === 'na' ? '7d · N/A' : q7Mode === 'local' ? '7d·LOC' : '7d',
+    subText: q7Mode === 'na' ? `${q7Title} · N/A` : q7Mode === 'local' ? `${q7Title}·LOC` : q7Title,
     topSub: q7Mode === 'na' ? null : liveData?.q7SubText || null,
     isMain: false,
     isLocal: q7Mode === 'local',

@@ -33,8 +33,13 @@ import {
   renderDashboardShellHtml,
   type PanelRenderSignatureInput
 } from './panel/app'
+import {
+  createCockpitGaugeController,
+  resolveLiveQuotaGaugeSource
+} from './panel/cockpit-gauges'
 import { PricingEngine } from './pricing'
 import type { DashboardSnapshot } from './protocol'
+import { QuotaEngine } from './quotas'
 import { TranscriptScanner } from './scanner'
 import * as workerModule from './worker'
 
@@ -1663,22 +1668,22 @@ describe('PR-A R2 Review Fixes: SQLite handle reuse, inode swap, livePoll non-st
       )
       dc2.close()
 
-      // 2. Worker settings enablePi: false must purge 'pi' from SQLite WAL on disk
+      // 2. Worker settings enablePi: false must purge 'pi' from SQLite WAL on disk,
+      // and view slices must preserve dynamic monthly-only providers (grok)
       workerModule.setWorktreePsRunnerForTests(async () => ({ ok: true, result: { worktrees: [] } }))
       workerModule.setTabTitleRunnerForTests(async () => ({ ok: true, result: { visualLayouts: [] } }))
       workerModule.setQuotaEngineOptionsForTests({
-        execCli: async () =>
-          JSON.stringify({
-            providers: [
-              {
-                provider: 'grok',
-                label: 'Grok',
+        execCli: async () => ({
+          ok: true,
+          result: {
+            rateLimits: {
+              grok: {
                 status: 'ok',
-                plan: 'SuperGrok',
                 monthly: { usedPercent: 42, resetsAt: now + 86_400_000 }
               }
-            ]
-          }),
+            }
+          }
+        }),
         warmupRetryDelaysMs: []
       })
       const host = mockHost({
@@ -1709,6 +1714,7 @@ describe('PR-A R2 Review Fixes: SQLite handle reuse, inode swap, livePoll non-st
       })
       const worker = await mountWorker(workerModule, { host })
       try {
+        await worker.request('quotas.refresh', {})
         const snapLive = (await worker.request('dashboard.get', {
           forceScan: true,
           tab: 'live',
@@ -1716,7 +1722,9 @@ describe('PR-A R2 Review Fixes: SQLite handle reuse, inode swap, livePoll non-st
           sourceFilter: 'all',
           sessionsScope: 'worktree'
         })) as DashboardSnapshot
-        assert.ok(snapLive.quotas, 'live view slice must include quotas snapshot')
+        const liveGrok = snapLive.quotas?.providers.find((p) => p.provider === 'grok')
+        assert.ok(liveGrok, 'live view slice must contain dynamic grok provider')
+        assert.equal(liveGrok.monthly?.usedPercent, 42)
 
         // Switch to quotas view slice and verify monthly/dynamic quota + signature sensitivity
         const snapQuotas = (await worker.request('dashboard.get', {
@@ -1726,7 +1734,130 @@ describe('PR-A R2 Review Fixes: SQLite handle reuse, inode swap, livePoll non-st
           sourceFilter: 'all',
           sessionsScope: 'worktree'
         })) as DashboardSnapshot
-        assert.ok(snapQuotas.quotas, 'quotas view slice must include full quotas snapshot')
+        const quotasGrok = snapQuotas.quotas?.providers.find((p) => p.provider === 'grok')
+        assert.ok(quotasGrok, 'quotas view slice must contain dynamic grok provider')
+        assert.equal(quotasGrok.monthly?.usedPercent, 42)
+
+        // 2b. Monthly-only provider consistency: Status Bar quota alert + Live Cockpit 30d label
+        const monthlyAlertSnap = structuredClone(snapLive)
+        const grokForAlert = monthlyAlertSnap.quotas!.providers.find((p) => p.provider === 'grok')!
+        grokForAlert.monthly = { usedPercent: 90, resetsAt: now + 86_400_000, resetDescription: null }
+        const alertRes = workerModule.evaluateStatusBarQuotaAlert(monthlyAlertSnap.quotas, 85)
+        assert.equal(alertRes.severity, 'warn', 'Status bar alert must evaluate monthly-only provider >= alertPercent')
+        assert.equal(alertRes.maxPercent, 90)
+        assert.equal(alertRes.maxProviderLabel, 'Grok')
+        assert.ok(
+          alertRes.summaryParts.some((s) => s.includes('Grok 30d: 90%')),
+          `Expected status bar tooltip to include "Grok 30d: 90%", got ${JSON.stringify(alertRes.summaryParts)}`
+        )
+
+        const resolvedLive = resolveLiveQuotaGaugeSource(monthlyAlertSnap, 'grok')
+        assert.equal(resolvedLive.provider, 'grok')
+        assert.equal(resolvedLive.q7Title, '30d', 'Live cockpit resolved source must carry q7Title="30d" for monthly-only provider')
+        const drawnTexts: string[] = []
+        const stubGrad = { addColorStop() {} }
+        const stubCtx = {
+          save() {},
+          restore() {},
+          scale() {},
+          clearRect() {},
+          fillRect() {},
+          strokeRect() {},
+          beginPath() {},
+          closePath() {},
+          moveTo() {},
+          lineTo() {},
+          arc() {},
+          ellipse() {},
+          roundRect() {},
+          clip() {},
+          fill() {},
+          stroke() {},
+          translate() {},
+          rotate() {},
+          setLineDash() {},
+          createLinearGradient: () => stubGrad,
+          createRadialGradient: () => stubGrad,
+          createConicGradient: () => stubGrad,
+          createPattern: () => null,
+          measureText: (t: string) => ({ width: t.length * 6 }),
+          strokeText() {},
+          rect() {},
+          quadraticCurveTo() {},
+          bezierCurveTo() {},
+          fillText: (t: string) => {
+            drawnTexts.push(String(t))
+          }
+        }
+        const stubCanvas = {
+          width: 420,
+          height: 150,
+          clientWidth: 420,
+          clientHeight: 150,
+          getBoundingClientRect: () => ({ width: 420, height: 150 }),
+          getContext: () => stubCtx
+        } as unknown as HTMLCanvasElement
+        const ctrl = createCockpitGaugeController({
+          canvas: stubCanvas,
+          mode: 'live',
+          prefersReducedMotion: true,
+          liveData: {
+            q5Mode: resolvedLive.window5h.mode,
+            q7Mode: resolvedLive.window7d.mode,
+            q5LocalText: 'LOC',
+            q7LocalText: 'LOC',
+            q5SubText: '',
+            q7SubText: '1d',
+            q7Title: resolvedLive.q7Title,
+            alertPercent: 85,
+            liveCostText: '$0.00',
+            todayCostText: '$0.00',
+            avgTpsText: '0.0/s',
+            peakTpsText: '0.0/s',
+            activeTokensText: '0',
+            activeAgentsText: '0 RUN',
+            cacheHitText: '—',
+            avgLabel: 'AVG',
+            peakLabel: 'PEAK',
+            liveCostLabel: 'LIVE',
+            todayLabel: 'TODAY',
+            tokensLabel: 'TOK',
+            cacheLabel: 'CACHE',
+            sparkline: []
+          }
+        })
+        ctrl.setTargets({ tps: 0, q5: 0, q7: 90 })
+        ctrl.renderNow()
+        ctrl.dispose()
+        assert.ok(drawnTexts.includes('30d'), `Live cockpit must draw "30d" sub-label for monthly-only provider, got ${JSON.stringify(drawnTexts)}`)
+        assert.equal(drawnTexts.includes('7d'), false, 'Live cockpit must not mislabel monthly-only provider as "7d"')
+
+        // 2c. Disabling all core quota providers must clear cached dynamic provider state & toStorableCache()
+        const qe = new QuotaEngine({
+          execCli: async () => ({
+            ok: true,
+            result: {
+              rateLimits: {
+                claude: { status: 'ok', session: { usedPercent: 10, resetsAt: now + 3600_000 } },
+                grok: { status: 'ok', monthly: { usedPercent: 42, resetsAt: now + 86_400_000 } }
+              }
+            }
+          }),
+          warmupRetryDelaysMs: []
+        })
+        await qe.refresh(true, now)
+        assert.ok(qe.toStorableCache()?.providers.some((p) => p.provider === 'grok'))
+        qe.setDisabledProviders(['codex', 'antigravity', 'claude'])
+        assert.equal(qe.toStorableCache(), null, 'toStorableCache() must return null when all core providers are disabled')
+        // Re-enabling a core provider before refresh must report loading (not stale live + stale grok)
+        qe.setDisabledProviders(['codex', 'antigravity'])
+        const snapAfterReenable = qe.getSnapshot([], undefined, now + 1000)
+        assert.equal(snapAfterReenable.source, 'loading')
+        assert.equal(
+          snapAfterReenable.providers.some((p) => p.provider === 'grok'),
+          false,
+          'Stale dynamic provider must not flash after disabling all core providers and re-enabling one'
+        )
 
         // 3. computePanelRenderSignature reacts to b.byAgent.pi and p.monthly?.usedPercent
         const daySnap = (await worker.request('dashboard.get', {

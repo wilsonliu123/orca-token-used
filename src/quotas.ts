@@ -1418,6 +1418,7 @@ export class QuotaEngine {
   }
 
   toStorableCache(): StoredQuotasCache | null {
+    if (!this.hasActiveProviders()) return null
     if (!this.syncedAt || !this.officialProviders) return null
     const storableProviders = this.officialProviders.filter((p) =>
       isQuotaProviderVisible(p, this.disabledProviders)
@@ -1655,7 +1656,10 @@ export class QuotaEngine {
     }
     if (this.officialProviders) {
       const remaining = this.officialProviders.filter((p) => !next.has(p.provider))
-      if (remaining.length > 0 || this.officialProviders.length === 0) {
+      if (
+        this.activeProviders().length > 0 &&
+        (remaining.length > 0 || this.officialProviders.length === 0)
+      ) {
         this.officialProviders = remaining
       } else {
         this.officialProviders = null

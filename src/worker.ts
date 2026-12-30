@@ -727,7 +727,7 @@ export function summarizeQuotasForStatus(quotasSnap: QuotasSnapshot | undefined)
     const shortLabel = shortQuotaProviderLabel(provider)
     const inspectWindow = (
       poolLabel: string,
-      winLabel: '5h' | '7d',
+      winLabel: '5h' | '7d' | '30d',
       win: { usedPercent: number } | null | undefined
     ): void => {
       if (!win || !Number.isFinite(win.usedPercent)) return
@@ -749,6 +749,7 @@ export function summarizeQuotasForStatus(quotasSnap: QuotasSnapshot | undefined)
     } else {
       inspectWindow('', '5h', provider.session)
       inspectWindow('', '7d', provider.weekly)
+      inspectWindow('', '30d', provider.monthly)
     }
   }
 

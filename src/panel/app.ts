@@ -1408,6 +1408,7 @@ function buildLiveCockpitRenderData(
         : 'LOC',
     q5SubText: formatCockpitSubResetText(resolved.window5h, nowMs, msg),
     q7SubText: formatCockpitSubResetText(resolved.window7d, nowMs, msg),
+    ...(resolved.q7Title ? { q7Title: resolved.q7Title } : {}),
     alertPercent: snap.quotas?.alertPercent ?? null,
     liveCostText: formatCostDisplay(tokens),
     todayCostText: formatCostDisplay(todayTokens),
