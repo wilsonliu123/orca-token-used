@@ -429,7 +429,7 @@ export function resolveLiveQuotaGaugeSource(
           window7d
         })
       }
-    } else if (p.session !== null || p.weekly !== null) {
+    } else if (p.session !== null || p.weekly !== null || p.monthly != null) {
       const { window5h, window7d } = buildProviderWindowReadings(p, null, alertPercent)
       availableSources.push({
         id: p.provider,

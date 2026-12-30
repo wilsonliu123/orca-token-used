@@ -1243,7 +1243,7 @@ function mergeReusedCachedProvider(
 }
 
 function coerceTransientLoadingToUnavailable(p: QuotaProviderSnapshot): QuotaProviderSnapshot {
-  if (p.status === 'loading' && !p.session && !p.weekly && p.pools.length === 0 && !p.error) {
+  if (p.status === 'loading' && !p.session && !p.weekly && !p.monthly && p.pools.length === 0 && !p.error) {
     return { ...p, status: 'unavailable' }
   }
   return p
@@ -1446,6 +1446,7 @@ export class QuotaEngine {
 
   needsRefresh(now = this.nowFn()): boolean {
     if (!this.syncedAt || !this.officialProviders) return true
+    if (this.needsReenableRefresh) return true
     if (this.activeProviders().some((p) => !this.coveredProviders.has(p))) return true
     const earliest = this.getEarliestWarmupAt()
     if (this.warmupPending.size > 0 && earliest !== null && now >= earliest) {
@@ -1508,7 +1509,7 @@ export class QuotaEngine {
             const provider = parsed.provider
             const accountKey = getAccountIdentityKey(parsed)
             const hasRealOutcome =
-              Boolean(parsed.session || parsed.weekly || parsed.pools.length > 0) ||
+              Boolean(parsed.session || parsed.weekly || parsed.monthly || parsed.pools.length > 0) ||
               parsed.officialQuotaAvailable === true ||
               parsed.error !== null ||
               (parsed.updatedAt !== null && parsed.updatedAt > 0 && parsed.status !== 'loading')
@@ -1586,6 +1587,7 @@ export class QuotaEngine {
           this.warmupPending = nextPending
           this.officialProviders = reconciled
           this.coveredProviders = new Set(this.activeProviders())
+          this.needsReenableRefresh = false
           this.syncedAt = completedAt
           this.source = 'live'
           this.lastError = null
@@ -1634,13 +1636,18 @@ export class QuotaEngine {
 
   private disabledProviders = new Set<QuotaProviderKind>()
   private coveredProviders = new Set<QuotaProviderKind>()
+  private needsReenableRefresh = false
 
   /** Providers switched off in the plugin settings are left out of every snapshot. */
   setDisabledProviders(providers: Iterable<QuotaProviderKind>): void {
     const next = new Set(providers)
     const newlyDisabled = [...next].some((p) => !this.disabledProviders.has(p))
+    const newlyReenabled = [...this.disabledProviders].some((p) => !next.has(p))
     this.disabledProviders = next
     if (newlyDisabled && this.inFlight) this.abortInFlight()
+    if (newlyReenabled && this.officialProviders !== null) {
+      this.needsReenableRefresh = true
+    }
     // Forget what was fetched for providers that are now off (so it is not cached either).
     for (const p of next) {
       this.coveredProviders.delete(p)
@@ -1653,6 +1660,7 @@ export class QuotaEngine {
       } else {
         this.officialProviders = null
         this.coveredProviders.clear()
+        this.needsReenableRefresh = false
         this.syncedAt = null
         this.lastError = null
         this.source = 'loading'
