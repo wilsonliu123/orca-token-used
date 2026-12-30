@@ -26,6 +26,7 @@ import {
 import { PricingEngine } from './pricing'
 import type { DashboardSnapshot, PeriodSummary, ProvenanceSummary } from './protocol'
 import { QuotaEngine } from './quotas'
+import { DiskIndexCache } from './disk-cache'
 import {
   HISTORICAL_CACHE_STORAGE_KEY,
   LEGACY_HISTORICAL_CACHE_STORAGE_KEY,
@@ -1223,16 +1224,17 @@ describe('Usage Source Provenance Attribution (Option 2)', () => {
         assert.ok(activateMs < 500, `activate() must remain non-blocking, took ${activateMs.toFixed(1)}ms`)
         const snap = await worker.request('dashboard.get', { forceScan: false })
         assert.equal(snap.periods.all.day.provenance?.orca.tokens, 5000)
-        // Wait briefly for Phase 2 background backfill to finish and persist v7
-        for (let attempt = 0; attempt < 40; attempt++) {
-          if (host.data().storage[HISTORICAL_CACHE_STORAGE_KEY]) break
-          await new Promise((r) => setTimeout(r, 25))
-        }
+        // Wait briefly for Phase 2 background backfill to finish and persist into DiskIndexCache
+        await new Promise((r) => setTimeout(r, 250))
         await worker.deactivate()
-        const savedV7 = host.data().storage[HISTORICAL_CACHE_STORAGE_KEY] as { files?: Record<string, unknown> } | undefined
-        assert.ok(savedV7 && savedV7.files && Object.keys(savedV7.files).length >= 80, 'Expected v7 cache persisted after backfill')
-        // I-6: legacy historicalSessions.v6 cleaned up asynchronously after first v7 write
+        const diskReader = new DiskIndexCache({ homeDir: tmpHome })
+        const diskLoaded = diskReader.load(now - 65 * 86_400_000)
+        diskReader.close()
+        const persistedFiles = diskLoaded.transcripts.filter((t) => !t.isSkipped)
+        assert.ok(persistedFiles.length >= 80, `Expected >=80 transcripts persisted in DiskIndexCache after backfill, got ${persistedFiles.length}`)
+        // Legacy historicalSessions.v6 & v7 cleaned up asynchronously after first disk cache write
         assert.equal(host.data().storage[LEGACY_HISTORICAL_CACHE_STORAGE_KEY], undefined)
+        assert.equal(host.data().storage[HISTORICAL_CACHE_STORAGE_KEY], undefined)
       } finally {
         await worker.deactivate().catch(() => {})
       }

@@ -1439,8 +1439,40 @@ export class QuotaEngine {
     return this.activeProviders().length > 0
   }
 
+  private lastLocalUsageCacheKey: string | null = null
+  private lastLocalUsageResult: Record<QuotaProviderKind, LocalUsageByProvider> | null = null
+
   private activeProviders(): QuotaProviderKind[] {
     return QUOTA_PROVIDERS.filter((p) => !this.disabledProviders.has(p))
+  }
+
+  private computeLocalRollingUsageCached(
+    sessions: SessionTranscriptState[],
+    pricing: PricingEngine,
+    now: number
+  ): Record<QuotaProviderKind, LocalUsageByProvider> {
+    // Memoize local 5h/7d usage across 2s polls when no <=8d session changed and pricing/minute bucket are unchanged
+    const cutoff8d = now - 8 * 86_400_000
+    let count = 0
+    let turnsSum = 0
+    let hash = 2166136261
+    for (let i = 0; i < sessions.length; i++) {
+      const s = sessions[i]
+      if (s.lastMtimeMs < cutoff8d && s.updatedAtMs < cutoff8d) continue
+      count++
+      turnsSum += s.turnsByKey.size
+      hash = Math.imul(hash ^ ((s.lastMtimeMs | 0) ^ (s.lastSizeBytes | 0) ^ s.turnsByKey.size), 16777619) >>> 0
+    }
+    // Bucket `now` to 1-minute resolution for 5h/7d rolling windows (exact across 2s ticks!)
+    const minuteBucket = Math.floor(now / 60_000)
+    const cacheKey = `${pricing.getRateVersion()}|${minuteBucket}|${count}|${turnsSum}|${hash.toString(36)}`
+    if (this.lastLocalUsageCacheKey === cacheKey && this.lastLocalUsageResult) {
+      return this.lastLocalUsageResult
+    }
+    const result = computeLocalRollingUsage(sessions, pricing, now)
+    this.lastLocalUsageCacheKey = cacheKey
+    this.lastLocalUsageResult = result
+    return result
   }
 
   getSnapshot(
@@ -1452,7 +1484,7 @@ export class QuotaEngine {
       return { source: 'disabled', syncedAt: null, refreshing: false, lastError: null, providers: [] }
     }
     const localByProvider = pricing
-      ? computeLocalRollingUsage(sessions, pricing, now)
+      ? this.computeLocalRollingUsageCached(sessions, pricing, now)
       : emptyLocalUsageByProvider(now)
 
     if (!this.officialProviders) {

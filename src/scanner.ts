@@ -4,11 +4,20 @@ import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import {
+  clearDirtyAntigravitySummaryDbEntries,
   defaultOrcaAppDataDirs,
+  discoverClaudeConfigHomes,
+  hydrateAntigravitySummaryDbCache,
   inferAgentFromTerminalTitle,
   type JournalIndex,
+  peekDirtyAntigravitySummaryDbEntries,
   readOrcaJournalIndex
 } from './journal'
+import type {
+  DiskCacheLoadResult,
+  DiskIndexCache,
+  DiskTranscriptEntry
+} from './disk-cache'
 import {
   applyAntigravityLines,
   applyClaudeLines,
@@ -23,7 +32,7 @@ import {
   type SpawnedSubagentMeta,
   type TranscriptDirKind
 } from './parsers'
-import type { AgentKind, OrcaLiveAgentInfo } from './protocol'
+import type { AgentKind, DashboardSnapshot, OrcaLiveAgentInfo } from './protocol'
 
 export interface ScannerZstdOptions {
   createZstdDecompress?: typeof zlib.createZstdDecompress | null
@@ -47,6 +56,8 @@ export interface DiscoveredFile {
   sessionIdHint: string
   mtimeMs: number
   sizeBytes: number
+  dev?: number
+  ino?: number
 }
 
 export const HISTORICAL_CACHE_STORAGE_KEY = 'historicalSessions.v7'
@@ -63,7 +74,11 @@ export const MAX_HISTORICAL_CACHE_BYTES = 240 * 1024
 const RECENT_FULL_DETAIL_BUDGET_BYTES = 96 * 1024
 const MAX_SINGLE_FULL_ENTRY_BYTES = 24 * 1024
 const FULL_TURN_RETENTION_DAYS = 7
+/** Disk SQLite cache retains 8 full uncompacted days so 7d quota & week boundaries always have exact turns. */
+const DISK_FULL_TURN_RETENTION_DAYS = 8
 const FULL_TITLE_ARCHIVE_COUNT = 120
+const FULL_DISCOVERY_INTERVAL_MS = 60_000
+const FULL_JOURNAL_REFRESH_INTERVAL_MS = 90_000
 const DEFAULT_YIELD_BUDGET_MS = 20
 const DEFAULT_MAX_BYTES_PER_SLICE = 4 * 1024 * 1024
 const DEFAULT_PROGRESS_INTERVAL_MS = 1500
@@ -185,7 +200,11 @@ function isAgentKind(value: unknown): value is AgentKind {
 
 function mapScannerAgentKind(raw: string | null | undefined): AgentKind | null {
   switch (raw?.trim().toLowerCase()) {
-    case 'claude': case 'claude-code': case 'claude code': return 'claude'
+    case 'claude':
+    case 'claude-code':
+    case 'claude code':
+    case 'claude-agent-teams':
+      return 'claude'
     case 'codex': case 'openai-codex': case 'openai codex': return 'codex'
     case 'antigravity': case 'agy': return 'antigravity'
     case 'gemini': case 'gemini-cli': case 'gemini cli': return 'gemini'
@@ -556,11 +575,13 @@ function buildCachedFileSummary(
     summary.subagentMetaMtimeMs = metaStamp ? metaStamp.mtimeMs : null
     summary.subagentMetaSize = metaStamp ? metaStamp.size : null
   }
-  if (keepFullDetail) {
+  if (keepFullDetail || keepSessionMeta) {
     if (st.spawnedSubagentsByAgentId && Object.keys(st.spawnedSubagentsByAgentId).length > 0) {
       summary.spawnedSubagentsByAgentId = st.spawnedSubagentsByAgentId
     }
     if (st.messageUuids.length > 0) summary.messageUuids = st.messageUuids
+  }
+  if (keepFullDetail) {
     if (st.lastEventState) summary.lastEventState = st.lastEventState
   }
   return summary
@@ -821,8 +842,16 @@ function ingestJsonlTranscript(
     homeDir: string
     orcaAppDirs: readonly string[]
     observedOrcaKeys: ReadonlySet<string>
-  }
-): { state: SessionTranscriptState; chunkMtimeMs: number; hasMore: boolean; changed: boolean } | null {
+  },
+  prevInoStamp?: { dev: number; ino: number }
+): {
+  state: SessionTranscriptState
+  chunkMtimeMs: number
+  hasMore: boolean
+  changed: boolean
+  statDev: number
+  statIno: number
+} | null {
   const liveStat = safeStat(disc.filePath)
   if (!liveStat || !liveStat.isFile()) return null
 
@@ -862,11 +891,19 @@ function ingestJsonlTranscript(
 
   let state = existing
   // If a hydrated compacted session grew/changed on disk (e.g. `claude --resume` / `codex resume`),
-  // re-parse from byte 0 so real per-turn keys and cumulative counters are restored without double-counting.
+  // or the file was atomically replaced/rotated (dev/ino changed), re-parse from byte 0 so
+  // real per-turn keys and cumulative counters are restored without losing prefix turns.
+  const inodeChanged = Boolean(
+    state &&
+      prevInoStamp &&
+      (prevInoStamp.dev || prevInoStamp.ino) &&
+      (liveStat.dev || liveStat.ino) &&
+      (prevInoStamp.dev !== liveStat.dev || prevInoStamp.ino !== liveStat.ino)
+  )
   const compactedChanged =
     Boolean(state?.isCompacted) &&
     (liveStat.size !== state!.lastSizeBytes || Math.abs(liveStat.mtimeMs - state!.lastMtimeMs) >= 1)
-  if (!state || compactedChanged || liveStat.size < state.offsetBytes) {
+  if (!state || inodeChanged || compactedChanged || liveStat.size < state.offsetBytes) {
     state = resetState()
   } else if (state.agent === 'claude' && state.isSubagent) {
     applyClaudeSubagentFileHints(state, subagentMetaByFile)
@@ -897,18 +934,28 @@ function ingestJsonlTranscript(
     state.lastSizeBytes = chunk.fileSize
     disc.sizeBytes = chunk.fileSize
     disc.mtimeMs = chunk.mtimeMs
+    disc.dev = liveStat.dev
+    disc.ino = liveStat.ino
     if (state.updatedAtMs === 0) state.updatedAtMs = chunk.mtimeMs
     if (state.createdAtMs === 0) state.createdAtMs = chunk.mtimeMs
     applyDirAndObservation(state)
     const changed =
       !existing ||
+      inodeChanged ||
       compactedChanged ||
       chunk.truncated ||
       chunk.lines.length > 0 ||
       state.offsetBytes !== prevOffset ||
       state.lastSizeBytes !== prevSize ||
       Math.abs(state.lastMtimeMs - prevMtime) >= 1
-    return { state, chunkMtimeMs: chunk.mtimeMs, hasMore: chunk.hasMore, changed }
+    return {
+      state,
+      chunkMtimeMs: chunk.mtimeMs,
+      hasMore: chunk.hasMore,
+      changed,
+      statDev: liveStat.dev,
+      statIno: liveStat.ino
+    }
   } catch {
     // Ignore deleted or transient unreadable file mid-scan
     return null
@@ -1081,6 +1128,7 @@ export class TranscriptScanner {
   private warnedMissingZstd = false
 
   private statesByFile = new Map<string, SessionTranscriptState>()
+  private fileInoByPath = new Map<string, { dev: number; ino: number }>()
   private subagentMetaByFile = new Map<string, SubagentMetaStamp | null>()
   private skippedFiles = new Map<string, SkippedFileMarker>()
   private incompleteFiles = new Set<string>()
@@ -1090,6 +1138,8 @@ export class TranscriptScanner {
   }
   private knownWorkspacePaths = new Set<string>()
   private lastJournalRefreshMs = 0
+  private lastFullJournalRefreshMs = 0
+  private lastTargetedLiveJournalRefreshMs = 0
   private lastFullDiscoveryMs = 0
   private cachedDiscovered: DiscoveredFile[] = []
   private hasCompletedDiscovery = false
@@ -1097,6 +1147,11 @@ export class TranscriptScanner {
   private scannerGeneration = 0
   private geminiProjectMap = new Map<string, string>()
   private dirtyHistoricalCache = false
+  private dirtyDiskPaths = new Set<string>()
+  private deletedDiskPaths = new Set<string>()
+  private dirtyObservedOrca = new Map<string, { agent: AgentKind; seenAtMs: number }>()
+  private diskCacheLastSavedAtMs = 0
+  private hasDiskCacheHydration = false
   private disabledAgents = new Set<AgentKind>()
   private observedOrcaSessionKeys = new Set<string>()
 
@@ -1143,10 +1198,15 @@ export class TranscriptScanner {
     filePath: string,
     mtimeMs: number,
     sizeBytes: number,
-    todayStartMs?: number
+    todayStartMs?: number,
+    dev?: number,
+    ino?: number
   ): void {
     const hadState = this.statesByFile.delete(filePath)
     this.incompleteFiles.delete(filePath)
+    if (dev || ino) {
+      this.fileInoByPath.set(filePath, { dev: dev ?? 0, ino: ino ?? 0 })
+    }
     const prev = this.skippedFiles.get(filePath)
     const sameMarker =
       prev !== undefined &&
@@ -1162,8 +1222,12 @@ export class TranscriptScanner {
         isInternalHelper: false
       })
     }
-    if (todayStartMs !== undefined && mtimeMs < todayStartMs && (!sameMarker || hadState)) {
-      this.dirtyHistoricalCache = true
+    if (!sameMarker || hadState) {
+      this.dirtyDiskPaths.add(filePath)
+      this.deletedDiskPaths.delete(filePath)
+      if (todayStartMs !== undefined && mtimeMs < todayStartMs) {
+        this.dirtyHistoricalCache = true
+      }
     }
   }
 
@@ -1178,6 +1242,11 @@ export class TranscriptScanner {
     state.lastMtimeMs = liveStat.mtimeMs
     disc.sizeBytes = liveStat.size
     disc.mtimeMs = liveStat.mtimeMs
+    disc.dev = liveStat.dev
+    disc.ino = liveStat.ino
+    if (liveStat.dev || liveStat.ino) {
+      this.fileInoByPath.set(disc.filePath, { dev: liveStat.dev, ino: liveStat.ino })
+    }
     if (state.updatedAtMs === 0) state.updatedAtMs = liveStat.mtimeMs
     if (state.createdAtMs === 0) state.createdAtMs = liveStat.mtimeMs
     const provenanceContext = this.getProvenanceContext()
@@ -1212,7 +1281,7 @@ export class TranscriptScanner {
     const liveStat = safeStat(disc.filePath)
     if (!liveStat || !liveStat.isFile() || liveStat.size <= 0) return null
     if (liveStat.size > this.maxZstdCompressedBytes) {
-      this.recordBrokenZstSkip(disc.filePath, liveStat.mtimeMs, liveStat.size, todayStartMs)
+      this.recordBrokenZstSkip(disc.filePath, liveStat.mtimeMs, liveStat.size, todayStartMs, liveStat.dev, liveStat.ino)
       return null
     }
 
@@ -1220,12 +1289,12 @@ export class TranscriptScanner {
     try {
       const compressed = fs.readFileSync(disc.filePath)
       if (compressed.length > this.maxZstdCompressedBytes) {
-        this.recordBrokenZstSkip(disc.filePath, liveStat.mtimeMs, liveStat.size, todayStartMs)
+        this.recordBrokenZstSkip(disc.filePath, liveStat.mtimeMs, liveStat.size, todayStartMs, liveStat.dev, liveStat.ino)
         return null
       }
       decompressed = decompressSync(compressed, { maxOutputLength: this.maxZstdDecompressedBytes })
       if (decompressed.length > this.maxZstdDecompressedBytes) {
-        this.recordBrokenZstSkip(disc.filePath, liveStat.mtimeMs, liveStat.size, todayStartMs)
+        this.recordBrokenZstSkip(disc.filePath, liveStat.mtimeMs, liveStat.size, todayStartMs, liveStat.dev, liveStat.ino)
         return null
       }
     } catch {
@@ -1235,7 +1304,7 @@ export class TranscriptScanner {
         stillThere.size === liveStat.size &&
         Math.abs(stillThere.mtimeMs - liveStat.mtimeMs) < 1
       ) {
-        this.recordBrokenZstSkip(disc.filePath, liveStat.mtimeMs, liveStat.size, todayStartMs)
+        this.recordBrokenZstSkip(disc.filePath, liveStat.mtimeMs, liveStat.size, todayStartMs, liveStat.dev, liveStat.ino)
       }
       return null
     }
@@ -1314,7 +1383,7 @@ export class TranscriptScanner {
     } catch {
       if (stopped || yieldState.shouldStop?.()) return null
       if (!readFailed && zs !== null) {
-        this.recordBrokenZstSkip(disc.filePath, liveStat.mtimeMs, liveStat.size, todayStartMs)
+        this.recordBrokenZstSkip(disc.filePath, liveStat.mtimeMs, liveStat.size, todayStartMs, liveStat.dev, liveStat.ino)
       }
       return null
     } finally {
@@ -1331,7 +1400,7 @@ export class TranscriptScanner {
 
     if (stopped || readFailed || yieldState.shouldStop?.()) return null
     if (exceeded) {
-      this.recordBrokenZstSkip(disc.filePath, liveStat.mtimeMs, liveStat.size, todayStartMs)
+      this.recordBrokenZstSkip(disc.filePath, liveStat.mtimeMs, liveStat.size, todayStartMs, liveStat.dev, liveStat.ino)
       return null
     }
 
@@ -1432,6 +1501,20 @@ export class TranscriptScanner {
     }
     if (changed) {
       this.dirtyHistoricalCache = true
+      for (const la of liveAgents) {
+        if (!la.terminalId || !la.terminalId.trim()) continue
+        const kind = la.agent ? mapScannerAgentKind(la.agent) : inferAgentFromTerminalTitle(la.title)
+        const sid = typeof la.sessionId === 'string' ? la.sessionId.trim() : ''
+        if (kind && sid && !this.disabledAgents.has(kind)) {
+          this.dirtyObservedOrca.set(`${kind}:${sid}`, { agent: kind, seenAtMs: now })
+        }
+      }
+      for (const [fp, st] of this.statesByFile) {
+        if (st.orcaObserved) {
+          this.dirtyObservedOrca.set(`${st.agent}:${st.sessionId}`, { agent: st.agent, seenAtMs: now })
+          this.dirtyDiskPaths.add(fp)
+        }
+      }
     }
     return changed
   }
@@ -1680,6 +1763,209 @@ export class TranscriptScanner {
     this.dirtyHistoricalCache = true
   }
 
+  hasDirtyDiskCache(): boolean {
+    return (
+      this.dirtyDiskPaths.size > 0 ||
+      this.deletedDiskPaths.size > 0 ||
+      this.dirtyObservedOrca.size > 0
+    )
+  }
+
+  getDiskCacheLastSavedAtMs(): number {
+    return this.diskCacheLastSavedAtMs
+  }
+
+  hasHydratedFromDiskCache(): boolean {
+    return this.hasDiskCacheHydration
+  }
+
+  /**
+   * Hydrates the full 65-day transcript index (including today's files), skipped markers,
+   * observed Orca terminal keys, and stable AGY summary DB cache from the persistent disk cache.
+   */
+  hydrateFromDiskCache(diskCache: DiskIndexCache, now = Date.now()): DiskCacheLoadResult {
+    const cutoffMs = now - this.lookbackDays * 86_400_000
+    const loaded = diskCache.load(cutoffMs)
+    this.diskCacheLastSavedAtMs = loaded.lastSavedAtMs
+
+    if (loaded.agySummaries.length > 0 && !this.disabledAgents.has('antigravity')) {
+      hydrateAntigravitySummaryDbCache(loaded.agySummaries)
+    }
+
+    const filesMap: Record<string, CachedFileSummary> = {}
+    const skippedMap: Record<string, CachedSkippedEntry> = {}
+    const inoByPath = new Map<string, { dev: number; ino: number }>()
+    let hydratedCount = 0
+
+    for (const entry of loaded.transcripts) {
+      if (this.disabledAgents.has(entry.agent)) continue
+      if (entry.dev || entry.ino) {
+        inoByPath.set(entry.filePath, { dev: entry.dev, ino: entry.ino })
+      }
+      if (entry.isSkipped) {
+        if (Array.isArray(entry.payload) && entry.payload.length >= 4) {
+          skippedMap[entry.filePath] = entry.payload as CachedSkippedEntry
+          hydratedCount++
+        }
+      } else if (entry.payload && typeof entry.payload === 'object' && !Array.isArray(entry.payload)) {
+        filesMap[entry.filePath] = entry.payload as CachedFileSummary
+        hydratedCount++
+      }
+    }
+
+    const observedKeys = loaded.observedOrca
+      .filter((o) => !this.disabledAgents.has(o.agent))
+      .map((o) => o.sessionKey)
+
+    this.hydrateHistoricalCache({
+      files: filesMap,
+      skipped: skippedMap,
+      observedOrca: observedKeys
+    })
+
+    for (const [fp, stamp] of inoByPath) {
+      this.fileInoByPath.set(fp, stamp)
+    }
+
+    if (hydratedCount > 0 || loaded.agySummaries.length > 0) {
+      this.hasDiskCacheHydration = true
+    }
+
+    return loaded
+  }
+
+  /**
+   * Incrementally flushes dirty transcripts (including today's files), skipped markers,
+   * deleted paths, observed Orca keys, stable AGY DB summaries, and optional last snapshot
+   * to `DiskIndexCache` without rewriting unchanged entries.
+   */
+  flushToDiskCache(
+    diskCache: DiskIndexCache,
+    now = Date.now(),
+    lastSnapshot?: DashboardSnapshot | null
+  ): boolean {
+    const cutoffMs = now - this.lookbackDays * 86_400_000
+    const todayStart = new Date(now)
+    todayStart.setHours(0, 0, 0, 0)
+    const fullTurnCutoffMs = todayStart.getTime() - DISK_FULL_TURN_RETENTION_DAYS * 86_400_000
+
+    const agyDelta = peekDirtyAntigravitySummaryDbEntries()
+    const hasChanges =
+      this.dirtyDiskPaths.size > 0 ||
+      this.deletedDiskPaths.size > 0 ||
+      this.dirtyObservedOrca.size > 0 ||
+      agyDelta.upserts.length > 0 ||
+      agyDelta.deletes.length > 0 ||
+      lastSnapshot !== undefined
+
+    if (!hasChanges) return false
+
+    const upsertTranscripts: DiskTranscriptEntry[] = []
+    const deleteTranscriptPaths = new Set<string>(this.deletedDiskPaths)
+
+    for (const filePath of this.dirtyDiskPaths) {
+      if (this.incompleteFiles.has(filePath)) continue
+      const st = this.statesByFile.get(filePath)
+      if (st && !this.disabledAgents.has(st.agent) && st.turnsByKey.size > 0 && !st.isInternalHelper) {
+        if (st.lastMtimeMs < cutoffMs) {
+          deleteTranscriptPaths.add(filePath)
+          continue
+        }
+        const isToday = st.lastMtimeMs >= todayStart.getTime()
+        const isWithin8d = st.lastMtimeMs >= fullTurnCutoffMs
+        // Keep full raw turns for today's active files; compact 1d..8d to 30m slots (preserves exact 5h/7d/week/activity5h)
+        // and >8d to daily slots (preserves exact month/65d totals) — shrinks SQLite cache ~6x while keeping 0 diff!
+        const summary = buildCachedFileSummary(
+          filePath,
+          st,
+          isToday,
+          isWithin8d || !st.isSubagent,
+          this.subagentMetaByFile,
+          isWithin8d ? '30m' : 'day'
+        )
+        const inoStamp = this.fileInoByPath.get(filePath)
+        upsertTranscripts.push({
+          filePath,
+          agent: st.agent,
+          dev: inoStamp?.dev ?? 0,
+          ino: inoStamp?.ino ?? 0,
+          mtimeMs: st.lastMtimeMs,
+          sizeBytes: st.lastSizeBytes,
+          updatedAtMs: st.updatedAtMs || st.lastMtimeMs,
+          isSkipped: false,
+          payload: summary
+        })
+        continue
+      }
+
+      const skip = this.skippedFiles.get(filePath)
+      if (skip && !this.disabledAgents.has(skip.agent)) {
+        if (skip.mtimeMs < cutoffMs) {
+          deleteTranscriptPaths.add(filePath)
+          continue
+        }
+        const inoStamp = this.fileInoByPath.get(filePath)
+        const tuple: CachedSkippedEntry = [
+          skip.mtimeMs,
+          skip.sizeBytes,
+          skip.agent,
+          skip.isInternalHelper ? 1 : 0
+        ]
+        upsertTranscripts.push({
+          filePath,
+          agent: skip.agent,
+          dev: inoStamp?.dev ?? 0,
+          ino: inoStamp?.ino ?? 0,
+          mtimeMs: skip.mtimeMs,
+          sizeBytes: skip.sizeBytes,
+          updatedAtMs: skip.mtimeMs,
+          isSkipped: true,
+          payload: tuple
+        })
+      } else {
+        deleteTranscriptPaths.add(filePath)
+      }
+    }
+
+    const upsertObservedOrca = Array.from(this.dirtyObservedOrca.entries())
+      .filter(([, v]) => !this.disabledAgents.has(v.agent))
+      .map(([sessionKey, v]) => ({ sessionKey, agent: v.agent, seenAtMs: v.seenAtMs }))
+
+    const ok = diskCache.flush({
+      nowMs: now,
+      cutoffMs,
+      upsertTranscripts,
+      deleteTranscriptPaths: Array.from(deleteTranscriptPaths),
+      upsertAgySummaries: agyDelta.upserts,
+      deleteAgyDbPaths: agyDelta.deletes,
+      upsertObservedOrca,
+      lastSnapshot
+    })
+
+    if (ok) {
+      clearDirtyAntigravitySummaryDbEntries(agyDelta)
+      this.dirtyDiskPaths.clear()
+      this.deletedDiskPaths.clear()
+      this.dirtyObservedOrca.clear()
+      this.diskCacheLastSavedAtMs = now
+    }
+    return ok
+  }
+
+  /** Marks all currently loaded sessions and skip markers dirty so an initial disk cache flush populates everything. */
+  markAllDiskEntriesDirty(): void {
+    for (const fp of this.statesByFile.keys()) this.dirtyDiskPaths.add(fp)
+    for (const fp of this.skippedFiles.keys()) this.dirtyDiskPaths.add(fp)
+    const now = Date.now()
+    for (const key of this.observedOrcaSessionKeys) {
+      const colonIdx = key.indexOf(':')
+      const agent = colonIdx > 0 ? key.slice(0, colonIdx) : ''
+      if (isAgentKind(agent) && !this.disabledAgents.has(agent)) {
+        this.dirtyObservedOrca.set(key, { agent, seenAtMs: now })
+      }
+    }
+  }
+
   consumeHistoricalCacheSnapshot(now = Date.now()): HistoricalCachePayload | null {
     if (!this.dirtyHistoricalCache) return null
     this.dirtyHistoricalCache = false
@@ -1857,17 +2143,91 @@ export class TranscriptScanner {
     return this.journalIndex
   }
 
-  refreshJournal(now = Date.now(), minIntervalMs = 800): JournalIndex {
-    if (now - this.lastJournalRefreshMs >= minIntervalMs) {
+  refreshJournal(
+    now = Date.now(),
+    minIntervalMs = 800,
+    options?: {
+      hotOnly?: boolean
+      targetSlotDirs?: ReadonlySet<string>
+      trustHydratedColdCache?: boolean
+      onlyTargetSlotDirs?: boolean
+      hotWindowMs?: number
+    }
+  ): JournalIndex {
+    const isTargetedOnly = Boolean(options?.onlyTargetSlotDirs)
+    const lastTs = isTargetedOnly ? this.lastTargetedLiveJournalRefreshMs : this.lastJournalRefreshMs
+    if (now - lastTs >= minIntervalMs) {
+      const cutoffMs = now - this.lookbackDays * 86_400_000
       this.journalIndex = readOrcaJournalIndex(
         this.orcaAppDirs,
         this.homeDir,
         this.knownWorkspacePaths,
-        this.disabledAgents
+        this.disabledAgents,
+        {
+          hotOnly: options?.hotOnly,
+          targetSlotDirs: options?.targetSlotDirs,
+          skipOverflowReads: true,
+          cutoffMs,
+          now,
+          trustHydratedColdCache: options?.trustHydratedColdCache,
+          onlyTargetSlotDirs: options?.onlyTargetSlotDirs,
+          hotWindowMs: options?.hotWindowMs
+        }
       )
-      this.lastJournalRefreshMs = now
+      if (isTargetedOnly) {
+        // Keep targeted 800ms livePoll throttle isolated so it never starves 2s general journal refresh or 90s reconcile
+        this.lastTargetedLiveJournalRefreshMs = now
+      } else {
+        this.lastJournalRefreshMs = now
+        if (!options?.hotOnly && !options?.trustHydratedColdCache) {
+          this.lastFullJournalRefreshMs = now
+        }
+      }
     }
     return this.journalIndex
+  }
+
+  /**
+   * Targeted journal refresh for 800ms single-agent live drilldown (`agent.livePoll`).
+   * Skips scanning 2,400+ cold AGY DBs completely: only checks the single target slot DB
+   * if the watched session belongs to Antigravity, and does zero SQLite work for other agents.
+   */
+  refreshJournalForLiveAgent(now = Date.now(), targetSessionKey?: string, minIntervalMs = 800): JournalIndex {
+    if (!targetSessionKey || this.disabledAgents.has('antigravity')) {
+      return this.journalIndex
+    }
+    const isAgy = targetSessionKey.startsWith('antigravity:')
+    let targetState: SessionTranscriptState | undefined
+    for (const st of this.statesByFile.values()) {
+      if (
+        `${st.agent}:${st.sessionId}` === targetSessionKey ||
+        st.sessionId === targetSessionKey
+      ) {
+        targetState = st
+        break
+      }
+    }
+    if (!isAgy && targetState?.agent !== 'antigravity') {
+      return this.journalIndex
+    }
+    if (now - this.lastTargetedLiveJournalRefreshMs < minIntervalMs) {
+      return this.journalIndex
+    }
+
+    const targetSlotDirs = new Set<string>()
+    if (targetState?.filePath) {
+      // `<slotDir>/brain/<convId>/.system_generated/logs/transcript.jsonl` -> `<slotDir>`
+      const brainIdx = targetState.filePath.lastIndexOf(`${path.sep}brain${path.sep}`)
+      if (brainIdx > 0) {
+        targetSlotDirs.add(targetState.filePath.slice(0, brainIdx))
+      }
+    }
+
+    return this.refreshJournal(now, minIntervalMs, {
+      hotOnly: true,
+      targetSlotDirs,
+      onlyTargetSlotDirs: true
+    })
   }
 
   private applyJournalSessionHints(now: number): void {
@@ -1951,14 +2311,11 @@ export class TranscriptScanner {
         persistedFieldChanged = true
       }
 
-      if (
-        persistedFieldChanged &&
-        state.lastMtimeMs > 0 &&
-        state.lastMtimeMs < todayStartMs &&
-        state.turnsByKey.size > 0 &&
-        !state.isInternalHelper
-      ) {
-        this.dirtyHistoricalCache = true
+      if (persistedFieldChanged && state.turnsByKey.size > 0 && !state.isInternalHelper) {
+        this.dirtyDiskPaths.add(state.filePath)
+        if (state.lastMtimeMs > 0 && state.lastMtimeMs < todayStartMs) {
+          this.dirtyHistoricalCache = true
+        }
       }
     }
   }
@@ -1979,13 +2336,19 @@ export class TranscriptScanner {
     for (const [filePath, st] of this.statesByFile) {
       if (!next.has(st.agent)) continue
       this.statesByFile.delete(filePath)
+      this.fileInoByPath.delete(filePath)
       this.subagentMetaByFile.delete(filePath)
       this.incompleteFiles.delete(filePath)
+      this.dirtyDiskPaths.delete(filePath)
+      this.deletedDiskPaths.add(filePath)
       this.dirtyHistoricalCache = true
     }
     for (const [filePath, marker] of this.skippedFiles) {
       if (!next.has(marker.agent)) continue
       this.skippedFiles.delete(filePath)
+      this.fileInoByPath.delete(filePath)
+      this.dirtyDiskPaths.delete(filePath)
+      this.deletedDiskPaths.add(filePath)
       this.dirtyHistoricalCache = true
     }
     for (const key of Array.from(this.observedOrcaSessionKeys)) {
@@ -1993,10 +2356,13 @@ export class TranscriptScanner {
       const agentPrefix = colonIdx > 0 ? key.slice(0, colonIdx) : ''
       if (isAgentKind(agentPrefix) && next.has(agentPrefix)) {
         this.observedOrcaSessionKeys.delete(key)
+        this.dirtyObservedOrca.delete(key)
         this.dirtyHistoricalCache = true
       }
     }
     this.lastJournalRefreshMs = 0
+    this.lastFullJournalRefreshMs = 0
+    this.lastTargetedLiveJournalRefreshMs = 0
     // Force a fresh discovery so re-enabled agents are picked up immediately, while keeping
     // `hasCompletedDiscovery` monotonic so pollHotFiles never falls back to a blocking sync scan.
     this.cachedDiscovered = []
@@ -2009,15 +2375,19 @@ export class TranscriptScanner {
     mtimeMs: number,
     todayStartMs: number,
     hasMore: boolean,
-    changed = true
+    changed = true,
+    inoStamp?: { dev: number; ino: number }
   ): void {
+    if (inoStamp && (inoStamp.dev || inoStamp.ino)) {
+      this.fileInoByPath.set(filePath, { dev: inoStamp.dev, ino: inoStamp.ino })
+    }
     if (hasMore) {
       this.incompleteFiles.add(filePath)
       return
     }
     const wasIncomplete = this.incompleteFiles.delete(filePath)
-    if (mtimeMs < todayStartMs) {
-      if (state.isInternalHelper || state.turnsByKey.size === 0) {
+    if (state.isInternalHelper || state.turnsByKey.size === 0) {
+      if (mtimeMs < todayStartMs) {
         const prev = this.skippedFiles.get(filePath)
         const sameMarker =
           prev !== undefined &&
@@ -2033,22 +2403,34 @@ export class TranscriptScanner {
             isInternalHelper: state.isInternalHelper
           })
           this.dirtyHistoricalCache = true
+          this.dirtyDiskPaths.add(filePath)
         }
       } else {
-        const hadSkip = this.skippedFiles.delete(filePath)
-        if (changed || hadSkip || wasIncomplete) {
-          this.dirtyHistoricalCache = true
-        }
+        this.skippedFiles.delete(filePath)
       }
-    } else {
-      this.skippedFiles.delete(filePath)
+      return
+    }
+
+    // Valid turn-bearing session (both today AND historical): track for incremental disk cache persistence!
+    const hadSkip = this.skippedFiles.delete(filePath)
+    if (changed || hadSkip || wasIncomplete) {
+      this.dirtyDiskPaths.add(filePath)
+      this.deletedDiskPaths.delete(filePath)
+      if (mtimeMs < todayStartMs) {
+        this.dirtyHistoricalCache = true
+      }
     }
   }
 
   private isUnchangedSkipped(disc: DiscoveredFile): boolean {
     const skip = this.skippedFiles.get(disc.filePath)
     if (!skip) return false
-    if (Math.abs(skip.mtimeMs - disc.mtimeMs) < 1 && skip.sizeBytes === disc.sizeBytes) {
+    const inoStamp = this.fileInoByPath.get(disc.filePath)
+    const inoMatches =
+      !inoStamp ||
+      (!disc.ino && !disc.dev) ||
+      (inoStamp.ino === (disc.ino ?? 0) && inoStamp.dev === (disc.dev ?? 0))
+    if (inoMatches && Math.abs(skip.mtimeMs - disc.mtimeMs) < 1 && skip.sizeBytes === disc.sizeBytes) {
       return true
     }
     this.skippedFiles.delete(disc.filePath)
@@ -2059,12 +2441,21 @@ export class TranscriptScanner {
     disc: DiscoveredFile,
     existing: SessionTranscriptState | undefined
   ): existing is SessionTranscriptState {
-    return Boolean(
-      existing &&
-        !this.incompleteFiles.has(disc.filePath) &&
-        existing.lastSizeBytes === disc.sizeBytes &&
-        Math.abs(existing.lastMtimeMs - disc.mtimeMs) < 1
-    )
+    if (
+      !existing ||
+      this.incompleteFiles.has(disc.filePath) ||
+      existing.lastSizeBytes !== disc.sizeBytes ||
+      Math.abs(existing.lastMtimeMs - disc.mtimeMs) >= 1
+    ) {
+      return false
+    }
+    const inoStamp = this.fileInoByPath.get(disc.filePath)
+    if (inoStamp && (disc.ino || disc.dev)) {
+      if (inoStamp.ino !== (disc.ino ?? 0) || inoStamp.dev !== (disc.dev ?? 0)) {
+        return false
+      }
+    }
+    return true
   }
 
   private ingestGeminiJsonFile(disc: DiscoveredFile, todayStartMs: number): void {
@@ -2085,7 +2476,15 @@ export class TranscriptScanner {
           parsed.orcaObserved = true
         }
         this.statesByFile.set(disc.filePath, parsed)
-        this.recordArchivedOutcome(disc.filePath, parsed, disc.mtimeMs, todayStartMs, false)
+        this.recordArchivedOutcome(
+          disc.filePath,
+          parsed,
+          disc.mtimeMs,
+          todayStartMs,
+          false,
+          true,
+          disc.dev || disc.ino ? { dev: disc.dev ?? 0, ino: disc.ino ?? 0 } : undefined
+        )
       }
     } catch {
       // Ignore transient read error while Gemini CLI rewrites session JSON
@@ -2096,13 +2495,19 @@ export class TranscriptScanner {
     for (const filePath of this.statesByFile.keys()) {
       if (!activePaths.has(filePath)) {
         this.statesByFile.delete(filePath)
+        this.fileInoByPath.delete(filePath)
         this.subagentMetaByFile.delete(filePath)
         this.incompleteFiles.delete(filePath)
+        this.dirtyDiskPaths.delete(filePath)
+        this.deletedDiskPaths.add(filePath)
       }
     }
     for (const filePath of this.skippedFiles.keys()) {
       if (!activePaths.has(filePath)) {
         this.skippedFiles.delete(filePath)
+        this.fileInoByPath.delete(filePath)
+        this.dirtyDiskPaths.delete(filePath)
+        this.deletedDiskPaths.add(filePath)
       }
     }
   }
@@ -2114,13 +2519,12 @@ export class TranscriptScanner {
   ): void {
     if (existing.agent !== 'claude' || !existing.isSubagent) return
     const metaChanged = applyClaudeSubagentFileHints(existing, this.subagentMetaByFile)
-    if (
-      metaChanged &&
-      discMtimeMs < todayStartMs &&
-      existing.turnsByKey.size > 0 &&
-      !existing.isInternalHelper
-    ) {
-      this.dirtyHistoricalCache = true
+    if (metaChanged && existing.turnsByKey.size > 0 && !existing.isInternalHelper) {
+      this.dirtyDiskPaths.add(existing.filePath)
+      this.deletedDiskPaths.delete(existing.filePath)
+      if (discMtimeMs < todayStartMs) {
+        this.dirtyHistoricalCache = true
+      }
     }
   }
 
@@ -2164,6 +2568,8 @@ export class TranscriptScanner {
       if (!st) continue
       disc.mtimeMs = st.mtimeMs
       disc.sizeBytes = st.size
+      disc.dev = st.dev
+      disc.ino = st.ino
 
       if (this.isUnchangedSkipped(disc)) continue
       if (this.isUnchangedState(disc, existing)) {
@@ -2182,7 +2588,8 @@ export class TranscriptScanner {
         existing,
         this.subagentMetaByFile,
         undefined,
-        this.getProvenanceContext()
+        this.getProvenanceContext(),
+        this.fileInoByPath.get(disc.filePath)
       )
       if (ingested) {
         this.recordArchivedOutcome(
@@ -2191,7 +2598,8 @@ export class TranscriptScanner {
           ingested.chunkMtimeMs,
           todayStartMs,
           ingested.hasMore,
-          ingested.changed
+          ingested.changed,
+          { dev: ingested.statDev, ino: ingested.statIno }
         )
       }
     }
@@ -2203,21 +2611,41 @@ export class TranscriptScanner {
     const now = options.now ?? Date.now()
     const cutoffMs = now - this.lookbackDays * 86_400_000
 
-    // Refresh agent-owned metadata and CLI model settings at most every 2s (or on forced scan)
+    // Refresh agent-owned metadata and CLI model settings: full reconcile on force or every 90s, hot tier on 2s ticks
+    const needFullJournal =
+      Boolean(options.forceFullDiscovery) ||
+      this.lastFullJournalRefreshMs === 0 ||
+      now - this.lastFullJournalRefreshMs >= FULL_JOURNAL_REFRESH_INTERVAL_MS
     if (options.forceFullDiscovery || now - this.lastJournalRefreshMs >= 2000) {
+      const trustHydrated = Boolean(
+        !options.forceFullDiscovery && this.hasDiskCacheHydration && this.lastFullJournalRefreshMs === 0
+      )
       this.journalIndex = readOrcaJournalIndex(
         this.orcaAppDirs,
         this.homeDir,
         this.knownWorkspacePaths,
-        this.disabledAgents
+        this.disabledAgents,
+        {
+          hotOnly: !needFullJournal,
+          skipOverflowReads: true,
+          cutoffMs,
+          now,
+          trustHydratedColdCache: trustHydrated
+        }
       )
       this.lastJournalRefreshMs = now
+      if (needFullJournal && !trustHydrated) {
+        this.lastFullJournalRefreshMs = now
+      } else if (trustHydrated) {
+        // Defer initial cold-slot reconciliation by 30s so hot ticks stay 0-reopen while cold slots still reconcile soon
+        this.lastFullJournalRefreshMs = Math.max(1, now - (FULL_JOURNAL_REFRESH_INTERVAL_MS - 30_000))
+      }
     }
 
     const doFullWalk =
       options.forceFullDiscovery ||
       this.cachedDiscovered.length === 0 ||
-      now - this.lastFullDiscoveryMs >= 12_000
+      now - this.lastFullDiscoveryMs >= FULL_DISCOVERY_INTERVAL_MS
 
     if (doFullWalk) {
       this.cachedDiscovered = this.discoverAllFiles(cutoffMs)
@@ -2231,6 +2659,8 @@ export class TranscriptScanner {
           if (st) {
             item.mtimeMs = st.mtimeMs
             item.sizeBytes = st.size
+            item.dev = st.dev
+            item.ino = st.ino
           }
         }
       }
@@ -2278,7 +2708,8 @@ export class TranscriptScanner {
         existing,
         this.subagentMetaByFile,
         undefined,
-        this.getProvenanceContext()
+        this.getProvenanceContext(),
+        this.fileInoByPath.get(disc.filePath)
       )
       if (ingested) {
         this.recordArchivedOutcome(
@@ -2287,7 +2718,8 @@ export class TranscriptScanner {
           ingested.chunkMtimeMs,
           todayStartMs,
           ingested.hasMore,
-          ingested.changed
+          ingested.changed,
+          { dev: ingested.statDev, ino: ingested.statIno }
         )
       }
     }
@@ -2329,14 +2761,38 @@ export class TranscriptScanner {
 
       if (isStopped()) return this.getSessions()
 
+      const needFullJournal =
+        Boolean(options.forceFullDiscovery) ||
+        (!options.reuseDiscovery &&
+          (this.lastFullJournalRefreshMs === 0 ||
+            now - this.lastFullJournalRefreshMs >= FULL_JOURNAL_REFRESH_INTERVAL_MS))
       if (options.forceFullDiscovery || now - this.lastJournalRefreshMs >= 2000) {
+        const trustHydrated = Boolean(
+          this.hasDiskCacheHydration &&
+            this.lastFullJournalRefreshMs === 0 &&
+            options.minMtimeMs !== undefined
+        )
         this.journalIndex = readOrcaJournalIndex(
           this.orcaAppDirs,
           this.homeDir,
           this.knownWorkspacePaths,
-          this.disabledAgents
+          this.disabledAgents,
+          {
+            hotOnly: !needFullJournal || Boolean(options.minMtimeMs !== undefined && this.lastFullJournalRefreshMs > 0),
+            skipOverflowReads: true,
+            cutoffMs,
+            now,
+            trustHydratedColdCache: trustHydrated,
+            hotWindowMs: 30 * 60_000
+          }
         )
         this.lastJournalRefreshMs = now
+        if (needFullJournal && !trustHydrated) {
+          this.lastFullJournalRefreshMs = now
+        } else if (trustHydrated) {
+          // Defer initial cold-slot reconciliation by 30s (matching scan()) instead of suppressing for 90s
+          this.lastFullJournalRefreshMs = Math.max(1, now - (FULL_JOURNAL_REFRESH_INTERVAL_MS - 30_000))
+        }
         if (await maybeYield()) return this.getSessions()
       }
 
@@ -2344,7 +2800,7 @@ export class TranscriptScanner {
         !options.reuseDiscovery &&
         (Boolean(options.forceFullDiscovery) ||
           !this.hasCompletedDiscovery ||
-          now - this.lastFullDiscoveryMs >= 12_000)
+          now - this.lastFullDiscoveryMs >= FULL_DISCOVERY_INTERVAL_MS)
 
       if (doFullWalk) {
         const discovered = await this.discoverAllFilesAsync(cutoffMs, yieldState)
@@ -2366,6 +2822,8 @@ export class TranscriptScanner {
             if (st) {
               item.mtimeMs = st.mtimeMs
               item.sizeBytes = st.size
+              item.dev = st.dev
+              item.ino = st.ino
             }
           }
           if ((i & 31) === 31 && (await maybeYield())) return this.getSessions()
@@ -2435,7 +2893,8 @@ export class TranscriptScanner {
               existing,
               this.subagentMetaByFile,
               maxBytesPerSlice,
-              this.getProvenanceContext()
+              this.getProvenanceContext(),
+              this.fileInoByPath.get(disc.filePath)
             )
             if (!ingested) break
             this.recordArchivedOutcome(
@@ -2444,7 +2903,8 @@ export class TranscriptScanner {
               ingested.chunkMtimeMs,
               todayStartMs,
               ingested.hasMore,
-              ingested.changed
+              ingested.changed,
+              { dev: ingested.statDev, ino: ingested.statIno }
             )
             if (ingested.changed) newlyIngestedSinceProgress++
             if (!ingested.hasMore) break
@@ -2486,7 +2946,11 @@ export class TranscriptScanner {
   } {
     const rawClaudeHomes = this.disabledAgents.has('claude')
       ? []
-      : [path.join(this.homeDir, '.claude'), ...(this.journalIndex.accountHomes.get('claude') ?? [])]
+      : [
+          ...discoverClaudeConfigHomes(this.homeDir, this.orcaAppDirs),
+          path.join(this.homeDir, '.claude'),
+          ...(this.journalIndex.accountHomes.get('claude') ?? [])
+        ]
 
     const codexOn = !this.disabledAgents.has('codex')
     const rawCodexSessionDirs: string[] = codexOn ? [path.join(this.homeDir, '.codex', 'sessions')] : []
@@ -2609,7 +3073,15 @@ export class TranscriptScanner {
       if (!dedupeKey || seenInodes.has(dedupeKey)) return
       seenInodes.add(dedupeKey)
       const canonicalPath = resolveCanonicalPathCached(filePath, dirRealpathCache)
-      discovered.push({ agent, filePath: canonicalPath, sessionIdHint, mtimeMs, sizeBytes })
+      discovered.push({
+        agent,
+        filePath: canonicalPath,
+        sessionIdHint,
+        mtimeMs,
+        sizeBytes,
+        dev: stat.dev,
+        ino: stat.ino
+      })
     }
 
     const roots = this.collectDiscoveryRoots()
@@ -2721,7 +3193,15 @@ export class TranscriptScanner {
       if (!dedupeKey || seenInodes.has(dedupeKey)) return
       seenInodes.add(dedupeKey)
       const canonicalPath = resolveCanonicalPathCached(filePath, dirRealpathCache)
-      discovered.push({ agent, filePath: canonicalPath, sessionIdHint, mtimeMs, sizeBytes })
+      discovered.push({
+        agent,
+        filePath: canonicalPath,
+        sessionIdHint,
+        mtimeMs,
+        sizeBytes,
+        dev: stat.dev,
+        ino: stat.ino
+      })
     }
 
     const roots = this.collectDiscoveryRoots()

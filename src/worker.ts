@@ -14,7 +14,13 @@ import {
   stripGitRefPrefix,
   type WorkspaceRuntimeContext
 } from './aggregator'
-import { cleanConversationTitle, inferAgentFromTerminalTitle, isGenericTerminalTabLabel, type JournalIndex } from './journal'
+import { DiskIndexCache } from './disk-cache'
+import {
+  cleanConversationTitle,
+  inferAgentFromTerminalTitle,
+  isGenericTerminalTabLabel,
+  type JournalIndex
+} from './journal'
 import {
   isOrcaCliErrorPayload,
   isUncPath,
@@ -45,6 +51,7 @@ import {
   type PanelTheme,
   type ScopeMode,
   type ScopedPeriodsSnapshot,
+  type SourceFilterMode,
   type TokenBreakdown,
   type ViewTab,
   type WorktreeSessionItem
@@ -74,14 +81,201 @@ export function parseStoredTheme(raw: unknown): PanelTheme | null {
   return null
 }
 export const MAX_TAB_TITLE_CONCURRENCY = 3
+export const TAB_TITLE_FOCUSED_TTL_MS = 15_000
+export const TAB_TITLE_BACKGROUND_TTL_MS = 60_000
 export const BOT_OWNERSHIP_TTL_MS = 60_000
 export const WORKTREE_PS_ARGS = ['worktree', 'ps', '--environment', 'local', '--limit', '500', '--json'] as const
 const HOT_PASS_WINDOW_MS = 24 * 3600_000
 const BACKFILL_PROGRESS_INTERVAL_MS = 1500
-const SCAN_YIELD_BUDGET_MS = 20
+const SCAN_YIELD_BUDGET_MS = 12
 const SCAN_SLICE_BYTES = 4 * 1024 * 1024
 /** Hard payload budget well below Orca's 256 KiB panel IPC limit. */
 export const MAX_PANEL_IPC_PAYLOAD_BYTES = 200 * 1024
+/** Strict per-tab IPC ceilings when the panel requests a view slice. */
+export const MAX_LIVE_SLICE_IPC_BYTES = 35 * 1024
+export const MAX_TAB_SLICE_IPC_BYTES = 80 * 1024
+
+export interface PanelViewSlice {
+  tab: ViewTab
+  scope: ScopeMode
+  sourceFilter: SourceFilterMode
+  sessionsScope: ScopeMode
+}
+
+function emptyTokenStub(): TokenBreakdown {
+  return {
+    input: 0,
+    output: 0,
+    reasoning: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    total: 0,
+    costUsd: 0
+  }
+}
+
+function emptyPeriodStub(
+  tokens?: TokenBreakdown,
+  tps?: { liveTps: number; avgTps: number; peakTps: number },
+  provenance?: PeriodSummary['provenance']
+): PeriodSummary {
+  return {
+    tokens: tokens ? { ...tokens } : emptyTokenStub(),
+    tps: tps ? { ...tps } : { liveTps: 0, avgTps: 0, peakTps: 0 },
+    previousTotalTokens: null,
+    deltaPercent: null,
+    buckets: [],
+    byAgent: [],
+    ...(provenance ? { provenance } : {})
+  }
+}
+
+function minimalScopedPeriods(sourcePeriods?: ScopedPeriodsSnapshot): ScopedPeriodsSnapshot {
+  const dayAll = sourcePeriods?.all.day
+  return {
+    all: {
+      day: emptyPeriodStub(dayAll?.tokens, dayAll?.tps, dayAll?.provenance),
+      week: emptyPeriodStub(undefined, undefined, sourcePeriods?.all.week.provenance),
+      month: emptyPeriodStub(undefined, undefined, sourcePeriods?.all.month.provenance)
+    },
+    worktree: {
+      day: emptyPeriodStub(undefined, undefined, sourcePeriods?.worktree.day.provenance),
+      week: emptyPeriodStub(undefined, undefined, sourcePeriods?.worktree.week.provenance),
+      month: emptyPeriodStub(undefined, undefined, sourcePeriods?.worktree.month.provenance)
+    }
+  }
+}
+
+/**
+ * Slices a full `DashboardSnapshot` to only the active `(tab, scope, sourceFilter, sessionsScope)`
+ * so the panel never receives 180+ KiB of hidden-tab payloads over IPC.
+ * Legacy callers that omit `view` receive the full snapshot bounded to 200 KiB.
+ */
+export function sliceDashboardSnapshotForView(
+  fullSnap: DashboardSnapshot,
+  view?: PanelViewSlice | null
+): DashboardSnapshot {
+  if (!view) {
+    return boundDashboardSnapshotForIpc(fullSnap, MAX_PANEL_IPC_PAYLOAD_BYTES)
+  }
+
+  const base: DashboardSnapshot = {
+    generatedAt: fullSnap.generatedAt,
+    workspace: fullSnap.workspace,
+    pricing: fullSnap.pricing,
+    ...(fullSnap.disabledAgents ? { disabledAgents: fullSnap.disabledAgents } : {}),
+    ...(fullSnap.theme ? { theme: fullSnap.theme } : {}),
+    ...(fullSnap.historyHydrating ? { historyHydrating: true } : {}),
+    live: {
+      tokens: fullSnap.live.tokens,
+      tps: fullSnap.live.tps,
+      agents: [],
+      subagents: []
+    },
+    sessions: [],
+    periods: minimalScopedPeriods(fullSnap.periods)
+  }
+
+  if (view.tab === 'live') {
+    base.live = fullSnap.live
+    if (fullSnap.quotas) {
+      // Live 3D Cockpit gauges need provider 5h/7d readings; strip heavy 5h/7d chart arrays not rendered on Live tab.
+      base.quotas = {
+        ...fullSnap.quotas,
+        providers: fullSnap.quotas.providers.map((p) => ({
+          ...p,
+          accounts: p.accounts.slice(0, 3),
+          local: {
+            window5h: p.local.window5h,
+            window7d: p.local.window7d,
+            cacheHitRate7d: p.local.cacheHitRate7d
+          }
+        }))
+      }
+    }
+    return boundDashboardSnapshotForIpc(base, MAX_LIVE_SLICE_IPC_BYTES)
+  }
+
+  if (view.tab === 'sessions') {
+    if (view.sessionsScope === 'all') {
+      base.sessionsAll = fullSnap.sessionsAll ?? fullSnap.sessions
+    } else {
+      base.sessions = fullSnap.sessions
+    }
+    if (fullSnap.periodsBySource) {
+      // Preserve minimal marker so Sessions source filter UI knows external sessions exist
+      base.periodsBySource = {
+        orca: minimalScopedPeriods(),
+        external: minimalScopedPeriods()
+      }
+    }
+    return boundDashboardSnapshotForIpc(base, MAX_TAB_SLICE_IPC_BYTES)
+  }
+
+  if (view.tab === 'quotas') {
+    if (fullSnap.quotas) base.quotas = fullSnap.quotas
+    return boundDashboardSnapshotForIpc(base, MAX_TAB_SLICE_IPC_BYTES)
+  }
+
+  // Stats period tabs: 'day' | 'week' | 'month'
+  const periodKey = view.tab
+  const scopeKey = view.scope
+  if (view.sourceFilter === 'all' || !fullSnap.periodsBySource) {
+    base.periods[scopeKey][periodKey] = fullSnap.periods[scopeKey][periodKey]
+    if (fullSnap.periodsBySource) {
+      // Keep lightweight provenance-presence signal so source filter buttons stay disclosed
+      base.periodsBySource = {
+        orca: minimalScopedPeriods(),
+        external: minimalScopedPeriods()
+      }
+    }
+  } else {
+    base.periodsBySource = {
+      orca: minimalScopedPeriods(),
+      external: minimalScopedPeriods()
+    }
+    base.periodsBySource[view.sourceFilter][scopeKey][periodKey] =
+      fullSnap.periodsBySource[view.sourceFilter][scopeKey][periodKey]
+    // Keep non-filtered active period tokens + provenance stub; active filtered data is in periodsBySource[sourceFilter]
+    const activeUnfiltered = fullSnap.periods[scopeKey][periodKey]
+    base.periods[scopeKey][periodKey] = activeUnfiltered
+      ? emptyPeriodStub(activeUnfiltered.tokens, activeUnfiltered.tps, activeUnfiltered.provenance)
+      : emptyPeriodStub()
+  }
+
+  return boundDashboardSnapshotForIpc(base, MAX_TAB_SLICE_IPC_BYTES)
+}
+
+function normalizeLiveCardForContentHash(card: LiveAgentCard): LiveAgentCard {
+  if (
+    card.seriesEndSec !== undefined &&
+    card.liveOutRate === 0 &&
+    card.liveInRate === 0 &&
+    card.outSeries.every((v) => v === 0) &&
+    card.inSeries.every((v) => v === 0)
+  ) {
+    return { ...card, seriesEndSec: 0 }
+  }
+  return card
+}
+
+/**
+ * Computes a deterministic content digest of a snapshot excluding `generatedAt`
+ * (and idle zero-waveform `seriesEndSec` ticks), allowing `publishSnapshot` to skip
+ * redundant `orca.panels.post` IPC broadcasts during idle periods.
+ */
+export function computeSnapshotContentHash(snap: DashboardSnapshot): string {
+  const stable: DashboardSnapshot = {
+    ...snap,
+    generatedAt: 0,
+    live: {
+      ...snap.live,
+      agents: snap.live.agents.map(normalizeLiveCardForContentHash),
+      subagents: snap.live.subagents.map(normalizeLiveCardForContentHash)
+    }
+  }
+  return crypto.createHash('sha1').update(JSON.stringify(stable)).digest('hex')
+}
 
 function sanitizeJsonNode(value: unknown): unknown {
   if (value === null) return null
@@ -586,10 +780,21 @@ export type WorktreePsRunner = (
   timeoutMs: number
 ) => Promise<unknown>
 
+export type TabTitleRunner = (
+  args: readonly string[],
+  signal: AbortSignal,
+  timeoutMs: number
+) => Promise<unknown>
+
 let customWorktreePsRunner: WorktreePsRunner | null = null
+let customTabTitleRunner: TabTitleRunner | null = null
 
 export function setWorktreePsRunnerForTests(runner: WorktreePsRunner | null): void {
   customWorktreePsRunner = runner
+}
+
+export function setTabTitleRunnerForTests(runner: TabTitleRunner | null): void {
+  customTabTitleRunner = runner
 }
 
 export type QuotaEngineOptionsForTests = {
@@ -843,6 +1048,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const pricing = new PricingEngine()
   const quotas = new QuotaEngine(customQuotaEngineOptionsForTests ?? undefined)
   const scanner = new TranscriptScanner()
+  const diskCache = new DiskIndexCache({
+    homeDir: scanner.getHomeDir(),
+    log: (msg) => {
+      if (!stopped) orca.log(msg)
+    }
+  })
 
   let pricingSyncHours = 6
   let livePollSeconds = 2
@@ -857,11 +1068,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let stopped = false
   let refreshInFlight: Promise<DashboardSnapshot> | null = null
   let latestSnapshot: DashboardSnapshot | null = null
+  let latestFullSnapshot: DashboardSnapshot | null = null
+  let lastPostedHash: string | null = null
+  let lastPostedAtMs = 0
+  let pendingForcePost = false
   let lastScannedSessions: SessionTranscriptState[] = []
   let currentLocale = 'zh-TW'
   let activePanelTab: ViewTab = 'live'
   let activePanelScope: ScopeMode = 'all'
+  let activePanelSourceFilter: SourceFilterMode = 'all'
+  let activeSessionsScope: ScopeMode = 'worktree'
+  let hasPanelRequestedSlice = false
   let activeLiveAgentKey: string | null = null
+  let hadDiskCacheOnBoot = false
+  let pendingDiskIndexHydration = false
+  let pendingLegacyHistCache: unknown = null
+  let phase2Done = false
+  let cleanedLegacyV7Storage = false
+  let lastDiskFlushMs = 0
 
   let lastReadContext: ReadContextResult = null
   let contextRevision = 0
@@ -957,7 +1181,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     })
   }
 
-  const tabTitlesByWorkspace = new Map<string, { expiresAt: number; titles: Promise<Map<string, string>> }>()
+  const tabTitlesByWorkspace = new Map<string, { expiresAt: number; titles: Promise<Map<string, string>>; resolved?: Map<string, string> }>()
   const tabTitlesAbort = new AbortController()
   const scheduleTabTitleRead = createConcurrencyLimiter(MAX_TAB_TITLE_CONCURRENCY)
   function readTabTitles(workspace: WorkspaceRow, isFocused = false): Promise<Map<string, string>> {
@@ -965,15 +1189,30 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const cached = tabTitlesByWorkspace.get(workspace.id)
     const now = Date.now()
     if (cached && cached.expiresAt > now) return cached.titles
+    const ttlMs = isFocused ? TAB_TITLE_FOCUSED_TTL_MS : TAB_TITLE_BACKGROUND_TTL_MS
+    const runner = customTabTitleRunner ?? runOrcaJson
     // Host terminal titles describe the pane. Orca's public layout also exposes the tab label.
+    const entry: { expiresAt: number; titles: Promise<Map<string, string>>; resolved?: Map<string, string> } = {
+      expiresAt: now + ttlMs,
+      titles: Promise.resolve(new Map<string, string>())
+    }
     const titles = scheduleTabTitleRead(async () => {
       if (stopped || tabTitlesAbort.signal.aborted) return new Map<string, string>()
-      return await runOrcaJson([
-        'terminal', 'list', '--environment', 'local', '--worktree', `path:${workspace.path}`,
-        '--include-visual-layouts', '--limit', '50', '--json'
-      ], tabTitlesAbort.signal, 1000).then(parseOrcaTabTitles).catch(() => new Map<string, string>())
+      const parsed = await runner(
+        [
+          'terminal', 'list', '--environment', 'local', '--worktree', `path:${workspace.path}`,
+          '--include-visual-layouts', '--limit', '50', '--json'
+        ],
+        tabTitlesAbort.signal,
+        1000
+      )
+        .then(parseOrcaTabTitles)
+        .catch(() => new Map<string, string>())
+      entry.resolved = parsed
+      return parsed
     }, isFocused ? 1 : 0)
-    tabTitlesByWorkspace.set(workspace.id, { expiresAt: now + 15_000, titles })
+    entry.titles = titles
+    tabTitlesByWorkspace.set(workspace.id, entry)
     return titles
   }
 
@@ -1139,9 +1378,46 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             : undefined
         if (stopped) return null
         const terminalTitles = new Map((terminals ?? []).map((terminal) => [terminal.id, terminal.title]))
-        const tabTitles = workspace && response.agents.some((a) => a.terminalId)
-          ? await readTabTitles(workspace, isFocused)
-          : undefined
+        const needsTabTitleLookup = Boolean(
+          workspace &&
+            response.agents.some((a) => {
+              if (!a.terminalId) return false
+              const paneTitle = terminalTitles.get(a.terminalId)
+              if (paneTitle && !isGenericTerminalTabLabel(paneTitle)) return false
+              if (a.title && !isGenericTerminalTabLabel(a.title)) return false
+              const provider = mapOrcaAgentKind(a.agent)
+              if (provider && a.sessionId) {
+                const hRow = historyRows.get(`${provider}:${a.sessionId}`)
+                if (hRow?.title && !isGenericTerminalTabLabel(hRow.title)) return false
+              }
+              return true
+            })
+        )
+        let tabTitles: Map<string, string> | undefined
+        if (workspace && needsTabTitleLookup) {
+          if (!phase1Done) {
+            // Non-blocking during cold startup Phase 1: use any already-resolved cache and hydrate in background
+            const existingEntry = tabTitlesByWorkspace.get(workspace.id)
+            tabTitles = existingEntry?.resolved
+            void readTabTitles(workspace, isFocused).then((resolved) => {
+              if (stopped || resolved.size === 0 || !phase1Done) return
+              let updated = false
+              for (const live of runtime.liveAgents) {
+                if (live.workspaceId !== workspace.id || !live.terminalId) continue
+                const t = resolved.get(live.terminalId)
+                if (t && !isGenericTerminalTabLabel(t) && live.title !== t) {
+                  live.title = t
+                  updated = true
+                }
+              }
+              if (updated && !stopped) {
+                void publishSnapshot(false)
+              }
+            })
+          } else {
+            tabTitles = await readTabTitles(workspace, isFocused)
+          }
+        }
         if (stopped) return null
         const agents: OrcaLiveAgentInfo[] = []
         for (const a of response.agents) {
@@ -1414,6 +1690,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const write = histPersistChain.then(async () => {
       if (stopped && !allowWhenStopped) return
       if (!force && phase2Running) return
+      const now = Date.now()
+      const useDiskCache = diskCache.getEngine() !== 'memory-only'
+      if (useDiskCache) {
+        if (!force && now - lastDiskFlushMs < 15_000 && !scanner.hasDirtyDiskCache()) return
+        const flushed = scanner.flushToDiskCache(diskCache, now, latestFullSnapshot)
+        if (flushed) {
+          lastDiskFlushMs = now
+          if (!cleanedLegacyV7Storage) {
+            cleanedLegacyV7Storage = true
+            void orca.storage.delete(HISTORICAL_CACHE_STORAGE_KEY).catch(() => {})
+            void orca.storage.delete(LEGACY_HISTORICAL_CACHE_STORAGE_KEY).catch(() => {})
+          }
+        }
+        return
+      }
       await histPersister.flush(force)
     })
     histPersistChain = write
@@ -1479,6 +1770,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let backfillGeneration = 0
   let savedPanelTheme: PanelTheme | null = null
 
+  function getActivePanelViewSlice(): PanelViewSlice | null {
+    if (!hasPanelRequestedSlice) return null
+    return {
+      tab: activePanelTab,
+      scope: activePanelScope,
+      sourceFilter: activePanelSourceFilter,
+      sessionsScope: activeSessionsScope
+    }
+  }
+
   function buildSnapshotFromCurrentState(now = Date.now()): DashboardSnapshot {
     scanner.recordObservedOrcaAgents(runtime.liveAgents, now)
     const sessions = scanner.getSessions()
@@ -1493,7 +1794,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (savedPanelTheme !== null) {
       snap.theme = savedPanelTheme
     }
-    const bounded = boundDashboardSnapshotForIpc(snap)
+    if (!hadDiskCacheOnBoot && !phase2Done) {
+      snap.historyHydrating = true
+    } else {
+      delete snap.historyHydrating
+    }
+    latestFullSnapshot = sanitizeJsonValue(snap)
+    const bounded = boundDashboardSnapshotForIpc(latestFullSnapshot)
     latestSnapshot = bounded
     return bounded
   }
@@ -1507,15 +1814,29 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     })
   }
 
-  async function publishSnapshot(forceHistFlush: boolean): Promise<DashboardSnapshot> {
+  async function publishSnapshot(
+    forceHistFlush: boolean,
+    options?: { forcePost?: boolean }
+  ): Promise<DashboardSnapshot> {
     const snap = buildSnapshotFromCurrentState()
     if (stopped) return snap
-    try {
-      orca.panels.post('dashboard.updated', snap)
-    } catch {
-      // Ignore if no panels are open
+    const fullSnap = latestFullSnapshot ?? snap
+    const outbound = hasPanelRequestedSlice
+      ? sliceDashboardSnapshotForView(fullSnap, getActivePanelViewSlice())
+      : snap
+    const contentHash = computeSnapshotContentHash(outbound)
+    const shouldForcePost = Boolean(options?.forcePost || pendingForcePost)
+    pendingForcePost = false
+    if (shouldForcePost || contentHash !== lastPostedHash) {
+      lastPostedHash = contentHash
+      lastPostedAtMs = snap.generatedAt
+      try {
+        orca.panels.post('dashboard.updated', outbound)
+      } catch {
+        // Ignore if no panels are open
+      }
     }
-    scheduleStatusBarUpdate(snap)
+    scheduleStatusBarUpdate(fullSnap)
     if (!stopped) {
       void flushHistoricalCache(forceHistFlush).catch(() => {
         // Ignore background historical cache flush failure
@@ -1541,6 +1862,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       })
       if (stopped || gen !== backfillGeneration) return
+      phase2Done = true
       await publishSnapshot(true)
     } catch (err) {
       if (!stopped) {
@@ -1549,6 +1871,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     } finally {
       if (gen === backfillGeneration) {
         phase2Running = false
+        phase2Done = true
       }
     }
   }
@@ -1557,16 +1880,35 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const startupGen = backfillGeneration
     try {
       if (stopped || backfillGeneration !== startupGen) return null
+      if (pendingDiskIndexHydration) {
+        pendingDiskIndexHydration = false
+        const diskLoaded = scanner.hydrateFromDiskCache(diskCache)
+        if (diskLoaded.transcripts.length > 0 || diskLoaded.agySummaries.length > 0) {
+          hadDiskCacheOnBoot = true
+        } else if (pendingLegacyHistCache) {
+          scanner.hydrateHistoricalCache(pendingLegacyHistCache)
+          if (scanner.getSessions().length > 0 && diskCache.getEngine() !== 'memory-only') {
+            scanner.markAllDiskEntriesDirty()
+          }
+        }
+        pendingLegacyHistCache = null
+      }
+      if (stopped || backfillGeneration !== startupGen) return null
       await refreshWorkspaceAndAgents(true)
       resolveInitialWorkspaces?.()
       resolveInitialWorkspaces = null
       if (stopped || backfillGeneration !== startupGen) return null
       refreshHistory(true)
       const now = Date.now()
+      const savedAt = scanner.getDiskCacheLastSavedAtMs()
+      const phase1MinMtimeMs =
+        hadDiskCacheOnBoot && savedAt > 0
+          ? Math.max(now - HOT_PASS_WINDOW_MS, savedAt - 60_000)
+          : now - HOT_PASS_WINDOW_MS
       await scanner.scanAsync({
-        forceFullDiscovery: true,
+        forceFullDiscovery: !hadDiskCacheOnBoot,
         now,
-        minMtimeMs: now - HOT_PASS_WINDOW_MS,
+        minMtimeMs: phase1MinMtimeMs,
         sortNewestFirst: true,
         shouldStop: () => stopped || backfillGeneration !== startupGen,
         yieldBudgetMs: SCAN_YIELD_BUDGET_MS,
@@ -1597,7 +1939,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   async function computeAndPublish(
     forceFullScan = false,
-    options?: { hotOnly?: boolean }
+    options?: { hotOnly?: boolean; refreshWorkspacesList?: boolean; forcePost?: boolean }
   ): Promise<DashboardSnapshot> {
     if (stopped) return latestSnapshot ?? buildSnapshotFromCurrentState()
     if (refreshInFlight) {
@@ -1626,7 +1968,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       if (stopped) return latestSnapshot ?? buildSnapshotFromCurrentState()
       const runGen = backfillGeneration
-      await refreshWorkspaceAndAgents(forceFullScan)
+      await refreshWorkspaceAndAgents(forceFullScan || Boolean(options?.refreshWorkspacesList))
       if (stopped || (!effectiveHotOnly && backfillGeneration !== runGen)) {
         return latestSnapshot ?? buildSnapshotFromCurrentState()
       }
@@ -1644,7 +1986,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         return latestSnapshot ?? buildSnapshotFromCurrentState()
       }
       refreshHistory(forceFullScan)
-      return await publishSnapshot(false)
+      return await publishSnapshot(false, options?.forcePost ? { forcePost: true } : undefined)
     })()
 
     refreshInFlight = run
@@ -1692,6 +2034,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   await loadSettings()
 
   let hadQuotaCache = false
+  let diskLoadedLastSnapshot: DashboardSnapshot | null = null
   try {
     const [cachedPricing, cachedHist, cachedQuotas, savedLocale, rawTheme] = await Promise.all([
       orca.storage.get(PRICING_STORAGE_KEY),
@@ -1701,23 +2044,111 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       orca.storage.get(WORKER_THEME_STORAGE_KEY)
     ])
     if (cachedPricing) pricing.loadFromCache(cachedPricing)
-    if (cachedHist) scanner.hydrateHistoricalCache(cachedHist)
     if (cachedQuotas) quotas.loadFromCache(cachedQuotas)
     hadQuotaCache = Boolean(cachedQuotas)
     if (typeof savedLocale === 'string' && savedLocale.trim()) {
       currentLocale = savedLocale.trim()
     }
     savedPanelTheme = parseStoredTheme(rawTheme)
+
+    // Fast-path (<3ms): read ONLY `last_snapshot` on activate() so first dashboard.get resolves in <5ms,
+    // deferring full transcript_index + agy_summary_cache hydration to Phase 1 via setImmediate!
+    const fastSnap = diskCache.loadLastSnapshotOnly()
+    if (fastSnap?.snapshot) {
+      const snapDisabled = new Set(fastSnap.snapshot.disabledAgents ?? [])
+      const disabledMatches =
+        snapDisabled.size === disabledAgents.size &&
+        [...disabledAgents].every((a) => snapDisabled.has(a))
+      if (disabledMatches) {
+        diskLoadedLastSnapshot = fastSnap.snapshot
+        hadDiskCacheOnBoot = fastSnap.hasIndexData
+      }
+      pendingDiskIndexHydration = true
+      pendingLegacyHistCache = cachedHist ?? null
+    } else {
+      const diskLoaded = scanner.hydrateFromDiskCache(diskCache)
+      hadDiskCacheOnBoot = diskLoaded.transcripts.length > 0 || diskLoaded.agySummaries.length > 0
+      if (!hadDiskCacheOnBoot && cachedHist) {
+        scanner.hydrateHistoricalCache(cachedHist)
+        if (scanner.getSessions().length > 0 && diskCache.getEngine() !== 'memory-only') {
+          scanner.markAllDiskEntriesDirty()
+        }
+      }
+    }
   } catch {
     // Proceed cleanly on cold start
   }
 
   if (hadQuotaCache && disabledAgents.size > 0) await persistQuotaCache()
+  if (disabledAgents.size > 0) {
+    diskCache.purgeDisabledAgents(disabledAgents)
+  }
+
+  function applyOptionalViewInput(input?: {
+    tab?: ViewTab
+    scope?: ScopeMode
+    sourceFilter?: SourceFilterMode
+    sessionsScope?: ScopeMode
+  }): boolean {
+    if (!input) return false
+    let changed = false
+    if (input.tab && VALID_TABS.includes(input.tab)) {
+      if (activePanelTab !== input.tab) changed = true
+      activePanelTab = input.tab
+      hasPanelRequestedSlice = true
+    }
+    if (input.scope === 'all' || input.scope === 'worktree') {
+      if (activePanelScope !== input.scope) changed = true
+      activePanelScope = input.scope
+    }
+    if (
+      input.sourceFilter === 'all' ||
+      input.sourceFilter === 'orca' ||
+      input.sourceFilter === 'external'
+    ) {
+      if (activePanelSourceFilter !== input.sourceFilter) changed = true
+      activePanelSourceFilter = input.sourceFilter
+    }
+    if (input.sessionsScope === 'all' || input.sessionsScope === 'worktree') {
+      if (activeSessionsScope !== input.sessionsScope) changed = true
+      activeSessionsScope = input.sessionsScope
+    }
+    return changed
+  }
+
+  function formatReplyForDashboardGet(
+    fullSnap: DashboardSnapshot,
+    input?: {
+      tab?: ViewTab
+      scope?: ScopeMode
+      sourceFilter?: SourceFilterMode
+      sessionsScope?: ScopeMode
+    }
+  ): DashboardSnapshot {
+    const reply = !input?.tab
+      ? boundDashboardSnapshotForIpc(fullSnap)
+      : sliceDashboardSnapshotForView(fullSnap, {
+          tab: input.tab,
+          scope: input.scope ?? activePanelScope,
+          sourceFilter: input.sourceFilter ?? activePanelSourceFilter,
+          sessionsScope: input.sessionsScope ?? activeSessionsScope
+        })
+    if (Boolean(input?.tab) === hasPanelRequestedSlice) {
+      lastPostedHash = computeSnapshotContentHash(reply)
+    }
+    return reply
+  }
 
   // Register Panel RPC handlers
   disposables.push(
     orca.panels.handle('dashboard.get', async (input) => {
-      if (stopped) return latestSnapshot ?? buildSnapshotFromCurrentState()
+      if (stopped) {
+        const snap = latestFullSnapshot ?? latestSnapshot ?? buildSnapshotFromCurrentState()
+        return formatReplyForDashboardGet(snap, input)
+      }
+      if (applyOptionalViewInput(input)) {
+        lastPostedHash = null
+      }
       const requestedLocale = typeof input?.locale === 'string' ? input.locale.trim() : ''
       if (requestedLocale && requestedLocale !== currentLocale) {
         currentLocale = requestedLocale
@@ -1729,46 +2160,62 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
               // Ignore storage error
             })
           })
-          if (latestSnapshot) {
-            scheduleStatusBarUpdate(latestSnapshot)
+          if (latestFullSnapshot ?? latestSnapshot) {
+            scheduleStatusBarUpdate((latestFullSnapshot ?? latestSnapshot)!)
           }
         }
       }
-      if (stopped) return latestSnapshot ?? buildSnapshotFromCurrentState()
+      if (stopped) {
+        const snap = latestFullSnapshot ?? latestSnapshot ?? buildSnapshotFromCurrentState()
+        return formatReplyForDashboardGet(snap, input)
+      }
       if (input?.forceScan) {
-        return await computeAndPublish(true)
+        lastPostedHash = null
+        await computeAndPublish(true)
+        const snap = latestFullSnapshot ?? latestSnapshot ?? buildSnapshotFromCurrentState()
+        return formatReplyForDashboardGet(snap, input)
       }
       if (latestSnapshot !== null) {
-        const snapshotAgeMs = Date.now() - latestSnapshot.generatedAt
+        const fullSnap = latestFullSnapshot ?? latestSnapshot
+        const snapshotAgeMs = Date.now() - (lastPostedAtMs || fullSnap.generatedAt)
         const isStale = snapshotAgeMs >= Math.max(1000, livePollSeconds * 1000)
-        const focusChanged = latestSnapshot.workspace.id !== runtime.focusedId
-        if (!refreshInFlight && phase1Done) {
+        const focusChanged = fullSnap.workspace.id !== runtime.focusedId
+        if (phase1Done) {
           if (focusChanged) {
-            setImmediate(() => {
-              if (stopped || refreshInFlight) return
-              void computeAndPublish(false, phase2Running ? { hotOnly: true } : undefined).catch(() => {
-                // Ignore background workspace-context refresh error
+            if (!refreshInFlight) {
+              setImmediate(() => {
+                if (stopped || refreshInFlight) return
+                void computeAndPublish(false, phase2Running ? { hotOnly: true } : undefined).catch(() => {
+                  // Ignore background workspace-context refresh error
+                })
               })
-            })
+            }
           } else if (!phase2Running && isStale) {
-            setImmediate(() => {
-              if (stopped || refreshInFlight) return
-              void computeAndPublish(false).catch(() => {
-                // Ignore background refresh error
+            pendingForcePost = true
+            if (!refreshInFlight) {
+              setImmediate(() => {
+                if (stopped || refreshInFlight) return
+                void computeAndPublish(false, { forcePost: true }).catch(() => {
+                  // Ignore background refresh error
+                })
               })
-            })
+            }
           }
         }
-        return latestSnapshot
+        return formatReplyForDashboardGet(fullSnap, input)
       }
       if (!phase1Done && phase1Promise) {
         await phase1Promise
       }
-      if (stopped) return latestSnapshot ?? buildSnapshotFromCurrentState()
-      if (latestSnapshot !== null) {
-        return latestSnapshot
+      if (stopped) {
+        const snap = latestFullSnapshot ?? latestSnapshot ?? buildSnapshotFromCurrentState()
+        return formatReplyForDashboardGet(snap, input)
       }
-      return await computeAndPublish(false)
+      if (latestSnapshot !== null) {
+        return formatReplyForDashboardGet(latestFullSnapshot ?? latestSnapshot, input)
+      }
+      await computeAndPublish(false)
+      return formatReplyForDashboardGet(latestFullSnapshot ?? latestSnapshot!, input)
     })
   )
 
@@ -1781,7 +2228,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       if (!phase1Done && phase1Promise) await phase1Promise
       if (stopped) return { generatedAt: now, agent: null }
-      scanner.refreshJournal(now, 800)
+      scanner.refreshJournalForLiveAgent(now, sessionKey, 800)
       scanner.recordObservedOrcaAgents(runtime.liveAgents, now)
       const sessions = scanner.pollHotFiles(now, sessionKey, { allowSyncFallback: false })
       const journal = getSessionIndex()
@@ -1845,6 +2292,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         if (latestSnapshot) {
           latestSnapshot = { ...latestSnapshot, theme: nextTheme }
         }
+        if (latestFullSnapshot) {
+          latestFullSnapshot = { ...latestFullSnapshot, theme: nextTheme }
+        }
+        lastPostedHash = null
         return { ok: true, theme: nextTheme }
       } catch {
         return { ok: false, theme: savedPanelTheme ?? 'orca' }
@@ -1858,12 +2309,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         return {
           tab: activePanelTab,
           scope: activePanelScope,
+          sourceFilter: activePanelSourceFilter,
+          sessionsScope: activeSessionsScope,
           locale: null,
           liveAgentKey: activeLiveAgentKey
         }
       }
+      const prevTab = activePanelTab
+      let viewChanged = applyOptionalViewInput(input)
       if (input?.tab && VALID_TABS.includes(input.tab)) {
-        activePanelTab = input.tab
         if (input.tab !== 'live' && input.liveAgentKey === undefined) {
           activeLiveAgentKey = null
         }
@@ -1875,11 +2329,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             ? rawKey.trim()
             : null
         if (activeLiveAgentKey !== null) {
+          if (prevTab !== 'live') viewChanged = true
           activePanelTab = 'live'
         }
-      }
-      if (input?.scope === 'all' || input?.scope === 'worktree') {
-        activePanelScope = input.scope
       }
       const localeToSend =
         typeof input?.locale === 'string' && input.locale.trim() ? input.locale.trim() : undefined
@@ -1889,6 +2341,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const viewPayload = sanitizeJsonValue({
         tab: activePanelTab,
         scope: activePanelScope,
+        sourceFilter: activePanelSourceFilter,
+        sessionsScope: activeSessionsScope,
         locale: localeToSend ?? null,
         liveAgentKey: activeLiveAgentKey
       })
@@ -1899,8 +2353,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           // Ignore if panel not open
         }
       }
-      if (!stopped && latestSnapshot) {
-        await updateStatusBar(latestSnapshot)
+      if (!stopped && viewChanged && latestFullSnapshot) {
+        // Immediately push the newly selected tab/scope/source slice from memory (<5ms, zero disk I/O)
+        const sliced = sliceDashboardSnapshotForView(latestFullSnapshot, getActivePanelViewSlice())
+        lastPostedHash = computeSnapshotContentHash(sliced)
+        try {
+          orca.panels.post('dashboard.updated', sliced)
+        } catch {
+          // Ignore if panel not open
+        }
+      }
+      if (!stopped && (latestFullSnapshot ?? latestSnapshot)) {
+        await updateStatusBar((latestFullSnapshot ?? latestSnapshot)!)
       }
       if (!stopped && activePanelTab === 'quotas' && quotas.needsRefresh()) {
         void refreshQuotasAndPersist(false).then(() => {
@@ -1936,7 +2400,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       )
       if (isUnknownFocused && focusedNorm) seenLocalWorkspacePaths.add(focusedNorm)
       refreshBotOwnershipInBackground(isUnknownFocused)
-      await computeAndPublish(true, !phase1Done || phase2Running ? { hotOnly: true } : undefined)
+      // Never forceFullScan on workspace focus change: refresh roster + hot files only without canceling Phase 2.
+      await computeAndPublish(false, { hotOnly: true, refreshWorkspacesList: true })
     })
   )
 
@@ -1946,7 +2411,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const createdNorm = normalizeWorktreePathForBotMap(ev?.path)
       if (createdNorm) seenLocalWorkspacePaths.add(createdNorm)
       refreshBotOwnershipInBackground(true)
-      await computeAndPublish(true, !phase1Done || phase2Running ? { hotOnly: true } : undefined)
+      try {
+        await refreshWorkspaces()
+      } catch {
+        // Ignore transient workspace.list error
+      }
+      await computeAndPublish(false, { hotOnly: true })
     })
   )
 
@@ -1967,7 +2437,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       runtime.liveAgents = runtime.liveAgents.filter((agent) => agent.workspaceId !== workspaceId)
       if (lastReadContext?.workspaceId === workspaceId) lastReadContext = null
       contextRevision++
-      await computeAndPublish(true, !phase1Done || phase2Running ? { hotOnly: true } : undefined)
+      await computeAndPublish(false, { hotOnly: true })
     })
   )
 
@@ -2041,8 +2511,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           return !(kind && disabledAgents.has(kind))
         })
       )
-      // Drop cached quota data of providers that were just switched off.
+      // Drop cached quota & disk index data of providers that were just switched off.
       void persistQuotaCache()
+      if (disabledAgents.size > 0) {
+        diskCache.purgeDisabledAgents(disabledAgents)
+      }
+      lastPostedHash = null
       if ([...disabledAgents].some((a) => !wasDisabled.has(a))) void flushHistoricalCache(true)
       scheduleTimers()
       syncQuotaWarmupTimer()
@@ -2064,17 +2538,28 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     })
   )
 
-  // Build an immediate in-memory snapshot from hydrated caches (<5ms) so activate() never blocks
-  // and panel opens return cached history/quotas instantaneously before Phase 1 completes.
-  // On a blank first boot (no hydrated history or quota cache), keep latestSnapshot = null so
-  // dashboard.get awaits Phase 1's hot pass instead of flashing an empty placeholder.
-  const hasHydratedCache =
-    scanner.getSessions().length > 0 || quotas.getSnapshot([], pricing).source === 'cache'
-  if (hasHydratedCache) {
-    try {
-      buildSnapshotFromCurrentState()
-    } catch (err) {
-      orca.log(`initial cached snapshot build failed: ${err instanceof Error ? err.message : String(err)}`)
+  // Build an immediate in-memory snapshot from persisted last_snapshot or hydrated caches (<5ms)
+  // so activate() never blocks and panel opens return cached history/quotas instantaneously.
+  // On a blank first boot (no disk cache, no hydrated history/quota cache), keep latestSnapshot = null
+  // so dashboard.get awaits Phase 1's hot pass instead of flashing an empty placeholder.
+  if (diskLoadedLastSnapshot) {
+    const hydratedSnap: DashboardSnapshot = {
+      ...diskLoadedLastSnapshot,
+      ...(savedPanelTheme !== null ? { theme: savedPanelTheme } : {}),
+      disabledAgents: [...disabledAgents]
+    }
+    delete hydratedSnap.historyHydrating
+    latestFullSnapshot = sanitizeJsonValue(hydratedSnap)
+    latestSnapshot = boundDashboardSnapshotForIpc(latestFullSnapshot)
+  } else {
+    const hasHydratedCache =
+      scanner.getSessions().length > 0 || quotas.getSnapshot([], pricing).source === 'cache'
+    if (hasHydratedCache) {
+      try {
+        buildSnapshotFromCurrentState()
+      } catch (err) {
+        orca.log(`initial cached snapshot build failed: ${err instanceof Error ? err.message : String(err)}`)
+      }
     }
   }
 
@@ -2131,14 +2616,27 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     await flushHistoricalCache(true, true)
     await Promise.allSettled([quotaPersistChain, histPersistChain])
+    diskCache.close()
   }
 
   scheduleTimers()
-  // Launch non-blocking two-phase startup (Phase 1 hot pass -> Phase 2 time-sliced 65-day backfill)
+  // Launch non-blocking two-phase startup via setImmediate so activate() returns and the first
+  // dashboard.get RPC can resolve immediately (<5ms) from cached snapshot before Phase 1 runs.
   initialWorkspacesReady = new Promise<void>((resolve) => {
     resolveInitialWorkspaces = resolve
   })
-  phase1Promise = runStartupPhase1()
+  phase1Promise = new Promise<DashboardSnapshot | null>((resolve) => {
+    setImmediate(() => {
+      if (stopped) {
+        resolveInitialWorkspaces?.()
+        resolveInitialWorkspaces = null
+        phase1Done = true
+        resolve(latestSnapshot)
+        return
+      }
+      void runStartupPhase1().then(resolve, () => resolve(latestSnapshot))
+    })
+  })
   refreshBotOwnershipInBackground(true)
 
   if (pricing.needsSync(pricingSyncHours)) {

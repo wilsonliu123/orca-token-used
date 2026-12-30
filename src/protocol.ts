@@ -448,6 +448,8 @@ export interface DashboardSnapshot {
   disabledAgents?: AgentKind[]
   /** Persisted panel theme stored in plugin `storage:own` when explicitly set. */
   theme?: PanelTheme
+  /** True only during blank cold start while Phase 2 65-day history backfill is still running. */
+  historyHydrating?: boolean
   live: {
     tokens: TokenBreakdown
     tps: TpsStats
@@ -473,7 +475,14 @@ export interface LiveAgentPollResult {
 declare module 'orca' {
   interface PluginRequests {
     'dashboard.get': {
-      input: { forceScan?: boolean; locale?: string }
+      input: {
+        forceScan?: boolean
+        locale?: string
+        tab?: ViewTab
+        scope?: ScopeMode
+        sourceFilter?: SourceFilterMode
+        sessionsScope?: ScopeMode
+      }
       output: DashboardSnapshot
     }
     'agent.livePoll': {
@@ -497,10 +506,19 @@ declare module 'orca' {
       output: { ok: boolean; theme: PanelTheme }
     }
     'view.set': {
-      input: { tab?: ViewTab; scope?: ScopeMode; locale?: string; liveAgentKey?: string | null }
+      input: {
+        tab?: ViewTab
+        scope?: ScopeMode
+        sourceFilter?: SourceFilterMode
+        sessionsScope?: ScopeMode
+        locale?: string
+        liveAgentKey?: string | null
+      }
       output: {
         tab: ViewTab
         scope: ScopeMode
+        sourceFilter?: SourceFilterMode
+        sessionsScope?: ScopeMode
         locale: string | null
         liveAgentKey: string | null
       }
@@ -512,6 +530,8 @@ declare module 'orca' {
     'view.changed': {
       tab?: ViewTab
       scope?: ScopeMode
+      sourceFilter?: SourceFilterMode
+      sessionsScope?: ScopeMode
       locale?: string | null
       liveAgentKey?: string | null
     }

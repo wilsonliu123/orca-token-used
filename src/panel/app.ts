@@ -1879,7 +1879,8 @@ function renderSessionsView(
   _collapsedGroups: CollapsedGroups = {},
   sourceFilter: SourceFilterMode = 'all',
   sessionsScope: ScopeMode = 'worktree',
-  sessionsSort: SessionsSortMode = 'newest'
+  sessionsSort: SessionsSortMode = 'newest',
+  isSliceLoading = false
 ): string {
   const baseSessions =
     sessionsScope === 'all' ? (snap.sessionsAll ?? snap.sessions) : snap.sessions
@@ -1962,6 +1963,9 @@ function renderSessionsView(
   `
 
   if (list.length === 0) {
+    if (isSliceLoading) {
+      return `${summaryStrip}<div class="tp-stats-chart-sec" style="min-height:36px"><span class="tp-hydrating-bar" data-tp-hydrating-bar="1" aria-hidden="true"></span></div>`
+    }
     const emptyMsg = sessionsScope === 'all' ? msg.noSessionsAll : msg.noSessionsInWorktree
     return `${summaryStrip}<div class="tp-empty">${escapeHtml(emptyMsg)}</div>`
   }
@@ -2053,7 +2057,8 @@ function renderPeriodView(
   scope: ScopeMode,
   msg: UiMessages,
   breakdown: StatsBreakdownMode = 'agent',
-  sourceFilter: SourceFilterMode = 'all'
+  sourceFilter: SourceFilterMode = 'all',
+  isSliceLoading = false
 ): string {
   const chartHeader =
     periodKey === 'day'
@@ -2070,10 +2075,14 @@ function renderPeriodView(
   }
 
   const scopePeriods = snap.periods[scope]
-  const hasNonOrcaInScope = (['day', 'week', 'month'] as const).some((p) => {
-    const pr = scopePeriods[p].provenance
-    return Boolean(pr && (pr.external.tokens > 0 || pr.cli.tokens > 0))
-  })
+  const hasAnyProvenanceObj = (['day', 'week', 'month'] as const).some((p) =>
+    Boolean(scopePeriods[p].provenance)
+  )
+  const hasNonOrcaInScope =
+    (['day', 'week', 'month'] as const).some((p) => {
+      const pr = scopePeriods[p].provenance
+      return Boolean(pr && (pr.external.tokens > 0 || pr.cli.tokens > 0))
+    }) || (!hasAnyProvenanceObj && Boolean(snap.periodsBySource))
   const sourceFilterStripHtml =
     hasNonOrcaInScope || sourceFilter !== 'all'
       ? renderSourceFilterStripHtml(sourceFilter, msg)
@@ -2139,8 +2148,14 @@ function renderPeriodView(
     </div>
   `
 
+  const isPeriodHydrating = Boolean(
+    ((snap.historyHydrating && (periodKey === 'week' || periodKey === 'month')) || isSliceLoading) &&
+      period.tokens.total <= 0
+  )
+
   const chartCard = `
     <div class="tp-stats-chart-sec">
+      ${isPeriodHydrating ? '<span class="tp-hydrating-bar" data-tp-hydrating-bar="1" aria-hidden="true"></span>' : ''}
       <div class="tp-stats-chart-hdr">
         <div class="tp-kpi-label">${escapeHtml(chartHeader)}</div>
         ${chartLegendHtml}
@@ -2360,7 +2375,13 @@ function renderPeriodView(
     ${mixBandHtml}
     <div class="tp-stats-breakdown-sec">
       ${breakdownSwitchHtml}
-      ${period.tokens.total <= 0 || !rowsHtml ? `<div class="tp-empty" style="margin-top:6px">${escapeHtml(msg.noPeriodData)}</div>` : rowsHtml}
+      ${
+        period.tokens.total <= 0 || !rowsHtml
+          ? isPeriodHydrating
+            ? ''
+            : `<div class="tp-empty" style="margin-top:6px">${escapeHtml(msg.noPeriodData)}</div>`
+          : rowsHtml
+      }
     </div>
   `
 }
@@ -3131,6 +3152,8 @@ interface DashboardShellParams {
   finishingEntries?: readonly FinishingRacerEntry[]
   slotBySessionKey?: ReadonlyMap<string, number>
   isRefreshing?: boolean
+  showSyncDot?: boolean
+  isSliceLoading?: boolean
   isRefreshingQuotas?: boolean
   isSyncingPricing?: boolean
   quotasError?: string | null
@@ -3146,6 +3169,7 @@ interface DashboardShellParts {
   normalizedTheme: PanelTheme
   themeMenuOpen: boolean
   isRefreshing: boolean
+  showSyncDot: boolean
   anyWorking: boolean
   primaryNavEntries: PrimaryNavEntry[]
   mainBodyHtml: string
@@ -3256,7 +3280,8 @@ function renderDashboardShellParts(params: DashboardShellParams): DashboardShell
         collapsedGroups,
         sourceFilter,
         sessionsScope,
-        sessionsSort
+        sessionsSort,
+        Boolean(params.isSliceLoading)
       )
     } else if (tab === 'quotas') {
       mainBodyHtml = renderQuotasView(
@@ -3276,7 +3301,8 @@ function renderDashboardShellParts(params: DashboardShellParams): DashboardShell
         scope,
         msg,
         statsBreakdown,
-        sourceFilter
+        sourceFilter,
+        Boolean(params.isSliceLoading)
       )
     }
 
@@ -3312,6 +3338,7 @@ function renderDashboardShellParts(params: DashboardShellParams): DashboardShell
     normalizedTheme,
     themeMenuOpen: Boolean(themeMenuOpen),
     isRefreshing: Boolean(isRefreshing),
+    showSyncDot: Boolean(params.showSyncDot),
     anyWorking,
     primaryNavEntries,
     mainBodyHtml,
@@ -3328,6 +3355,7 @@ function renderDashboardShellFromParts(
     normalizedTheme,
     themeMenuOpen,
     isRefreshing,
+    showSyncDot,
     anyWorking,
     primaryNavEntries,
     mainBodyHtml,
@@ -3357,7 +3385,7 @@ function renderDashboardShellFromParts(
           title="${escapeHtml(msg.refreshTooltip)}"
           aria-label="${escapeHtml(msg.refreshTooltip)}"
         >
-          ${REFRESH_ICON_SVG}
+          ${REFRESH_ICON_SVG}${showSyncDot ? '<span class="tp-sync-dot" data-tp-sync-dot="1" aria-hidden="true"></span>' : ''}
         </button>
       </div>
     </header>
@@ -3654,6 +3682,202 @@ export interface PanelRenderSignatureInput {
   quotasRevision: number
   cockpitPinnedSourceId?: string | null
   cockpitProviderMenuOpen?: boolean
+  showSyncDot?: boolean
+  isSliceLoading?: boolean
+}
+
+function isEmptyPeriodStub(period: PeriodSummary | undefined): boolean {
+  if (!period) return true
+  return (
+    period.tokens.total === 0 &&
+    period.buckets.length === 0 &&
+    period.byAgent.length === 0 &&
+    (period.byModel?.length ?? 0) === 0 &&
+    (period.byProject?.length ?? 0) === 0 &&
+    (period.byBot?.length ?? 0) === 0
+  )
+}
+
+/**
+ * Merges an incoming view-sliced `DashboardSnapshot` with the previously cached client snapshot
+ * so hidden-tab empty stubs never overwrite previously loaded data (preventing empty-state flash
+ * on tab/scope switches) while always honoring authoritative data for the active view.
+ */
+export function mergeDashboardSnapshotSlice(
+  prev: DashboardSnapshot | null,
+  next: DashboardSnapshot,
+  activeView: {
+    tab: ViewTab
+    scope: ScopeMode
+    sourceFilter: SourceFilterMode
+    sessionsScope: ScopeMode
+  }
+): DashboardSnapshot {
+  if (!prev) return next
+  const sameWorkspace =
+    prev.workspace.id === next.workspace.id && prev.workspace.path === next.workspace.path
+  const prevDis = (prev.disabledAgents ?? []).join(',')
+  const nextDis = (next.disabledAgents ?? []).join(',')
+  if (!sameWorkspace || prevDis !== nextDis) return next
+
+  const mergedLive =
+    activeView.tab !== 'live' &&
+    next.live.agents.length === 0 &&
+    next.live.subagents.length === 0 &&
+    (prev.live.agents.length > 0 || prev.live.subagents.length > 0)
+      ? {
+          ...next.live,
+          agents: prev.live.agents,
+          subagents: prev.live.subagents
+        }
+      : next.live
+
+  const mergedSessions =
+    (activeView.tab !== 'sessions' || activeView.sessionsScope !== 'worktree') &&
+    next.sessions.length === 0 &&
+    prev.sessions.length > 0
+      ? prev.sessions
+      : next.sessions
+
+  const mergedSessionsAll =
+    (activeView.tab !== 'sessions' || activeView.sessionsScope !== 'all') &&
+    (!next.sessionsAll || next.sessionsAll.length === 0) &&
+    prev.sessionsAll &&
+    prev.sessionsAll.length > 0
+      ? prev.sessionsAll
+      : next.sessionsAll
+
+  const mergedQuotas = next.quotas ?? prev.quotas
+
+  const mergeScopePeriods = (
+    prevScoped: DashboardSnapshot['periods'],
+    nextScoped: DashboardSnapshot['periods'],
+    sourceKey: 'all' | 'orca' | 'external'
+  ): DashboardSnapshot['periods'] => {
+    const mergeSide = (sc: ScopeMode) => {
+      const out = { ...nextScoped[sc] }
+      for (const pk of ['day', 'week', 'month'] as const) {
+        const isActiveCell =
+          activeView.tab === pk &&
+          activeView.scope === sc &&
+          activeView.sourceFilter === sourceKey
+        if (!isActiveCell && isEmptyPeriodStub(nextScoped[sc][pk]) && !isEmptyPeriodStub(prevScoped[sc][pk])) {
+          out[pk] = {
+            ...prevScoped[sc][pk],
+            ...(nextScoped[sc][pk].provenance ? { provenance: nextScoped[sc][pk].provenance } : {})
+          }
+        }
+      }
+      return out
+    }
+    return { all: mergeSide('all'), worktree: mergeSide('worktree') }
+  }
+
+  const mergedPeriods = mergeScopePeriods(prev.periods, next.periods, 'all')
+  const mergedPeriodsBySource =
+    next.periodsBySource && prev.periodsBySource
+      ? {
+          orca: mergeScopePeriods(prev.periodsBySource.orca, next.periodsBySource.orca, 'orca'),
+          external: mergeScopePeriods(
+            prev.periodsBySource.external,
+            next.periodsBySource.external,
+            'external'
+          )
+        }
+      : next.periodsBySource
+
+  return {
+    ...next,
+    live: mergedLive,
+    sessions: mergedSessions,
+    ...(mergedSessionsAll !== undefined ? { sessionsAll: mergedSessionsAll } : {}),
+    ...(mergedQuotas !== undefined ? { quotas: mergedQuotas } : {}),
+    periods: mergedPeriods,
+    ...(mergedPeriodsBySource !== undefined ? { periodsBySource: mergedPeriodsBySource } : {})
+  }
+}
+
+function buildSnapshotContentSignature(
+  snap: DashboardSnapshot | null,
+  tab: ViewTab,
+  scope: ScopeMode,
+  sourceFilter: SourceFilterMode,
+  sessionsScope: ScopeMode
+): string {
+  if (!snap) return 'null'
+  const ws = snap.workspace
+  const wsSig = `${ws.id ?? ''}|${ws.project ?? ''}|${ws.name ?? ''}|${ws.branch ?? ''}|${ws.path ?? ''}`
+  const disabledSig = (snap.disabledAgents ?? []).join(',')
+  const dayTok = snap.periods.all.day.tokens
+  const liveSig = `${snap.live.tokens.total}|${snap.live.tokens.costUsd}|${snap.live.tokens.costUnavailable ? 1 : 0}|${snap.live.tokens.hasUnpricedCost ? 1 : 0}|${dayTok.total}|${dayTok.costUsd}|${dayTok.costUnavailable ? 1 : 0}|${dayTok.hasUnpricedCost ? 1 : 0}|${snap.live.tps.liveTps}|${snap.live.tps.avgTps}|${snap.live.tps.peakTps}|${snap.live.agents.length}|${snap.live.subagents.length}`
+
+  let tabDataSig = ''
+  if (tab === 'live') {
+    const mapCard = (c: LiveAgentCard) =>
+      `${c.sessionKey}:${c.state}:${c.title}:${c.modelLabel}:${c.tokens.total}:${c.tokens.costUsd}:${c.tokens.costUnavailable ? 1 : 0}:${c.tokens.hasUnpricedCost ? 1 : 0}:${c.liveOutRate}:${c.liveInRate}:${c.updatedAt}:${c.terminalId ?? ''}:${c.botName ?? ''}:${c.backgroundTasks?.length ?? 0}`
+    tabDataSig =
+      snap.live.agents.map(mapCard).join(';') +
+      '||' +
+      snap.live.subagents.map(mapCard).join(';') +
+      '||' +
+      (snap.quotas?.providers ?? [])
+        .map(
+          (p) =>
+            `${p.provider}:${p.status}:${p.session?.usedPercent ?? ''}:${p.session?.resetsAt ?? ''}:${p.weekly?.usedPercent ?? ''}:${p.weekly?.resetsAt ?? ''}:${p.local.window5h.totalTokens}:${p.local.window7d.totalTokens}:${p.pools.map((pl) => `${pl.id}=${pl.session?.usedPercent ?? ''}@${pl.session?.resetsAt ?? ''}/${pl.weekly?.usedPercent ?? ''}@${pl.weekly?.resetsAt ?? ''}`).join(',')}`
+        )
+        .join(';')
+  } else if (tab === 'sessions') {
+    const list = sessionsScope === 'all' ? (snap.sessionsAll ?? snap.sessions) : snap.sessions
+    tabDataSig =
+      `${list.length}|${Boolean(snap.periodsBySource)}|` +
+      list
+        .map(
+          (s) =>
+            `${s.agent}:${s.sessionId}:${s.updatedAt}:${s.active ? 1 : 0}:${s.modelLabel}:${s.tokens.total}:${s.tokens.cacheRead}:${s.tokens.costUsd}:${s.tokens.costUnavailable ? 1 : 0}:${s.tokens.hasUnpricedCost ? 1 : 0}:${s.tps.avgTps}:${s.title}:${s.botName ?? ''}:${s.provenanceBucket ?? ''}:${s.provenanceClient ?? ''}:${s.provenanceLabel ?? ''}`
+        )
+        .join(';')
+  } else if (tab === 'quotas') {
+    tabDataSig = (snap.quotas?.providers ?? [])
+      .map(
+        (p) =>
+          `${p.provider}:${p.status}:${p.error ?? ''}:${p.accountEmail ?? ''}:${p.session?.usedPercent ?? ''}:${p.session?.resetsAt ?? ''}:${p.weekly?.usedPercent ?? ''}:${p.weekly?.resetsAt ?? ''}:${p.accounts.length}:${p.local.window5h.totalTokens}:${p.local.window5h.costUsd}:${p.local.window5h.costUnavailable ? 1 : 0}:${p.local.window7d.totalTokens}:${p.local.window7d.costUsd}:${p.local.window7d.costUnavailable ? 1 : 0}:${p.local.cacheHitRate7d ?? ''}:${p.pools.map((pl) => `${pl.id}=${pl.session?.usedPercent ?? ''}@${pl.session?.resetsAt ?? ''}/${pl.weekly?.usedPercent ?? ''}@${pl.weekly?.resetsAt ?? ''}`).join(',')}`
+      )
+      .join(';')
+  } else {
+    const period = resolvePeriodForSource(snap, scope, tab, sourceFilter)
+    const pr = period.provenance
+    const provSig = pr
+      ? `${pr.orca.tokens}/${pr.orca.costUsd}|${pr.external.tokens}/${pr.external.costUsd}|${pr.cli.tokens}/${pr.cli.costUsd}`
+      : ''
+    const bucketsSig = period.buckets
+      .map(
+        (b) =>
+          `${b.startMs}:${b.totalTokens}:${b.costUsd}:${b.byAgent.claude ?? 0}/${b.byAgent.codex ?? 0}/${b.byAgent.antigravity ?? 0}/${b.byAgent.gemini ?? 0}`
+      )
+      .join(';')
+    const modelsSig = (period.byModel ?? [])
+      .map((m) => `${m.agent}:${m.modelLabel}:${m.tokens.total}:${m.tokens.costUsd}:${m.tokens.costUnavailable ? 1 : 0}`)
+      .join(';')
+    const projectsSig = (period.byProject ?? [])
+      .map((p) => `${p.projectKey}:${p.label}:${p.sessionCount}:${p.tokens.total}:${p.tokens.costUsd}:${p.tokens.costUnavailable ? 1 : 0}`)
+      .join(';')
+    const botsSig = (period.byBot ?? [])
+      .map((b) => `${b.botKey}:${b.label}:${b.sessionCount}:${b.tokens.total}:${b.tokens.costUsd}:${b.tokens.costUnavailable ? 1 : 0}`)
+      .join(';')
+    tabDataSig =
+      `${period.tokens.total}|${period.tokens.costUsd}|${period.tokens.costUnavailable ? 1 : 0}|${period.tokens.hasUnpricedCost ? 1 : 0}|${period.tokens.input}|${period.tokens.output}|${period.tokens.reasoning}|${period.tokens.cacheRead}|${period.tokens.cacheWrite}|${period.tps.avgTps}|${period.tps.peakTps}|${period.deltaPercent ?? ''}|${provSig}|${Boolean(snap.periodsBySource)}|` +
+      period.byAgent.map((a) => `${a.agent}:${a.tokens.total}:${a.tokens.costUsd}:${a.tokens.costUnavailable ? 1 : 0}:${a.topModel}`).join(';') +
+      '||' +
+      bucketsSig +
+      '||' +
+      modelsSig +
+      '||' +
+      projectsSig +
+      '||' +
+      botsSig
+  }
+
+  return `${wsSig}||${disabledSig}||${snap.theme ?? ''}||${snap.historyHydrating ? 1 : 0}||${liveSig}||${tabDataSig}`
 }
 
 export function computePanelRenderSignature(input: PanelRenderSignatureInput): string {
@@ -3673,9 +3897,15 @@ export function computePanelRenderSignature(input: PanelRenderSignatureInput): s
     .sort()
     .map((k) => `${k}=${input.collapsedGroups[k] ? 1 : 0}`)
     .join(',')
+  const contentSig = buildSnapshotContentSignature(
+    input.snap,
+    input.tab,
+    input.scope,
+    input.sourceFilter,
+    input.sessionsScope ?? 'worktree'
+  )
   return JSON.stringify([
-    input.snap?.generatedAt ?? null,
-    input.snap?.workspace?.id ?? null,
+    contentSig,
     quotasSig,
     pricingSig,
     input.tab,
@@ -3696,6 +3926,8 @@ export function computePanelRenderSignature(input: PanelRenderSignatureInput): s
     input.finishingSig ?? '',
     input.slotSig ?? '',
     input.isRefreshing,
+    Boolean(input.showSyncDot),
+    Boolean(input.isSliceLoading),
     input.isRefreshingQuotas,
     input.isSyncingPricing,
     input.quotasError,
@@ -3705,6 +3937,145 @@ export function computePanelRenderSignature(input: PanelRenderSignatureInput): s
     input.cockpitPinnedSourceId ?? null,
     Boolean(input.cockpitProviderMenuOpen)
   ])
+}
+
+function getRaceCarCanvasKey(canvas: HTMLCanvasElement, fallbackIdx: number): string {
+  const closestRunner =
+    typeof canvas.closest === 'function' ? canvas.closest<HTMLElement>('[data-race-agent-key]') : null
+  const agentKey =
+    closestRunner?.getAttribute?.('data-race-agent-key') ??
+    closestRunner?.dataset?.raceAgentKey ??
+    ''
+  const role = canvas.getAttribute('data-tp-car-role') ?? 'main'
+  const slot = canvas.getAttribute('data-tp-car-slot') ?? String(fallbackIdx)
+  const wingmanKey = canvas.getAttribute('data-tp-car-wingman-key') ?? ''
+  const suffix = wingmanKey ? `|${wingmanKey}` : ''
+  return agentKey ? `${agentKey}|${role}|${slot}${suffix}` : `idx:${fallbackIdx}|${role}|${slot}${suffix}`
+}
+
+/**
+ * Patches `mainEl.innerHTML` while preserving existing 3D cockpit, quota gauge,
+ * race track asphalt, and 3D F1 car `<canvas>` elements in place so 2s telemetry polls
+ * never tear down and repaint expensive procedural HiDPI textures unnecessarily.
+ */
+export function patchMainBodyPreservingCanvases(mainEl: HTMLElement, nextHtml: string): void {
+  let preservedLive: HTMLCanvasElement | null = null
+  const preservedQuotas = new Map<string, HTMLCanvasElement>()
+  const preservedAsphalts: HTMLCanvasElement[] = []
+  const preservedRaceCars = new Map<string, HTMLCanvasElement[]>()
+
+  if (typeof mainEl.querySelector === 'function') {
+    preservedLive = mainEl.querySelector<HTMLCanvasElement>('canvas[data-tp-cockpit-canvas="live"]')
+  }
+  if (typeof mainEl.querySelectorAll === 'function') {
+    for (const el of Array.from(
+      mainEl.querySelectorAll<HTMLCanvasElement>('canvas[data-tp-quota-gauge-canvas]')
+    )) {
+      const id = el.getAttribute('data-tp-quota-gauge-canvas')
+      if (id) preservedQuotas.set(id, el)
+    }
+    for (const el of Array.from(
+      mainEl.querySelectorAll<HTMLCanvasElement>('canvas[data-tp-race-asphalt="1"]')
+    )) {
+      preservedAsphalts.push(el)
+    }
+    const oldCars = Array.from(
+      mainEl.querySelectorAll<HTMLCanvasElement>('canvas[data-tp-race-car-canvas="1"]')
+    )
+    for (let i = 0; i < oldCars.length; i++) {
+      const key = getRaceCarCanvasKey(oldCars[i], i)
+      const list = preservedRaceCars.get(key)
+      if (list) list.push(oldCars[i])
+      else preservedRaceCars.set(key, [oldCars[i]])
+    }
+  }
+
+  mainEl.innerHTML = nextHtml
+
+  const swapCanvas = (fresh: HTMLCanvasElement, prev: HTMLCanvasElement) => {
+    if (typeof fresh.replaceWith === 'function') {
+      fresh.replaceWith(prev)
+    } else if (fresh.parentNode && typeof fresh.parentNode.replaceChild === 'function') {
+      fresh.parentNode.replaceChild(prev, fresh)
+    }
+  }
+
+  if (preservedLive && typeof mainEl.querySelector === 'function') {
+    const freshLive = mainEl.querySelector<HTMLCanvasElement>('canvas[data-tp-cockpit-canvas="live"]')
+    if (freshLive && freshLive !== preservedLive) {
+      const ariaLabel = freshLive.getAttribute('aria-label')
+      if (ariaLabel !== null) preservedLive.setAttribute('aria-label', ariaLabel)
+      swapCanvas(freshLive, preservedLive)
+    }
+  }
+
+  if (preservedQuotas.size > 0 && typeof mainEl.querySelectorAll === 'function') {
+    for (const freshQuota of Array.from(
+      mainEl.querySelectorAll<HTMLCanvasElement>('canvas[data-tp-quota-gauge-canvas]')
+    )) {
+      const id = freshQuota.getAttribute('data-tp-quota-gauge-canvas')
+      const prev = id ? preservedQuotas.get(id) : undefined
+      if (!prev || prev === freshQuota) continue
+      for (const attr of [
+        'data-tp-quota-5h-mode',
+        'data-tp-quota-7d-mode',
+        'data-tp-quota-5h-label',
+        'data-tp-quota-7d-label',
+        'aria-label'
+      ]) {
+        const v = freshQuota.getAttribute(attr)
+        if (v !== null) prev.setAttribute(attr, v)
+      }
+      swapCanvas(freshQuota, prev)
+    }
+  }
+
+  if (preservedAsphalts.length > 0 && typeof mainEl.querySelectorAll === 'function') {
+    const freshAsphalts = Array.from(
+      mainEl.querySelectorAll<HTMLCanvasElement>('canvas[data-tp-race-asphalt="1"]')
+    )
+    const count = Math.min(preservedAsphalts.length, freshAsphalts.length)
+    for (let i = 0; i < count; i++) {
+      const fresh = freshAsphalts[i]
+      const prev = preservedAsphalts[i]
+      if (!prev || prev === fresh) continue
+      for (const attr of ['class', 'data-tp-lane-count', 'data-tp-stage-height', 'aria-hidden']) {
+        const v = fresh.getAttribute(attr)
+        if (v !== null) prev.setAttribute(attr, v)
+      }
+      swapCanvas(fresh, prev)
+    }
+  }
+
+  if (preservedRaceCars.size > 0 && typeof mainEl.querySelectorAll === 'function') {
+    const freshCars = Array.from(
+      mainEl.querySelectorAll<HTMLCanvasElement>('canvas[data-tp-race-car-canvas="1"]')
+    )
+    for (let i = 0; i < freshCars.length; i++) {
+      const fresh = freshCars[i]
+      const key = getRaceCarCanvasKey(fresh, i)
+      const queue = preservedRaceCars.get(key)
+      const prev = queue && queue.length > 0 ? queue.shift() : undefined
+      if (!prev || prev === fresh) continue
+      for (const attr of [
+        'class',
+        'data-tp-car-state',
+        'data-tp-car-role',
+        'data-tp-car-braking',
+        'data-tp-car-slot',
+        'data-tp-car-wingman-key',
+        'data-tp-car-color',
+        'data-tp-car-color-auto',
+        'data-tp-car-perspective',
+        'aria-label'
+      ]) {
+        const v = fresh.getAttribute(attr)
+        if (v !== null) prev.setAttribute(attr, v)
+        else if (typeof prev.removeAttribute === 'function') prev.removeAttribute(attr)
+      }
+      swapCanvas(fresh, prev)
+    }
+  }
 }
 
 let activeDocumentKeydownHandler: ((ev: KeyboardEvent) => void) | null = null
@@ -3782,11 +4153,20 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
   let collapsedGroups: Record<string, boolean> = {}
   let cockpitPinnedSourceId: string | null = null
   let cockpitProviderMenuOpen = false
-  let liveCockpitEntry: { canvas: HTMLCanvasElement; ctrl: CockpitGaugeController } | null = null
+  let liveCockpitEntry: {
+    canvas: HTMLCanvasElement
+    ctrl: CockpitGaugeController
+    lastDrawSig: string
+  } | null = null
   const quotaGaugeEntries = new Map<
     string,
-    { canvas: HTMLCanvasElement; ctrl: CockpitGaugeController }
+    { canvas: HTMLCanvasElement; ctrl: CockpitGaugeController; lastDrawSig: string }
   >()
+  let showSyncDot = false
+  let syncDotShownAtMs = 0
+  let syncDotDelayTimer: ReturnType<typeof setTimeout> | null = null
+  let syncDotHideTimer: ReturnType<typeof setTimeout> | null = null
+  let activeWindowFocusHandler: (() => void) | null = null
 
   interface StreamSecSample {
     outTarget: number
@@ -3959,60 +4339,118 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
     quotaGaugeEntries.clear()
   }
 
-  function patchMainBodyPreservingCanvases(mainEl: HTMLElement, nextHtml: string): void {
-    let preservedLive: HTMLCanvasElement | null = null
-    const preservedQuotas = new Map<string, HTMLCanvasElement>()
-
-    if (typeof mainEl.querySelector === 'function') {
-      preservedLive = mainEl.querySelector<HTMLCanvasElement>('canvas[data-tp-cockpit-canvas="live"]')
+  function stopSyncDotTimers(): void {
+    if (syncDotDelayTimer !== null) {
+      clearTimeout(syncDotDelayTimer)
+      syncDotDelayTimer = null
     }
-    if (typeof mainEl.querySelectorAll === 'function') {
-      for (const el of Array.from(
-        mainEl.querySelectorAll<HTMLCanvasElement>('canvas[data-tp-quota-gauge-canvas]')
-      )) {
-        const id = el.getAttribute('data-tp-quota-gauge-canvas')
-        if (id) preservedQuotas.set(id, el)
-      }
+    if (syncDotHideTimer !== null) {
+      clearTimeout(syncDotHideTimer)
+      syncDotHideTimer = null
     }
+  }
 
-    mainEl.innerHTML = nextHtml
-
-    if (preservedLive && typeof mainEl.querySelector === 'function') {
-      const freshLive = mainEl.querySelector<HTMLCanvasElement>('canvas[data-tp-cockpit-canvas="live"]')
-      if (freshLive && freshLive !== preservedLive) {
-        const ariaLabel = freshLive.getAttribute('aria-label')
-        if (ariaLabel !== null) preservedLive.setAttribute('aria-label', ariaLabel)
-        if (typeof freshLive.replaceWith === 'function') {
-          freshLive.replaceWith(preservedLive)
-        } else if (freshLive.parentNode && typeof freshLive.parentNode.replaceChild === 'function') {
-          freshLive.parentNode.replaceChild(preservedLive, freshLive)
-        }
+  function syncHydratingDotState(hydrating: boolean): void {
+    const SYNC_DOT_DELAY_MS = 250
+    const SYNC_DOT_MIN_DWELL_MS = 350
+    if (hydrating) {
+      if (syncDotHideTimer !== null) {
+        clearTimeout(syncDotHideTimer)
+        syncDotHideTimer = null
       }
+      if (!showSyncDot && syncDotDelayTimer === null) {
+        syncDotDelayTimer = setTimeout(() => {
+          syncDotDelayTimer = null
+          if (typeof window === 'undefined' || typeof document === 'undefined') return
+          if (!snapshot?.historyHydrating) return
+          showSyncDot = true
+          syncDotShownAtMs = Date.now()
+          renderApp()
+        }, SYNC_DOT_DELAY_MS)
+      }
+      return
     }
+    if (syncDotDelayTimer !== null) {
+      clearTimeout(syncDotDelayTimer)
+      syncDotDelayTimer = null
+    }
+    if (!showSyncDot) return
+    const elapsed = Date.now() - syncDotShownAtMs
+    const remaining = Math.max(0, SYNC_DOT_MIN_DWELL_MS - elapsed)
+    if (remaining === 0) {
+      showSyncDot = false
+    } else if (syncDotHideTimer === null) {
+      syncDotHideTimer = setTimeout(() => {
+        syncDotHideTimer = null
+        if (typeof window === 'undefined' || typeof document === 'undefined') return
+        showSyncDot = false
+        renderApp()
+      }, remaining)
+    }
+  }
 
-    if (preservedQuotas.size > 0 && typeof mainEl.querySelectorAll === 'function') {
-      for (const freshQuota of Array.from(
-        mainEl.querySelectorAll<HTMLCanvasElement>('canvas[data-tp-quota-gauge-canvas]')
-      )) {
-        const id = freshQuota.getAttribute('data-tp-quota-gauge-canvas')
-        const prev = id ? preservedQuotas.get(id) : undefined
-        if (!prev || prev === freshQuota) continue
-        for (const attr of [
-          'data-tp-quota-5h-mode',
-          'data-tp-quota-7d-mode',
-          'data-tp-quota-5h-label',
-          'data-tp-quota-7d-label',
-          'aria-label'
-        ]) {
-          const v = freshQuota.getAttribute(attr)
-          if (v !== null) prev.setAttribute(attr, v)
+  function getCurrentViewSliceParams(): {
+    tab: ViewTab
+    scope: ScopeMode
+    sourceFilter: SourceFilterMode
+    sessionsScope: ScopeMode
+  } {
+    return {
+      tab: currentTab,
+      scope: currentScope,
+      sourceFilter: currentSourceFilter,
+      sessionsScope
+    }
+  }
+
+  let pendingViewSliceKey: string | null = null
+
+  function getCurrentViewSliceKey(): string {
+    return `${currentTab}|${currentScope}|${currentSourceFilter}|${sessionsScope}`
+  }
+
+  function isCurrentViewEmptyStub(snap: DashboardSnapshot | null): boolean {
+    if (!snap) return false
+    if (currentTab === 'live') {
+      return snap.live.agents.length === 0 && snap.live.subagents.length === 0
+    }
+    if (currentTab === 'sessions') {
+      const list = sessionsScope === 'all' ? (snap.sessionsAll ?? snap.sessions) : snap.sessions
+      return list.length === 0
+    }
+    if (currentTab === 'quotas') {
+      return !snap.quotas
+    }
+    return isEmptyPeriodStub(resolvePeriodForSource(snap, currentScope, currentTab, currentSourceFilter))
+  }
+
+  function syncWorkerViewSlice(): void {
+    if (typeof window.orca === 'undefined' || typeof window.orca.plugin?.request !== 'function') {
+      return
+    }
+    const sliceKey = getCurrentViewSliceKey()
+    const shouldHoldEmptyFlash = isCurrentViewEmptyStub(snapshot)
+    try {
+      const res = window.orca.plugin.request('view.set', getCurrentViewSliceParams())
+      if (res && typeof (res as Promise<unknown>).then === 'function') {
+        if (shouldHoldEmptyFlash) {
+          pendingViewSliceKey = sliceKey
         }
-        if (typeof freshQuota.replaceWith === 'function') {
-          freshQuota.replaceWith(prev)
-        } else if (freshQuota.parentNode && typeof freshQuota.parentNode.replaceChild === 'function') {
-          freshQuota.parentNode.replaceChild(prev, freshQuota)
-        }
+        void (res as Promise<unknown>)
+          .catch(() => {
+            // Ignore transient view.set error on mock hosts
+          })
+          .finally(() => {
+            if (pendingViewSliceKey === sliceKey) {
+              pendingViewSliceKey = null
+              if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+                renderApp()
+              }
+            }
+          })
       }
+    } catch {
+      // Ignore sync request failure in minimal test harnesses
     }
   }
 
@@ -4046,16 +4484,20 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
           ? (resolved.window7d.percent ?? 0)
           : Math.round(resolved.window7d.valueNorm * 100)
 
+      const liveDrawSig = JSON.stringify([currentTheme, isLight, reduced, tps, q5, q7, liveData])
       if (liveCockpitEntry && liveCockpitEntry.canvas === liveCanvas) {
-        liveCockpitEntry.ctrl.setRenderData({ liveData })
-        liveCockpitEntry.ctrl.setVisualConfig({
-          theme: currentTheme,
-          isLight,
-          prefersReducedMotion: reduced
-        })
-        liveCockpitEntry.ctrl.setTargets({ tps, q5, q7 })
-        if (!liveCockpitEntry.ctrl.isAnimating()) {
-          liveCockpitEntry.ctrl.renderNow()
+        if (liveCockpitEntry.lastDrawSig !== liveDrawSig) {
+          liveCockpitEntry.lastDrawSig = liveDrawSig
+          liveCockpitEntry.ctrl.setRenderData({ liveData })
+          liveCockpitEntry.ctrl.setVisualConfig({
+            theme: currentTheme,
+            isLight,
+            prefersReducedMotion: reduced
+          })
+          liveCockpitEntry.ctrl.setTargets({ tps, q5, q7 })
+          if (!liveCockpitEntry.ctrl.isAnimating()) {
+            liveCockpitEntry.ctrl.renderNow()
+          }
         }
       } else {
         if (liveCockpitEntry) {
@@ -4069,7 +4511,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
           prefersReducedMotion: reduced,
           liveData
         })
-        liveCockpitEntry = { canvas: liveCanvas, ctrl }
+        liveCockpitEntry = { canvas: liveCanvas, ctrl, lastDrawSig: liveDrawSig }
         ctrl.setTargets({ tps, q5, q7 })
         if (!ctrl.isAnimating()) {
           ctrl.renderNow()
@@ -4146,16 +4588,20 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
         }
 
         const existing = quotaGaugeEntries.get(id)
+        const quotaDrawSig = JSON.stringify([currentTheme, isLight, reduced, q5, q7, quotaData])
         if (existing && existing.canvas === canvas) {
-          existing.ctrl.setRenderData({ quotaData })
-          existing.ctrl.setVisualConfig({
-            theme: currentTheme,
-            isLight,
-            prefersReducedMotion: reduced
-          })
-          existing.ctrl.setTargets({ tps: 0, q5, q7 })
-          if (!existing.ctrl.isAnimating()) {
-            existing.ctrl.renderNow()
+          if (existing.lastDrawSig !== quotaDrawSig) {
+            existing.lastDrawSig = quotaDrawSig
+            existing.ctrl.setRenderData({ quotaData })
+            existing.ctrl.setVisualConfig({
+              theme: currentTheme,
+              isLight,
+              prefersReducedMotion: reduced
+            })
+            existing.ctrl.setTargets({ tps: 0, q5, q7 })
+            if (!existing.ctrl.isAnimating()) {
+              existing.ctrl.renderNow()
+            }
           }
         } else {
           const ctrl = createCockpitGaugeController({
@@ -4166,7 +4612,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
             prefersReducedMotion: reduced,
             quotaData
           })
-          quotaGaugeEntries.set(id, { canvas, ctrl })
+          quotaGaugeEntries.set(id, { canvas, ctrl, lastDrawSig: quotaDrawSig })
           ctrl.setTargets({ tps: 0, q5, q7 })
           if (!ctrl.isAnimating()) {
             ctrl.renderNow()
@@ -4230,9 +4676,12 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
 
   function acceptSnapshot(nextSnap: DashboardSnapshot): boolean {
     if (snapshot && nextSnap.generatedAt < snapshot.generatedAt) return false
-    snapshot = nextSnap
-    syncThemeFromWorkerSnapshot(nextSnap)
-    syncRaceFinishAnimations(nextSnap, Date.now())
+    pendingViewSliceKey = null
+    const merged = mergeDashboardSnapshotSlice(snapshot, nextSnap, getCurrentViewSliceParams())
+    snapshot = merged
+    syncHydratingDotState(Boolean(merged.historyHydrating))
+    syncThemeFromWorkerSnapshot(merged)
+    syncRaceFinishAnimations(merged, Date.now())
     return true
   }
 
@@ -4959,6 +5408,8 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
       finishingSig,
       slotSig,
       isRefreshing,
+      showSyncDot,
+      isSliceLoading: pendingViewSliceKey === getCurrentViewSliceKey(),
       isRefreshingQuotas,
       isSyncingPricing,
       quotasError,
@@ -4996,6 +5447,8 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
       finishingEntries: activeFinishingList,
       slotBySessionKey,
       isRefreshing,
+      showSyncDot,
+      isSliceLoading: pendingViewSliceKey === getCurrentViewSliceKey(),
       isRefreshingQuotas,
       isSyncingPricing,
       quotasError,
@@ -5061,6 +5514,19 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
         }
         if (refreshBtn.getAttribute('aria-label') !== parts.msg.refreshTooltip) {
           refreshBtn.setAttribute('aria-label', parts.msg.refreshTooltip)
+        }
+        const existingDot =
+          typeof refreshBtn.querySelector === 'function'
+            ? refreshBtn.querySelector<HTMLElement>('[data-tp-sync-dot]')
+            : null
+        if (parts.showSyncDot && !existingDot && typeof document.createElement === 'function') {
+          const dot = document.createElement('span')
+          dot.className = 'tp-sync-dot'
+          dot.setAttribute('data-tp-sync-dot', '1')
+          dot.setAttribute('aria-hidden', 'true')
+          refreshBtn.appendChild(dot)
+        } else if (!parts.showSyncDot && existingDot) {
+          existingDot.remove()
         }
       }
       themeSwitcherChanged = nextThemeSwitcherSignature !== lastThemeSwitcherSignature
@@ -5525,6 +5991,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
           // Ignore
         }
         syncLiveStreamEngines()
+        syncWorkerViewSlice()
         renderApp()
       }
       return
@@ -5539,6 +6006,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
       } catch {
         // Ignore
       }
+      syncWorkerViewSlice()
       renderApp()
       return
     }
@@ -5553,6 +6021,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
       } catch {
         // Ignore
       }
+      syncWorkerViewSlice()
       renderApp()
       return
     }
@@ -5581,6 +6050,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
         } catch {
           // Ignore
         }
+        syncWorkerViewSlice()
         renderApp()
       }
       return
@@ -5619,7 +6089,8 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
         } else {
           const nextSnap = await window.orca.plugin.request('dashboard.get', {
             forceScan: false,
-            locale: resolveEffectiveLocale()
+            locale: resolveEffectiveLocale(),
+            ...getCurrentViewSliceParams()
           })
           acceptSnapshot(nextSnap)
           snapshot = { ...(snapshot ?? nextSnap), quotas: freshQuotas }
@@ -5649,7 +6120,8 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
           const [snapRes, quotasRes] = await Promise.allSettled([
             window.orca.plugin.request('dashboard.get', {
               forceScan: true,
-              locale: resolveEffectiveLocale()
+              locale: resolveEffectiveLocale(),
+              ...getCurrentViewSliceParams()
             }),
             window.orca.plugin.request('quotas.refresh', {})
           ])
@@ -5674,7 +6146,8 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
         } else {
           const nextSnap = await window.orca.plugin.request('dashboard.get', {
             forceScan: true,
-            locale: resolveEffectiveLocale()
+            locale: resolveEffectiveLocale(),
+            ...getCurrentViewSliceParams()
           })
           if (acceptSnapshot(nextSnap) && selectedLiveAgentKey && snapshot) {
             const hit = findLiveAgent(snapshot, selectedLiveAgentKey)
@@ -5701,7 +6174,8 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
         await window.orca.plugin.request('pricing.refresh', {})
         const nextSnap = await window.orca.plugin.request('dashboard.get', {
           forceScan: false,
-          locale: resolveEffectiveLocale()
+          locale: resolveEffectiveLocale(),
+          ...getCurrentViewSliceParams()
         })
         acceptSnapshot(nextSnap)
       } catch (err) {
@@ -6005,6 +6479,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
             // Ignore
           }
           syncLiveStreamEngines()
+          syncWorkerViewSlice()
           renderApp()
           const msg = getMessages(resolveEffectiveLocale())
           announceStatus(msg.tabs[currentTab])
@@ -6093,6 +6568,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
     stopFestiveExpiryTimer()
     stopFinishAnimTimer()
     stopStatusAnnounceTimer()
+    stopSyncDotTimers()
     cancelGlassFrameCallbacks()
     if (livePollTimer !== null) {
       clearInterval(livePollTimer)
@@ -6102,6 +6578,10 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
     if (localeSyncTimer !== null) {
       clearInterval(localeSyncTimer)
       localeSyncTimer = null
+    }
+    if (activeWindowFocusHandler && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('focus', activeWindowFocusHandler)
+      activeWindowFocusHandler = null
     }
     if (activeDocumentKeydownHandler === handleDocumentKeydown) {
       document.removeEventListener('keydown', handleDocumentKeydown)
@@ -6141,7 +6621,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
   if (typeof window.orca !== 'undefined') {
     let lastOrcaLocale = resolveEffectiveLocale()
 
-    localeSyncTimer = setInterval(() => {
+    const checkAndSyncLocale = (): void => {
       const nextLocale = resolveEffectiveLocale()
       if (nextLocale === lastOrcaLocale) return
       lastOrcaLocale = nextLocale
@@ -6151,7 +6631,14 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
 
       localeSyncInFlight = true
       void window.orca.plugin
-        .request('dashboard.get', { forceScan: false, locale: nextLocale })
+        .request('dashboard.get', {
+          forceScan: false,
+          locale: nextLocale,
+          tab: currentTab,
+          scope: currentScope,
+          sourceFilter: currentSourceFilter,
+          sessionsScope
+        })
         .then((nextSnap) => {
           if (!acceptSnapshot(nextSnap)) return
           renderApp()
@@ -6162,7 +6649,14 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
         .finally(() => {
           localeSyncInFlight = false
         })
-    }, 1000)
+    }
+
+    localeSyncTimer = setInterval(checkAndSyncLocale, 10_000)
+
+    if (typeof window.addEventListener === 'function') {
+      activeWindowFocusHandler = checkAndSyncLocale
+      window.addEventListener('focus', checkAndSyncLocale)
+    }
 
     window.orca.on('theme', () => {
       themeRevision++
@@ -6170,6 +6664,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
     })
 
     window.orca.plugin.on('dashboard.updated', (nextSnap) => {
+      checkAndSyncLocale()
       if (!acceptSnapshot(nextSnap)) return
       if (dropDisabledLiveDetail()) {
         renderApp()
@@ -6179,11 +6674,24 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
         quotasError = null
       }
       if (currentTab === 'live' && selectedLiveAgentKey) {
-        // Keep header emblem synced without tearing down the 60fps SVG stream
+        // Keep header emblem and sync-dot synced without tearing down the 60fps SVG stream
         const emblem = document.querySelector('.tp-brand-emblem')
         const anyWorking = nextSnap.live.agents.some((a) => a.state === 'working')
         if (emblem) {
           emblem.classList.toggle('tp-brand-live', anyWorking)
+        }
+        const refreshBtn = document.getElementById('btn-refresh')
+        if (refreshBtn) {
+          const existingDot = refreshBtn.querySelector('[data-tp-sync-dot]')
+          if (!showSyncDot && existingDot) {
+            existingDot.remove()
+          } else if (showSyncDot && !existingDot && typeof document.createElement === 'function') {
+            const dot = document.createElement('span')
+            dot.className = 'tp-sync-dot'
+            dot.setAttribute('data-tp-sync-dot', '1')
+            dot.setAttribute('aria-hidden', 'true')
+            refreshBtn.appendChild(dot)
+          }
         }
         if (nextSnap.generatedAt >= liveDetailGeneratedAt) {
           const updatedAgent = findLiveAgent(nextSnap, selectedLiveAgentKey)
@@ -6246,7 +6754,11 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
     void window.orca.plugin
       .request('dashboard.get', {
         forceScan: false,
-        locale: resolveEffectiveLocale()
+        locale: resolveEffectiveLocale(),
+        tab: currentTab,
+        scope: currentScope,
+        sourceFilter: currentSourceFilter,
+        sessionsScope
       })
       .then((snap) => {
         if (!acceptSnapshot(snap)) return

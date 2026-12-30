@@ -428,6 +428,7 @@ function renderRaceCar3DShellHtml(params: {
   slot: number
   visualState: RaceVisualState
   isWingman: boolean
+  wingmanKey?: string
   isBraking?: boolean
   isOrphan?: boolean
   festiveHat?: boolean
@@ -436,6 +437,10 @@ function renderRaceCar3DShellHtml(params: {
   const fallbackHex = resolveRaceCar3DSlotHex('orca-dark', params.slot)
   const brakingAttr = params.isBraking ? '1' : '0'
   const role = params.isWingman ? 'wingman' : 'main'
+  const wingmanKeyAttr =
+    params.isWingman && params.wingmanKey
+      ? ` data-tp-car-wingman-key="${escapeRaceHtml(params.wingmanKey)}"`
+      : ''
   const shellCls = [
     'tp-race-car-3d-shell',
     params.isWingman ? 'tp-race-car-3d-wingman' : '',
@@ -453,7 +458,7 @@ function renderRaceCar3DShellHtml(params: {
     isOverflow: params.isWingman ? false : undefined,
     festiveHat: params.festiveHat
   })
-  return `<span class="${shellCls}" data-tp-car-state="${params.visualState}"><canvas class="${canvasCls}" width="${dim.width}" height="${dim.height}" data-tp-race-car-canvas="1" data-tp-car-perspective="3q-3d" data-tp-car-state="${params.visualState}" data-tp-car-role="${role}" data-tp-car-slot="${params.slot}" data-tp-car-color="${fallbackHex}" data-tp-car-color-auto="1" data-tp-car-braking="${brakingAttr}" aria-hidden="true"></canvas>${svgOverlay}</span>`
+  return `<span class="${shellCls}" data-tp-car-state="${params.visualState}"><canvas class="${canvasCls}" width="${dim.width}" height="${dim.height}" data-tp-race-car-canvas="1" data-tp-car-perspective="3q-3d" data-tp-car-state="${params.visualState}" data-tp-car-role="${role}" data-tp-car-slot="${params.slot}"${wingmanKeyAttr} data-tp-car-color="${fallbackHex}" data-tp-car-color-auto="1" data-tp-car-braking="${brakingAttr}" aria-hidden="true"></canvas>${svgOverlay}</span>`
 }
 
 export function renderMascotSvg(
@@ -1324,7 +1329,7 @@ export function renderSessionRaceTrackHtml(
                 ? `<span class="tp-race-more" style="${slotCssVars}">+${overflowCount}</span>`
                 : ''
             }${visibleSubs
-              .map((child) => {
+              .map((child, subIdx) => {
                 const cm = mascotByKey.get(child.sessionKey) ?? leadMascot
                 return `<span class="tp-race-duckling">${renderRaceCar3DShellHtml({
                   mascot: cm,
@@ -1333,6 +1338,7 @@ export function renderSessionRaceTrackHtml(
                   slot: item.slot,
                   visualState,
                   isWingman: true,
+                  wingmanKey: child.sessionKey || String(subIdx),
                   isBraking: false,
                   festiveHat: false
                 })}</span>`

@@ -14,6 +14,7 @@ import {
   resolveSessionRunState,
   withoutDisabledLiveAgents
 } from './aggregator'
+import { DiskIndexCache } from './disk-cache'
 import {
   cleanConversationTitle,
   type JournalIndex,
@@ -5998,26 +5999,35 @@ describe('Issue #16: Non-blocking activate, time-sliced progressive scan, expand
 
       assert.deepEqual(worker1.refusals, [])
 
-      // Verify persisted historical cache has >220 files AND skip markers (both flag=1 helpers & flag=0 empties) AND compact size (<1 MB)
-      const persisted = host1.data().storage[HISTORICAL_CACHE_STORAGE_KEY] as {
-        files?: Record<string, unknown>
-        skipped?: Record<string, [number, number, string, 0 | 1]>
-      }
-      assert.ok(persisted && persisted.files, 'Historical cache must be persisted to storage')
-      const cachedFileCount = Object.keys(persisted.files).length
-      assert.ok(cachedFileCount >= 246, `Expected >=246 archived files cached (>220), got ${cachedFileCount}`)
-      const skippedValues = Object.values(persisted.skipped ?? {})
-      assert.ok(skippedValues.length >= 30, `Expected >=30 skipped helper/empty markers, got ${skippedValues.length}`)
+      // Verify persisted DiskIndexCache has >220 files AND skip markers (both flag=1 helpers & flag=0 empties)
+      // and legacy orca.storage historicalSessions.v7 is cleaned up (0 bytes in storage.json)
+      assert.equal(
+        host1.data().storage[HISTORICAL_CACHE_STORAGE_KEY],
+        undefined,
+        'Legacy historicalSessions.v7 must be cleared from orca.storage once DiskIndexCache persists'
+      )
+      const cacheReader = new DiskIndexCache({ homeDir: tmpHome })
+      const loadedDisk = cacheReader.load(now - 65 * 86_400_000)
+      const backingPath = cacheReader.getBackingFilePath()
+      cacheReader.close()
+      assert.ok(backingPath && fs.existsSync(backingPath), 'DiskIndexCache backing file must exist on disk')
+      const diskBytes = fs.statSync(backingPath!).size
       assert.ok(
-        skippedValues.filter((v) => v[3] === 1).length >= 15,
+        diskBytes > 0 && diskBytes <= 16 * 1024 * 1024,
+        `DiskIndexCache file must stay within 16 MiB cap, got ${diskBytes} bytes`
+      )
+      const cachedFiles = loadedDisk.transcripts.filter((t) => !t.isSkipped)
+      const skippedMarkers = loadedDisk.transcripts.filter((t) => t.isSkipped)
+      assert.ok(cachedFiles.length >= 246, `Expected >=246 archived files cached (>220), got ${cachedFiles.length}`)
+      assert.ok(skippedMarkers.length >= 30, `Expected >=30 skipped helper/empty markers, got ${skippedMarkers.length}`)
+      assert.ok(
+        skippedMarkers.filter((v) => Array.isArray(v.payload) && v.payload[3] === 1).length >= 15,
         'Internal helper files must be persisted with flag=1'
       )
       assert.ok(
-        skippedValues.filter((v) => v[3] === 0).length >= 15,
+        skippedMarkers.filter((v) => Array.isArray(v.payload) && v.payload[3] === 0).length >= 15,
         'Zero-turn empty files must be persisted with flag=0'
       )
-      const payloadBytes = Buffer.byteLength(JSON.stringify(persisted), 'utf8')
-      assert.ok(payloadBytes <= MAX_HISTORICAL_CACHE_BYTES, `Cache payload must stay <=920 KiB, got ${payloadBytes} bytes`)
 
       // Prove warm-start cache hit with ZERO re-reads of cached archived files & skip markers:
       // Replace one cached >7d archived file with same-length garbage + same mtime -> if re-read, totals would drop!
@@ -6041,7 +6051,7 @@ describe('Issue #16: Non-blocking activate, time-sliced progressive scan, expand
       fs.writeFileSync(targetSkipped.filePath, fakeTurn, 'utf8')
       fs.utimesSync(targetSkipped.filePath, targetSkipped.mtimeMs / 1000, targetSkipped.mtimeMs / 1000)
 
-      const host2 = makeHost({ [HISTORICAL_CACHE_STORAGE_KEY]: persisted })
+      const host2 = makeHost({})
       const worker2 = await mountWorker(workerModule, { host: host2 })
       try {
         const warmSnap = await worker2.request('dashboard.get', { forceScan: true })
@@ -6273,7 +6283,13 @@ try {
       try {
         const snap = await worker.request('dashboard.get', { forceScan: false })
         assert.ok(snap.live.agents.length >= 1)
-        const peak = Number(fs.readFileSync(peakFile, 'utf8')) || 0
+        // Phase 1 launches readTabTitles non-blocking in the background; wait briefly for subprocesses to execute
+        let peak = Number(fs.readFileSync(peakFile, 'utf8')) || 0
+        const waitDeadline = Date.now() + 1500
+        while (peak < 1 && Date.now() < waitDeadline) {
+          await new Promise((r) => setTimeout(r, 25))
+          peak = Number(fs.readFileSync(peakFile, 'utf8')) || 0
+        }
         assert.ok(peak >= 1, `Expected fake orca CLI to be invoked at least once, got peak=${peak}`)
         assert.ok(peak <= 3, `readTabTitles concurrency must be capped at <=3, observed peak=${peak}`)
       } finally {

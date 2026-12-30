@@ -6677,3 +6677,76 @@ html[data-tp-theme="aaa"] .tp-footer-sync-btn {
   min-height: 26px;
   font-size: 12px;
 }
+
+
+/* ============================================================================
+   Zero-CLS Progressive Hydration Indicators (sync dot + 2px top shimmer line)
+   ============================================================================ */
+
+#btn-refresh {
+  position: relative;
+}
+
+.tp-sync-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tp-accent);
+  pointer-events: none;
+  animation: tp-sync-dot-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes tp-sync-dot-pulse {
+  0%, 100% { opacity: 0.38; transform: scale(0.88); }
+  50% { opacity: 1; transform: scale(1.08); }
+}
+
+.tp-stats-chart-sec {
+  position: relative;
+  overflow: hidden;
+}
+
+.tp-hydrating-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--tp-accent) 78%, transparent) 50%,
+    transparent 100%
+  );
+  background-size: 200% 100%;
+  animation: tp-hydrating-shimmer 1.6s ease-in-out infinite;
+}
+
+@keyframes tp-hydrating-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+[data-tp-theme="aaa"] .tp-sync-dot,
+[data-tp-theme="aaa"] .tp-hydrating-bar {
+  animation: none;
+}
+
+[data-tp-theme="aaa"] .tp-hydrating-bar {
+  background: var(--tp-accent);
+  opacity: 0.7;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tp-sync-dot,
+  .tp-hydrating-bar {
+    animation: none;
+  }
+  .tp-hydrating-bar {
+    background: color-mix(in srgb, var(--tp-accent) 55%, transparent);
+  }
+}

@@ -3,10 +3,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import type { DiskAgySummaryEntry } from './disk-cache'
 import type { AgentKind } from './protocol'
 
 interface SqliteStatement {
-  all(): Array<Record<string, unknown>>
+  all(...params: unknown[]): Array<Record<string, unknown>>
 }
 
 interface SqliteReadOnlyDb {
@@ -121,10 +122,133 @@ export function inferAgentFromTerminalTitle(rawTitle: unknown): AgentKind | null
   if (typeof rawTitle !== 'string') return null
   const t = rawTitle.trim().toLowerCase()
   if (t === 'agy' || t.startsWith('agy ') || t === 'antigravity') return 'antigravity'
-  if (t === 'claude' || t.startsWith('claude ')) return 'claude'
+  if (
+    t === 'claude' ||
+    t.startsWith('claude ') ||
+    t === 'claude-agent-teams' ||
+    t.startsWith('claude-agent-teams ')
+  ) {
+    return 'claude'
+  }
   if (t === 'codex' || t.startsWith('codex ')) return 'codex'
   if (t === 'gemini' || t.startsWith('gemini ')) return 'gemini'
   return null
+}
+
+function isWithinAllowedRoots(candidate: string, allowedRoots: readonly string[]): boolean {
+  const resolvedCandidate = path.resolve(candidate)
+  for (const root of allowedRoots) {
+    const resolvedRoot = path.resolve(root)
+    const rel = path.relative(resolvedRoot, resolvedCandidate)
+    if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+      return true
+    }
+  }
+  return false
+}
+
+const MAX_OBSERVED_CLAUDE_CONFIG_BYTES = 256 * 1024
+const MAX_OBSERVED_CLAUDE_CONFIG_ENTRIES = 64
+
+function safeRealpath(p: string): string {
+  try {
+    return fs.realpathSync.native(p)
+  } catch {
+    return path.resolve(p)
+  }
+}
+
+function isDisallowedClaudeConfigRoot(resolvedDir: string, resolvedHome: string): boolean {
+  if (!resolvedDir) return true
+  if (path.parse(resolvedDir).root === resolvedDir) return true
+  if (resolvedDir === resolvedHome) return true
+  return false
+}
+
+/**
+ * Discovers all valid, deduplicated Claude Code config directories:
+ * 1. `<homeDir>/.claude`
+ * 2. `CLAUDE_CONFIG_DIR` env var (when set)
+ * 3. `<orcaDir>/claude-accounts/*` (Orca managed multi-account homes)
+ * 4. `<orcaDir>/claude-observed-config-dirs.json` (JSON `string[]` of observed config dirs)
+ */
+export function discoverClaudeConfigHomes(
+  homeDir = os.homedir(),
+  orcaDirs: readonly string[] = defaultOrcaAppDataDirs(homeDir),
+  envConfigDir = process.env.CLAUDE_CONFIG_DIR
+): string[] {
+  const resolvedHome = path.resolve(homeDir)
+  const realHome = safeRealpath(resolvedHome)
+  const scopedToCustomHome = resolvedHome !== path.resolve(os.homedir())
+  const allowedRoots = scopedToCustomHome
+    ? [resolvedHome, realHome, ...orcaDirs.map((d) => path.resolve(d)), ...orcaDirs.map(safeRealpath)]
+    : []
+  const rawCandidates: string[] = []
+
+  const pushCandidate = (dir: unknown): void => {
+    if (typeof dir !== 'string') return
+    const trimmed = dir.trim()
+    if (!trimmed || !path.isAbsolute(trimmed)) return
+    const resolved = path.resolve(trimmed)
+    if (isDisallowedClaudeConfigRoot(resolved, resolvedHome)) return
+    rawCandidates.push(resolved)
+  }
+
+  // Prefer explicit env var first, then Orca multi-account homes, observed config dirs, and default ~/.claude
+  pushCandidate(envConfigDir)
+
+  for (const orcaDir of orcaDirs) {
+    const accsDir = path.join(orcaDir, 'claude-accounts')
+    try {
+      if (fs.existsSync(accsDir)) {
+        for (const ent of fs.readdirSync(accsDir, { withFileTypes: true })) {
+          if (ent.isDirectory()) {
+            pushCandidate(path.join(accsDir, ent.name))
+          }
+        }
+      }
+    } catch {
+      // Ignore unreadable claude-accounts dir
+    }
+
+    const observedPath = path.join(orcaDir, 'claude-observed-config-dirs.json')
+    try {
+      const obsStat = fs.statSync(observedPath)
+      if (obsStat.isFile() && obsStat.size > 0 && obsStat.size <= MAX_OBSERVED_CLAUDE_CONFIG_BYTES) {
+        const parsed = JSON.parse(fs.readFileSync(observedPath, 'utf8')) as unknown
+        if (Array.isArray(parsed)) {
+          const limit = Math.min(parsed.length, MAX_OBSERVED_CLAUDE_CONFIG_ENTRIES)
+          for (let i = 0; i < limit; i++) {
+            pushCandidate(parsed[i])
+          }
+        }
+      }
+    } catch {
+      // Ignore unreadable or invalid claude-observed-config-dirs.json
+    }
+  }
+
+  rawCandidates.push(path.join(homeDir, '.claude'))
+
+  const seenKeys = new Set<string>()
+  const uniqueDirs: string[] = []
+  for (const candidate of rawCandidates) {
+    let realCandidate: string
+    try {
+      const st = fs.statSync(candidate)
+      if (!st.isDirectory()) continue
+      realCandidate = safeRealpath(candidate)
+    } catch {
+      continue
+    }
+    if (isDisallowedClaudeConfigRoot(realCandidate, realHome)) continue
+    if (scopedToCustomHome && !isWithinAllowedRoots(realCandidate, allowedRoots)) continue
+    const key = canonicalDirKey(realCandidate)
+    if (!key || seenKeys.has(key)) continue
+    seenKeys.add(key)
+    uniqueDirs.push(realCandidate)
+  }
+  return uniqueDirs
 }
 
 /**
@@ -162,7 +286,7 @@ export function isGenericTerminalTabLabel(raw: unknown, defaultTitle?: unknown):
 
   if (/^terminal(?:\s+\d+)?$/i.test(s)) return true
   if (
-    /^(agy|antigravity|claude|claude code|codex|openai codex|gemini|gemini cli|zsh|bash|fish|sh|dash|ksh|csh|tcsh|tmux|screen|pwsh|powershell|cmd|cmd\.exe|node|python|python3)$/i.test(
+    /^(agy|antigravity|claude|claude code|claude-agent-teams|codex|openai codex|gemini|gemini cli|zsh|bash|fish|sh|dash|ksh|csh|tcsh|tmux|screen|pwsh|powershell|cmd|cmd\.exe|node|python|python3)$/i.test(
       s
     )
   ) {
@@ -269,9 +393,17 @@ function readLocalCliConfiguredModels(
     }
   }
 
-  // 3) Claude Code
-  const claudeHomes = [...(accountHomes.get('claude') ?? []), path.join(homeDir, '.claude')]
-  for (const claudeHome of disabled.has('claude') ? [] : claudeHomes) {
+  // 3) Claude Code (including Orca claude-accounts/* and claude-observed-config-dirs.json)
+  const claudeHomes = disabled.has('claude')
+    ? []
+    : Array.from(
+        new Set([
+          ...(accountHomes.get('claude') ?? []),
+          ...discoverClaudeConfigHomes(homeDir, orcaDirs),
+          path.join(homeDir, '.claude')
+        ])
+      )
+  for (const claudeHome of claudeHomes) {
     try {
       const claudeSettingsPath = path.join(claudeHome, 'settings.json')
       if (!fs.existsSync(claudeSettingsPath)) continue
@@ -501,19 +633,69 @@ interface CachedSummaryDbEntry {
   walMtimeMs: number
   walSize: number
   shmHeaderHex: string
+  scopedIdsKey?: string
+  updatedAtMs?: number
   rows: CachedSummaryDbRow[]
 }
 
+export interface ReadOrcaJournalOptions {
+  /** Hot-poll mode: only check root dir mtime + recent/target slots instead of stat'ing all cold DBs. */
+  hotOnly?: boolean
+  /** Specific slot directories or DB paths that must always be checked (e.g. active live agents). */
+  targetSlotDirs?: ReadonlySet<string>
+  /** Skip opening uncached overflow DBs beyond cache hard limit unless explicitly targeted. */
+  skipOverflowReads?: boolean
+  /** Hot slot recency window in ms for `hotOnly` mode (defaults to 6 hours). */
+  hotWindowMs?: number
+  /** Cutoff timestamp (ms) below which cold DBs may be skipped/pruned when not targeted. */
+  cutoffMs?: number
+  /** Current epoch ms override (defaults to `Date.now()`). */
+  now?: number
+  /** When hydrated from disk cache on cold boot, trust cold slots (< hotWindowMs) without stat'ing all 2,400+ DBs synchronously. */
+  trustHydratedColdCache?: boolean
+  /** When true with `hotOnly` + `targetSlotDirs`, check ONLY the explicitly targeted slot dirs (e.g. 800ms livePoll). */
+  onlyTargetSlotDirs?: boolean
+}
+
 const DEFAULT_SUMMARY_DB_CACHE_BASE_LIMIT = 256
-const DEFAULT_SUMMARY_DB_CACHE_HARD_LIMIT = 2048
+const DEFAULT_SUMMARY_DB_CACHE_HARD_LIMIT = 8192
+const DEFAULT_HOT_SLOT_WINDOW_MS = 6 * 3600_000
 const WAL_INDEX_HDR_BYTES = 48
 const WAL_INDEX_HDR_DOUBLE_BYTES = WAL_INDEX_HDR_BYTES * 2
+const SQLITE_IN_CHUNK_SIZE = 400
 
 let summaryDbCacheBaseLimit = DEFAULT_SUMMARY_DB_CACHE_BASE_LIMIT
 let summaryDbCacheHardLimit = DEFAULT_SUMMARY_DB_CACHE_HARD_LIMIT
 const antigravitySummaryDbCache = new Map<string, CachedSummaryDbEntry>()
+const dirtySummaryDbPaths = new Set<string>()
+const deletedSummaryDbPaths = new Set<string>()
+const knownDbMtimeByPath = new Map<string, number>()
 let summaryDbCacheHits = 0
 let summaryDbCacheMisses = 0
+let summaryDbRowsReadTotal = 0
+let summaryDbCacheVersion = 0
+
+interface AgDirsDiscoveryMemo {
+  scopeKey: string
+  rootMtimes: Map<string, number>
+  allDirs: string[]
+  slotDirs: Set<string>
+  nonSlotDirs: string[]
+  historyDirCandidates: string[]
+}
+
+interface JournalHotMemo {
+  scopeKey: string
+  preferredKey: string
+  disabledKey: string
+  accountHomesKey: string
+  dbCacheVersion: number
+  historyStamp: string
+  index: JournalIndex
+}
+
+let agDirsMemo: AgDirsDiscoveryMemo | null = null
+let journalHotMemo: JournalHotMemo | null = null
 
 export function getAntigravitySummaryDbCacheStats(): {
   entries: number
@@ -527,10 +709,117 @@ export function getAntigravitySummaryDbCacheStats(): {
   }
 }
 
+export function getAntigravitySummaryDbRowsReadTotal(): number {
+  return summaryDbRowsReadTotal
+}
+
 export function clearAntigravitySummaryDbCache(): void {
   antigravitySummaryDbCache.clear()
+  dirtySummaryDbPaths.clear()
+  deletedSummaryDbPaths.clear()
+  knownDbMtimeByPath.clear()
   summaryDbCacheHits = 0
   summaryDbCacheMisses = 0
+  summaryDbRowsReadTotal = 0
+  summaryDbCacheVersion++
+  agDirsMemo = null
+  journalHotMemo = null
+}
+
+/**
+ * Hydrates in-memory `conversation_summaries.db` cache from the persistent disk cache.
+ * Only call with entries persisted after a verified `shmStableAcrossRead === true` read.
+ */
+export function hydrateAntigravitySummaryDbCache(entries: readonly DiskAgySummaryEntry[]): void {
+  const limit = Math.max(summaryDbCacheHardLimit, summaryDbCacheBaseLimit)
+  for (const e of entries) {
+    if (!e || typeof e.dbPath !== 'string' || !e.dbPath || !Array.isArray(e.rows)) continue
+    if (antigravitySummaryDbCache.size >= limit && !antigravitySummaryDbCache.has(e.dbPath)) {
+      break
+    }
+    const effectiveMtimeMs = Math.max(e.mtimeMs, e.walMtimeMs, e.updatedAtMs)
+    antigravitySummaryDbCache.set(e.dbPath, {
+      mtimeMs: e.mtimeMs,
+      size: e.sizeBytes,
+      walMtimeMs: e.walMtimeMs,
+      walSize: e.walSize,
+      shmHeaderHex: e.shmHeaderHex,
+      scopedIdsKey: e.scopedIdsKey,
+      updatedAtMs: effectiveMtimeMs,
+      rows: e.rows
+    })
+    knownDbMtimeByPath.set(e.dbPath, effectiveMtimeMs)
+  }
+  summaryDbCacheVersion++
+  journalHotMemo = null
+}
+
+/**
+ * Peeks newly updated (stable) and deleted `conversation_summaries.db` cache entries
+ * without clearing dirty tracking, so callers only clear after disk flush succeeds.
+ */
+export function peekDirtyAntigravitySummaryDbEntries(): {
+  upserts: DiskAgySummaryEntry[]
+  deletes: string[]
+} {
+  const upserts: DiskAgySummaryEntry[] = []
+  for (const dbPath of dirtySummaryDbPaths) {
+    const entry = antigravitySummaryDbCache.get(dbPath)
+    if (!entry) continue
+    upserts.push({
+      dbPath,
+      mtimeMs: entry.mtimeMs,
+      sizeBytes: entry.size,
+      walMtimeMs: entry.walMtimeMs,
+      walSize: entry.walSize,
+      shmHeaderHex: entry.shmHeaderHex,
+      scopedIdsKey: entry.scopedIdsKey,
+      updatedAtMs: Math.max(entry.mtimeMs, entry.walMtimeMs, entry.updatedAtMs ?? 0),
+      rows: entry.rows
+    })
+  }
+  const deletes = Array.from(deletedSummaryDbPaths)
+  return { upserts, deletes }
+}
+
+/**
+ * Clears previously peeked dirty AGY summary DB entries after a confirmed disk flush.
+ * Keeps entries whose in-memory stamp has advanced since the peek snapshot.
+ */
+export function clearDirtyAntigravitySummaryDbEntries(flushed: {
+  upserts: readonly DiskAgySummaryEntry[]
+  deletes: readonly string[]
+}): void {
+  for (const u of flushed.upserts) {
+    const cur = antigravitySummaryDbCache.get(u.dbPath)
+    if (
+      !cur ||
+      (cur.mtimeMs === u.mtimeMs &&
+        cur.size === u.sizeBytes &&
+        cur.walMtimeMs === u.walMtimeMs &&
+        cur.walSize === u.walSize &&
+        cur.shmHeaderHex === u.shmHeaderHex &&
+        cur.scopedIdsKey === u.scopedIdsKey)
+    ) {
+      dirtySummaryDbPaths.delete(u.dbPath)
+    }
+  }
+  for (const d of flushed.deletes) {
+    deletedSummaryDbPaths.delete(d)
+  }
+}
+
+/**
+ * Drains newly updated (stable) and deleted `conversation_summaries.db` cache entries
+ * for incremental persistence into `DiskIndexCache`.
+ */
+export function drainDirtyAntigravitySummaryDbEntries(): {
+  upserts: DiskAgySummaryEntry[]
+  deletes: string[]
+} {
+  const delta = peekDirtyAntigravitySummaryDbEntries()
+  clearDirtyAntigravitySummaryDbEntries(delta)
+  return delta
 }
 
 export function setAntigravitySummaryDbCacheLimitsForTests(
@@ -626,6 +915,50 @@ function evictSummaryDbCacheIfNeeded(
   return antigravitySummaryDbCache.size < effectiveLimit
 }
 
+function isIsolatedAgySessionSlotDir(agDir: string): boolean {
+  const parentName = path.basename(path.dirname(agDir)).toLowerCase()
+  return parentName === 'agy-sessions' || parentName === 'sessions'
+}
+
+/**
+ * Returns the conversation IDs living under `<slotDir>/brain/<convId>` when `agDir` is an
+ * isolated per-session slot directory that actually contains a populated `brain/` folder.
+ * Returns `null` for shared DB directories or test fixtures without `brain/` subdirs (full-table fallback).
+ */
+function readIsolatedSlotBrainConvIds(agDir: string): string[] | null {
+  if (!isIsolatedAgySessionSlotDir(agDir)) return null
+  const brainDir = path.join(agDir, 'brain')
+  try {
+    const ents = fs.readdirSync(brainDir, { withFileTypes: true })
+    const ids: string[] = []
+    for (const ent of ents) {
+      if (ent.isDirectory() && ent.name && !ent.name.startsWith('.')) {
+        ids.push(ent.name)
+      }
+    }
+    if (ids.length === 0) return null
+    ids.sort()
+    return ids
+  } catch {
+    return null
+  }
+}
+
+function queryTableRowsByIdChunks(
+  db: SqliteReadOnlyDb,
+  sqlPrefix: string,
+  ids: readonly string[]
+): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = []
+  for (let i = 0; i < ids.length; i += SQLITE_IN_CHUNK_SIZE) {
+    const chunk = ids.slice(i, i + SQLITE_IN_CHUNK_SIZE)
+    const placeholders = chunk.map(() => '?').join(', ')
+    const rows = db.prepare(`${sqlPrefix} (${placeholders})`).all(...chunk)
+    for (const r of rows) out.push(r)
+  }
+  return out
+}
+
 function readSummaryDbRowsCached(
   dbPath: string,
   DatabaseCtor: SqliteDbConstructor,
@@ -633,23 +966,37 @@ function readSummaryDbRowsCached(
     allowCacheWrite: boolean
     effectiveLimit: number
     protectedPaths: ReadonlySet<string>
+    agDir?: string
   }
-): CachedSummaryDbRow[] | null {
+): { rows: CachedSummaryDbRow[]; unstable: boolean } | null {
   const dbStamp = statFileStamp(dbPath)
   if (!dbStamp) {
-    antigravitySummaryDbCache.delete(dbPath)
+    if (antigravitySummaryDbCache.delete(dbPath)) {
+      dirtySummaryDbPaths.delete(dbPath)
+      deletedSummaryDbPaths.add(dbPath)
+      summaryDbCacheVersion++
+    }
+    knownDbMtimeByPath.delete(dbPath)
     return null
   }
   const walStamp = statFileStamp(`${dbPath}-wal`)
   const walMtimeMs = walStamp?.mtimeMs ?? 0
   const walSize = walStamp?.size ?? 0
+  const effectiveMtimeMs = Math.max(dbStamp.mtimeMs, walMtimeMs)
+  knownDbMtimeByPath.set(dbPath, effectiveMtimeMs)
   const shmPath = `${dbPath}-shm`
   const shmBefore = readWalIndexShmHeader(shmPath)
+  const scopedIds = options.agDir ? readIsolatedSlotBrainConvIds(options.agDir) : null
+  const scopedIdsKey = scopedIds ? scopedIds.join(',') : ''
 
   const cached = antigravitySummaryDbCache.get(dbPath)
+  const scopedIdsMatch =
+    cached !== undefined &&
+    (cached.scopedIdsKey !== undefined ? cached.scopedIdsKey === scopedIdsKey : scopedIdsKey === '')
   if (
     shmBefore.status !== 'unstable' &&
     cached &&
+    scopedIdsMatch &&
     cached.mtimeMs === dbStamp.mtimeMs &&
     cached.size === dbStamp.size &&
     cached.walMtimeMs === walMtimeMs &&
@@ -660,17 +1007,42 @@ function readSummaryDbRowsCached(
     // Refresh LRU position
     antigravitySummaryDbCache.delete(dbPath)
     antigravitySummaryDbCache.set(dbPath, cached)
-    return cached.rows
+    return { rows: cached.rows, unstable: false }
   }
 
   summaryDbCacheMisses++
+
   let db: SqliteReadOnlyDb | null = null
   try {
     db = new DatabaseCtor(dbPath, { readOnly: true, timeout: 300 })
 
     const parentByChildId = new Map<string, string>()
     try {
-      const pRows = db.prepare('SELECT * FROM conversation_parents').all()
+      let pRows: Array<Record<string, unknown>>
+      if (scopedIds && scopedIds.length > 0) {
+        const pCols = db.prepare('PRAGMA table_info(conversation_parents)').all()
+        const pColNames = new Set(
+          pCols
+            .map((c) => (typeof c.name === 'string' ? c.name : ''))
+            .filter((n) => n.length > 0)
+        )
+        const childCol = pColNames.has('conversation_id')
+          ? 'conversation_id'
+          : pColNames.has('child_conversation_id')
+            ? 'child_conversation_id'
+            : pColNames.has('child_id')
+              ? 'child_id'
+              : null
+        pRows = childCol
+          ? queryTableRowsByIdChunks(
+              db,
+              `SELECT * FROM conversation_parents WHERE ${childCol} IN`,
+              scopedIds
+            )
+          : db.prepare('SELECT * FROM conversation_parents').all()
+      } else {
+        pRows = db.prepare('SELECT * FROM conversation_parents').all()
+      }
       for (const pr of pRows) {
         const childId = pr.conversation_id ?? pr.child_conversation_id ?? pr.child_id
         const parentId = pr.parent_conversation_id ?? pr.parent_id
@@ -706,9 +1078,16 @@ function readSummaryDbRowsCached(
       'nesting_depth'
     ].filter((c) => availableCols.has(c))
 
-    const sRows = db
-      .prepare(`SELECT ${wantedCols.join(', ')} FROM conversation_summaries`)
-      .all()
+    const sRows =
+      scopedIds && scopedIds.length > 0
+        ? queryTableRowsByIdChunks(
+            db,
+            `SELECT ${wantedCols.join(', ')} FROM conversation_summaries WHERE conversation_id IN`,
+            scopedIds
+          )
+        : db.prepare(`SELECT ${wantedCols.join(', ')} FROM conversation_summaries`).all()
+
+    summaryDbRowsReadTotal += sRows.length
 
     const emptyPref = new Set<string>()
     const rows: CachedSummaryDbRow[] = []
@@ -745,32 +1124,37 @@ function readSummaryDbRowsCached(
       shmAfter.fingerprint === shmBefore.fingerprint
 
     if (options.allowCacheWrite && shmStableAcrossRead) {
+      const entry: CachedSummaryDbEntry = {
+        mtimeMs: dbStamp.mtimeMs,
+        size: dbStamp.size,
+        walMtimeMs,
+        walSize,
+        shmHeaderHex: shmBefore.fingerprint,
+        scopedIdsKey,
+        updatedAtMs: effectiveMtimeMs,
+        rows
+      }
       const alreadyCached = antigravitySummaryDbCache.has(dbPath)
       if (alreadyCached) {
         antigravitySummaryDbCache.delete(dbPath)
-        antigravitySummaryDbCache.set(dbPath, {
-          mtimeMs: dbStamp.mtimeMs,
-          size: dbStamp.size,
-          walMtimeMs,
-          walSize,
-          shmHeaderHex: shmBefore.fingerprint,
-          rows
-        })
+        antigravitySummaryDbCache.set(dbPath, entry)
+        dirtySummaryDbPaths.add(dbPath)
+        deletedSummaryDbPaths.delete(dbPath)
+        summaryDbCacheVersion++
       } else if (evictSummaryDbCacheIfNeeded(options.effectiveLimit, options.protectedPaths)) {
-        antigravitySummaryDbCache.set(dbPath, {
-          mtimeMs: dbStamp.mtimeMs,
-          size: dbStamp.size,
-          walMtimeMs,
-          walSize,
-          shmHeaderHex: shmBefore.fingerprint,
-          rows
-        })
+        antigravitySummaryDbCache.set(dbPath, entry)
+        dirtySummaryDbPaths.add(dbPath)
+        deletedSummaryDbPaths.delete(dbPath)
+        summaryDbCacheVersion++
       }
+    } else if (!shmStableAcrossRead) {
+      // Never poison disk cache with unstable/torn WAL reads
+      dirtySummaryDbPaths.delete(dbPath)
     }
-    return rows
+    return { rows, unstable: !shmStableAcrossRead }
   } catch {
     // Ignore locked/uninitialized conversation_summaries.db (keep stale cache if any)
-    return cached?.rows ?? null
+    return cached ? { rows: cached.rows, unstable: shmBefore.status === 'unstable' } : null
   } finally {
     try {
       db?.close()
@@ -785,15 +1169,189 @@ function pruneDeletedSummaryDbCache(activeDbPaths: ReadonlySet<string>): void {
     if (activeDbPaths.has(cachedPath)) continue
     if (!fs.existsSync(cachedPath)) {
       antigravitySummaryDbCache.delete(cachedPath)
+      dirtySummaryDbPaths.delete(cachedPath)
+      deletedSummaryDbPaths.add(cachedPath)
+      knownDbMtimeByPath.delete(cachedPath)
+      summaryDbCacheVersion++
     }
   }
+}
+
+function mergeSummaryRowsIntoMap(
+  rows: readonly CachedSummaryDbRow[],
+  summaries: Map<string, AntigravityConversationSummaryMeta>,
+  preferredNormPaths: Set<string>,
+  normCache?: Map<string, string>
+): void {
+  for (const r of rows) {
+    const primary = pickPreferredWorkspacePath(r.workspacePaths, preferredNormPaths, normCache)
+    const existing = summaries.get(r.conversationId)
+    if (!existing) {
+      summaries.set(r.conversationId, {
+        conversationId: r.conversationId,
+        parentConversationId: r.parentConversationId,
+        title: r.title,
+        agentName: r.agentName,
+        workspacePath: primary,
+        workspacePaths: [...r.workspacePaths],
+        isSubagent: r.isSubagent,
+        updatedAtMs: r.updatedAtMs
+      })
+    } else {
+      const isStrictlyNewer = r.updatedAtMs > existing.updatedAtMs
+      const mergedPaths = Array.from(
+        new Set(
+          isStrictlyNewer
+            ? [...r.workspacePaths, ...existing.workspacePaths]
+            : [...existing.workspacePaths, ...r.workspacePaths]
+        )
+      )
+      const mergedPrimary = pickPreferredWorkspacePath(mergedPaths, preferredNormPaths, normCache)
+      summaries.set(r.conversationId, {
+        conversationId: r.conversationId,
+        parentConversationId: isStrictlyNewer
+          ? r.parentConversationId || existing.parentConversationId
+          : existing.parentConversationId || r.parentConversationId,
+        title: isStrictlyNewer ? r.title || existing.title : existing.title || r.title,
+        agentName: isStrictlyNewer
+          ? r.agentName || existing.agentName
+          : existing.agentName || r.agentName,
+        workspacePath: mergedPrimary,
+        workspacePaths: mergedPaths,
+        isSubagent: Boolean(existing.isSubagent || r.isSubagent),
+        updatedAtMs: Math.max(existing.updatedAtMs, r.updatedAtMs)
+      })
+    }
+  }
+}
+
+function getSlotRootDirs(homeDir: string, orcaDirs: readonly string[]): string[] {
+  const roots: string[] = [path.join(homeDir, '.gemini', 'antigravity-cli', 'sessions')]
+  for (const orcaDir of orcaDirs) {
+    roots.push(path.join(orcaDir, 'agy-sessions'))
+    roots.push(path.join(orcaDir, 'antigravity-chat', 'antigravity-cli', 'sessions'))
+    const agAccs = path.join(orcaDir, 'antigravity-accounts')
+    roots.push(agAccs)
+    try {
+      if (fs.existsSync(agAccs)) {
+        for (const ent of fs.readdirSync(agAccs, { withFileTypes: true })) {
+          if (ent.isDirectory()) {
+            roots.push(path.join(agAccs, ent.name, 'antigravity-cli', 'sessions'))
+          }
+        }
+      }
+    } catch {
+      // Ignore unreadable antigravity-accounts directory
+    }
+  }
+  return roots
+}
+
+function getDirMtimeMs(dirPath: string): number {
+  try {
+    return fs.statSync(dirPath).mtimeMs
+  } catch {
+    return 0
+  }
+}
+
+function collectAntigravityDataDirsCached(
+  homeDir: string,
+  orcaDirs: string[],
+  hotOnly: boolean
+): { memo: AgDirsDiscoveryMemo; newlyDiscoveredDirs: string[] } {
+  const scopeKey = `${homeDir}\0${orcaDirs.join('\0')}`
+  const slotRoots = getSlotRootDirs(homeDir, orcaDirs)
+
+  if (hotOnly && agDirsMemo && agDirsMemo.scopeKey === scopeKey) {
+    let rootChanged = false
+    for (const root of slotRoots) {
+      const mtime = getDirMtimeMs(root)
+      if ((agDirsMemo.rootMtimes.get(root) ?? 0) !== mtime) {
+        rootChanged = true
+        break
+      }
+    }
+    if (!rootChanged) {
+      return { memo: agDirsMemo, newlyDiscoveredDirs: [] }
+    }
+    // Only re-read slot roots whose mtime changed to discover newly added slots
+    const prevSet = new Set(agDirsMemo.allDirs)
+    const freshDirs = collectAntigravityDataDirs(homeDir, orcaDirs)
+    const newlyDiscoveredDirs = freshDirs.filter((d) => !prevSet.has(d))
+    const rootMtimes = new Map<string, number>()
+    for (const root of slotRoots) rootMtimes.set(root, getDirMtimeMs(root))
+    const slotDirs = new Set<string>()
+    const nonSlotDirs: string[] = []
+    const historyDirCandidates: string[] = []
+    for (const d of freshDirs) {
+      if (isIsolatedAgySessionSlotDir(d)) {
+        slotDirs.add(d)
+      } else {
+        nonSlotDirs.push(d)
+        historyDirCandidates.push(d)
+      }
+    }
+    agDirsMemo = {
+      scopeKey,
+      rootMtimes,
+      allDirs: freshDirs,
+      slotDirs,
+      nonSlotDirs,
+      historyDirCandidates
+    }
+    return { memo: agDirsMemo, newlyDiscoveredDirs }
+  }
+
+  const allDirs = collectAntigravityDataDirs(homeDir, orcaDirs)
+  const rootMtimes = new Map<string, number>()
+  for (const root of slotRoots) rootMtimes.set(root, getDirMtimeMs(root))
+  const slotDirs = new Set<string>()
+  const nonSlotDirs: string[] = []
+  const historyDirCandidates: string[] = []
+  for (const d of allDirs) {
+    if (isIsolatedAgySessionSlotDir(d)) {
+      slotDirs.add(d)
+    } else {
+      nonSlotDirs.push(d)
+      historyDirCandidates.push(d)
+    }
+  }
+  agDirsMemo = {
+    scopeKey,
+    rootMtimes,
+    allDirs,
+    slotDirs,
+    nonSlotDirs,
+    historyDirCandidates
+  }
+  return { memo: agDirsMemo, newlyDiscoveredDirs: [] }
+}
+
+function readHistoryJsonlStamp(dirs: readonly string[]): string {
+  const parts: string[] = []
+  for (const dir of dirs) {
+    const histPath = path.join(dir, 'history.jsonl')
+    const st = statFileStamp(histPath)
+    if (st) parts.push(`${histPath}:${st.mtimeMs}:${st.size}`)
+  }
+  return parts.join('|')
 }
 
 function readAntigravityMetadata(
   agDirs: string[],
   DatabaseCtor: SqliteDbConstructor | null,
   preferredNormPaths: Set<string>,
-  normCache?: Map<string, string>
+  normCache?: Map<string, string>,
+  options?: {
+    hotOnly?: boolean
+    hotDirsToCheck?: ReadonlySet<string>
+    preReadHotRows?: ReadonlyMap<string, CachedSummaryDbRow[]>
+    skipOverflowReads?: boolean
+    targetSlotDirs?: ReadonlySet<string>
+    cutoffMs?: number
+    historyDirs?: readonly string[]
+  }
 ): {
   summaries: Map<string, AntigravityConversationSummaryMeta>
   historyByConvId: Map<string, string>
@@ -804,87 +1362,117 @@ function readAntigravityMetadata(
   const historyEntries: AntigravityHistoryEntry[] = []
 
   if (DatabaseCtor) {
-    const activeDbs: Array<{ dbPath: string; mtimeMs: number }> = []
-    const activeDbPaths = new Set<string>()
-    for (const agDir of agDirs) {
-      const dbPath = path.join(agDir, 'conversation_summaries.db')
-      const stamp = statFileStamp(dbPath)
-      if (!stamp) continue
-      activeDbs.push({ dbPath, mtimeMs: stamp.mtimeMs })
-      activeDbPaths.add(dbPath)
-    }
-
-    // Prune deleted slots BEFORE reading so removed entries cannot evict surviving slots.
-    pruneDeletedSummaryDbCache(activeDbPaths)
-
-    const effectiveLimit = Math.min(
-      summaryDbCacheHardLimit,
-      Math.max(summaryDbCacheBaseLimit, activeDbPaths.size)
-    )
-    const cacheableActivePaths: ReadonlySet<string> =
-      activeDbs.length <= effectiveLimit
-        ? activeDbPaths
-        : new Set(
-            [...activeDbs]
-              .sort((a, b) => b.mtimeMs - a.mtimeMs)
-              .slice(0, effectiveLimit)
-              .map((entry) => entry.dbPath)
-          )
-
-    for (const { dbPath } of activeDbs) {
-      const rows = readSummaryDbRowsCached(dbPath, DatabaseCtor, {
-        allowCacheWrite: cacheableActivePaths.has(dbPath),
-        effectiveLimit,
-        protectedPaths: cacheableActivePaths
-      })
-      if (!rows) continue
-
-      for (const r of rows) {
-        const primary = pickPreferredWorkspacePath(r.workspacePaths, preferredNormPaths, normCache)
-        const existing = summaries.get(r.conversationId)
-        if (!existing) {
-          summaries.set(r.conversationId, {
-            conversationId: r.conversationId,
-            parentConversationId: r.parentConversationId,
-            title: r.title,
-            agentName: r.agentName,
-            workspacePath: primary,
-            workspacePaths: [...r.workspacePaths],
-            isSubagent: r.isSubagent,
-            updatedAtMs: r.updatedAtMs
-          })
-        } else {
-          const isStrictlyNewer = r.updatedAtMs > existing.updatedAtMs
-          const mergedPaths = Array.from(
-            new Set(
-              isStrictlyNewer
-                ? [...r.workspacePaths, ...existing.workspacePaths]
-                : [...existing.workspacePaths, ...r.workspacePaths]
-            )
-          )
-          const mergedPrimary = pickPreferredWorkspacePath(mergedPaths, preferredNormPaths, normCache)
-          summaries.set(r.conversationId, {
-            conversationId: r.conversationId,
-            parentConversationId: isStrictlyNewer
-              ? r.parentConversationId || existing.parentConversationId
-              : existing.parentConversationId || r.parentConversationId,
-            title: isStrictlyNewer ? r.title || existing.title : existing.title || r.title,
-            agentName: isStrictlyNewer
-              ? r.agentName || existing.agentName
-              : existing.agentName || r.agentName,
-            workspacePath: mergedPrimary,
-            workspacePaths: mergedPaths,
-            isSubagent: Boolean(existing.isSubagent || r.isSubagent),
-            updatedAtMs: Math.max(existing.updatedAtMs, r.updatedAtMs)
-          })
+    if (options?.hotOnly && options.hotDirsToCheck) {
+      // Hot tier: ONLY stat/read the small set of hot/target/non-slot DBs, and reuse cached rows for all cold slots in this scope (0 syscalls)
+      const activeScopeDbPaths = new Set<string>(
+        agDirs.map((d) => path.join(d, 'conversation_summaries.db'))
+      )
+      const effectiveLimit = Math.min(
+        summaryDbCacheHardLimit,
+        Math.max(summaryDbCacheBaseLimit, agDirs.length)
+      )
+      const protectedPaths = new Set<string>()
+      for (const d of options.hotDirsToCheck) {
+        protectedPaths.add(path.join(d, 'conversation_summaries.db'))
+      }
+      const checkedDbPaths = new Set<string>()
+      for (const agDir of options.hotDirsToCheck) {
+        const dbPath = path.join(agDir, 'conversation_summaries.db')
+        checkedDbPaths.add(dbPath)
+        const preRead = options.preReadHotRows?.get(dbPath)
+        if (preRead) {
+          mergeSummaryRowsIntoMap(preRead, summaries, preferredNormPaths, normCache)
+          continue
         }
+        const readRes = readSummaryDbRowsCached(dbPath, DatabaseCtor, {
+          allowCacheWrite: true,
+          effectiveLimit,
+          protectedPaths,
+          agDir
+        })
+        if (readRes) mergeSummaryRowsIntoMap(readRes.rows, summaries, preferredNormPaths, normCache)
+      }
+      // Merge cached rows from untouched cold slots directly from memory without touching disk
+      for (const [dbPath, entry] of antigravitySummaryDbCache.entries()) {
+        if (checkedDbPaths.has(dbPath) || !activeScopeDbPaths.has(dbPath)) continue
+        const effectiveMtimeMs = Math.max(entry.mtimeMs, entry.walMtimeMs, entry.updatedAtMs ?? 0)
+        if (options.cutoffMs && effectiveMtimeMs < options.cutoffMs) continue
+        mergeSummaryRowsIntoMap(entry.rows, summaries, preferredNormPaths, normCache)
+      }
+    } else {
+      const activeDbs: Array<{
+        agDir: string
+        dbPath: string
+        effectiveMtimeMs: number
+        isNonSlot: boolean
+      }> = []
+      const activeDbPaths = new Set<string>()
+      for (const agDir of agDirs) {
+        const dbPath = path.join(agDir, 'conversation_summaries.db')
+        const stamp = statFileStamp(dbPath)
+        if (!stamp) continue
+        const walStamp = statFileStamp(`${dbPath}-wal`)
+        const effectiveMtimeMs = Math.max(stamp.mtimeMs, walStamp?.mtimeMs ?? 0)
+        knownDbMtimeByPath.set(dbPath, effectiveMtimeMs)
+        const isNonSlot = !isIsolatedAgySessionSlotDir(agDir)
+        if (
+          options?.cutoffMs &&
+          effectiveMtimeMs < options.cutoffMs &&
+          !isNonSlot &&
+          !options.targetSlotDirs?.has(agDir) &&
+          !options.targetSlotDirs?.has(dbPath)
+        ) {
+          continue
+        }
+        activeDbs.push({ agDir, dbPath, effectiveMtimeMs, isNonSlot })
+        activeDbPaths.add(dbPath)
+      }
+
+      // Prune deleted slots BEFORE reading so removed entries cannot evict surviving slots.
+      pruneDeletedSummaryDbCache(activeDbPaths)
+
+      const effectiveLimit = Math.min(
+        summaryDbCacheHardLimit,
+        Math.max(summaryDbCacheBaseLimit, activeDbPaths.size)
+      )
+      const cacheableActivePaths: ReadonlySet<string> =
+        activeDbs.length <= effectiveLimit
+          ? activeDbPaths
+          : new Set(
+              [...activeDbs]
+                .sort((a, b) => {
+                  if (a.isNonSlot !== b.isNonSlot) return a.isNonSlot ? -1 : 1
+                  return b.effectiveMtimeMs - a.effectiveMtimeMs
+                })
+                .slice(0, effectiveLimit)
+                .map((entry) => entry.dbPath)
+            )
+
+      for (const { agDir, dbPath } of activeDbs) {
+        const isCacheable = cacheableActivePaths.has(dbPath)
+        const isTargeted = Boolean(
+          options?.targetSlotDirs?.has(agDir) || options?.targetSlotDirs?.has(dbPath)
+        )
+        if (!isCacheable && options?.skipOverflowReads && !isTargeted) {
+          const cached = antigravitySummaryDbCache.get(dbPath)
+          if (cached) mergeSummaryRowsIntoMap(cached.rows, summaries, preferredNormPaths, normCache)
+          continue
+        }
+        const readRes = readSummaryDbRowsCached(dbPath, DatabaseCtor, {
+          allowCacheWrite: isCacheable,
+          effectiveLimit,
+          protectedPaths: cacheableActivePaths,
+          agDir
+        })
+        if (readRes) mergeSummaryRowsIntoMap(readRes.rows, summaries, preferredNormPaths, normCache)
       }
     }
   }
 
   // Read trailing 64 KiB of history.jsonl for zero-latency turn-1 workspace resolution
   const HISTORY_TAIL_BYTES = 64 * 1024
-  for (const agDir of agDirs) {
+  const histCandidates = options?.historyDirs ?? agDirs
+  for (const agDir of histCandidates) {
     const histPath = path.join(agDir, 'history.jsonl')
     if (!fs.existsSync(histPath)) continue
     let fd: number | null = null
@@ -970,21 +1558,31 @@ export function readOrcaJournalIndex(
   orcaDirs = defaultOrcaAppDataDirs(),
   homeDir = os.homedir(),
   extraKnownPaths?: Iterable<string>,
-  disabledAgents: ReadonlySet<AgentKind> = new Set()
+  disabledAgents: ReadonlySet<AgentKind> = new Set(),
+  options?: ReadOrcaJournalOptions
 ): JournalIndex {
   const accountHomes = new Map<AgentKind, Set<string>>()
-  for (const [agent, value] of [
-    ['claude', process.env.CLAUDE_CONFIG_DIR],
-    ['codex', process.env.CODEX_HOME]
-  ] as const) {
-    const home = value?.trim()
-    if (!home || disabledAgents.has(agent)) continue
-    // An explicit scan home scopes discovery to that root, including configured provider homes.
-    if (path.resolve(homeDir) !== path.resolve(os.homedir())) {
-      const relative = path.relative(homeDir, home)
-      if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) continue
+  if (!disabledAgents.has('claude')) {
+    const discoveredClaudeHomes = discoverClaudeConfigHomes(
+      homeDir,
+      orcaDirs,
+      process.env.CLAUDE_CONFIG_DIR
+    )
+    if (discoveredClaudeHomes.length > 0) {
+      accountHomes.set('claude', new Set(discoveredClaudeHomes))
     }
-    accountHomes.set(agent, new Set([home]))
+  }
+  const codexEnvHome = process.env.CODEX_HOME?.trim()
+  if (codexEnvHome && path.isAbsolute(codexEnvHome) && !disabledAgents.has('codex')) {
+    const resolvedHome = path.resolve(homeDir)
+    const scopedToCustomHome = resolvedHome !== path.resolve(os.homedir())
+    const realCodexHome = safeRealpath(codexEnvHome)
+    if (
+      !scopedToCustomHome ||
+      isWithinAllowedRoots(realCodexHome, [resolvedHome, safeRealpath(resolvedHome)])
+    ) {
+      accountHomes.set('codex', new Set([realCodexHome]))
+    }
   }
 
   const normCache = new Map<string, string>()
@@ -994,19 +1592,217 @@ export function readOrcaJournalIndex(
   }
   preferredNormPaths.delete('')
 
-  const agMeta = disabledAgents.has('antigravity')
-    ? {
-        summaries: new Map<string, AntigravityConversationSummaryMeta>(),
-        historyByConvId: new Map<string, string>(),
-        historyEntries: [] as AntigravityHistoryEntry[]
+  const now = options?.now ?? Date.now()
+  const scopeKey = `${homeDir}\0${orcaDirs.join('\0')}`
+  const preferredKey = Array.from(preferredNormPaths).sort().join('\0')
+  const disabledKey = Array.from(disabledAgents).sort().join(',')
+  const accountHomesKey = Array.from(accountHomes.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, set]) => `${k}=${Array.from(set).sort().join(',')}`)
+    .join('|')
+
+  if (disabledAgents.has('antigravity')) {
+    return {
+      byNativeId: new Map(),
+      accountHomes,
+      antigravitySummaries: new Map(),
+      antigravityHistoryByConversationId: new Map(),
+      antigravityHistoryEntries: [],
+      cliConfiguredModels: readLocalCliConfiguredModels(homeDir, orcaDirs, accountHomes, disabledAgents)
+    }
+  }
+
+  const canRunHotOnly = Boolean(
+    options?.hotOnly &&
+      agDirsMemo &&
+      agDirsMemo.scopeKey === scopeKey &&
+      journalHotMemo &&
+      journalHotMemo.scopeKey === scopeKey &&
+      journalHotMemo.preferredKey === preferredKey &&
+      journalHotMemo.disabledKey === disabledKey &&
+      journalHotMemo.accountHomesKey === accountHomesKey
+  )
+
+  // In `onlyTargetSlotDirs` mode (800ms livePoll), do NOT advance `agDirsMemo.rootMtimes`
+  // or consume `newlyDiscoveredDirs`, so newly created AGY slots remain visible to the next 2s poll.
+  const { memo: dirsMemo, newlyDiscoveredDirs } =
+    canRunHotOnly && options?.onlyTargetSlotDirs && agDirsMemo
+      ? { memo: agDirsMemo, newlyDiscoveredDirs: [] as string[] }
+      : collectAntigravityDataDirsCached(homeDir, orcaDirs, canRunHotOnly)
+
+  if (canRunHotOnly && journalHotMemo) {
+    const hotDirsToCheck = new Set<string>()
+    if (options?.onlyTargetSlotDirs) {
+      if (options.targetSlotDirs) {
+        for (const td of options.targetSlotDirs) {
+          const normalizedDir = td.endsWith('conversation_summaries.db') ? path.dirname(td) : td
+          if (dirsMemo.slotDirs.has(normalizedDir) || fs.existsSync(normalizedDir)) {
+            hotDirsToCheck.add(normalizedDir)
+          }
+        }
       }
-    : readAntigravityMetadata(
-        collectAntigravityDataDirs(homeDir, orcaDirs),
-        loadSqliteConstructor(),
-        preferredNormPaths,
-        normCache
+    } else {
+      const hotWindowMs = options?.hotWindowMs ?? DEFAULT_HOT_SLOT_WINDOW_MS
+      const hotCutoff = now - hotWindowMs
+      for (const d of dirsMemo.nonSlotDirs) hotDirsToCheck.add(d)
+      for (const d of newlyDiscoveredDirs) hotDirsToCheck.add(d)
+      if (options?.targetSlotDirs) {
+        for (const td of options.targetSlotDirs) {
+          const normalizedDir = td.endsWith('conversation_summaries.db') ? path.dirname(td) : td
+          if (dirsMemo.slotDirs.has(normalizedDir) || fs.existsSync(normalizedDir)) {
+            hotDirsToCheck.add(normalizedDir)
+          }
+        }
+      }
+      for (const slotDir of dirsMemo.slotDirs) {
+        const dbPath = path.join(slotDir, 'conversation_summaries.db')
+        const knownMtime = knownDbMtimeByPath.get(dbPath)
+        if (knownMtime !== undefined && knownMtime >= hotCutoff) {
+          hotDirsToCheck.add(slotDir)
+        }
+      }
+    }
+
+    const versionBefore = summaryDbCacheVersion
+    const DatabaseCtor = loadSqliteConstructor()
+    const preReadHotRows = new Map<string, CachedSummaryDbRow[]>()
+    let hadUnstableRead = false
+    if (DatabaseCtor) {
+      const effectiveLimit = Math.min(
+        summaryDbCacheHardLimit,
+        Math.max(summaryDbCacheBaseLimit, dirsMemo.allDirs.length)
       )
-  return {
+      const protectedPaths = new Set<string>()
+      for (const d of hotDirsToCheck) protectedPaths.add(path.join(d, 'conversation_summaries.db'))
+      for (const agDir of hotDirsToCheck) {
+        const dbPath = path.join(agDir, 'conversation_summaries.db')
+        const readRes = readSummaryDbRowsCached(dbPath, DatabaseCtor, {
+          allowCacheWrite: true,
+          effectiveLimit,
+          protectedPaths,
+          agDir
+        })
+        if (readRes) {
+          preReadHotRows.set(dbPath, readRes.rows)
+          if (readRes.unstable) hadUnstableRead = true
+        }
+      }
+    }
+
+    const historyStamp = readHistoryJsonlStamp(dirsMemo.historyDirCandidates)
+    if (
+      !hadUnstableRead &&
+      versionBefore === summaryDbCacheVersion &&
+      newlyDiscoveredDirs.length === 0 &&
+      historyStamp === journalHotMemo.historyStamp
+    ) {
+      // Zero DBs changed, zero unstable WAL reads, and zero history.jsonl changed: return memoized JournalIndex in <0.5ms!
+      return journalHotMemo.index
+    }
+
+    // At least one hot DB changed, was read under unstable -shm, or history.jsonl changed:
+    // rebuild summaries from memory cache + already-read fresh hot rows (zero duplicate SQLite reads).
+    const agMeta = readAntigravityMetadata(
+      dirsMemo.allDirs,
+      DatabaseCtor,
+      preferredNormPaths,
+      normCache,
+      {
+        hotOnly: true,
+        hotDirsToCheck,
+        preReadHotRows,
+        cutoffMs: options?.cutoffMs,
+        historyDirs: dirsMemo.historyDirCandidates
+      }
+    )
+    const freshIndex: JournalIndex = {
+      byNativeId: new Map(),
+      accountHomes,
+      antigravitySummaries: agMeta.summaries,
+      antigravityHistoryByConversationId: agMeta.historyByConvId,
+      antigravityHistoryEntries: agMeta.historyEntries,
+      cliConfiguredModels: readLocalCliConfiguredModels(homeDir, orcaDirs, accountHomes, disabledAgents)
+    }
+    if (!hadUnstableRead) {
+      journalHotMemo = {
+        scopeKey,
+        preferredKey,
+        disabledKey,
+        accountHomesKey,
+        dbCacheVersion: summaryDbCacheVersion,
+        historyStamp,
+        index: freshIndex
+      }
+    }
+    return freshIndex
+  }
+
+  // Fast cold-start path when disk cache hydrated `antigravitySummaryDbCache`:
+  // only stat/read non-slot dirs, uncached new slots, recent slots (< hotWindowMs), and targeted slots!
+  if (options?.trustHydratedColdCache && antigravitySummaryDbCache.size > 0) {
+    const hotWindowMs = options.hotWindowMs ?? DEFAULT_HOT_SLOT_WINDOW_MS
+    const hotCutoff = now - hotWindowMs
+    const hotDirsToCheck = new Set<string>(dirsMemo.nonSlotDirs)
+    if (options.targetSlotDirs) {
+      for (const td of options.targetSlotDirs) {
+        hotDirsToCheck.add(td.endsWith('conversation_summaries.db') ? path.dirname(td) : td)
+      }
+    }
+    for (const slotDir of dirsMemo.slotDirs) {
+      const dbPath = path.join(slotDir, 'conversation_summaries.db')
+      const cached = antigravitySummaryDbCache.get(dbPath)
+      const cachedEffectiveMtime = cached
+        ? Math.max(cached.mtimeMs, cached.walMtimeMs, cached.updatedAtMs ?? 0)
+        : 0
+      if (!cached || cachedEffectiveMtime >= hotCutoff) {
+        hotDirsToCheck.add(slotDir)
+      }
+    }
+    const agMeta = readAntigravityMetadata(
+      dirsMemo.allDirs,
+      loadSqliteConstructor(),
+      preferredNormPaths,
+      normCache,
+      {
+        hotOnly: true,
+        hotDirsToCheck,
+        cutoffMs: options.cutoffMs,
+        historyDirs: dirsMemo.historyDirCandidates
+      }
+    )
+    const fastIndex: JournalIndex = {
+      byNativeId: new Map(),
+      accountHomes,
+      antigravitySummaries: agMeta.summaries,
+      antigravityHistoryByConversationId: agMeta.historyByConvId,
+      antigravityHistoryEntries: agMeta.historyEntries,
+      cliConfiguredModels: readLocalCliConfiguredModels(homeDir, orcaDirs, accountHomes, disabledAgents)
+    }
+    journalHotMemo = {
+      scopeKey,
+      preferredKey,
+      disabledKey,
+      accountHomesKey,
+      dbCacheVersion: summaryDbCacheVersion,
+      historyStamp: readHistoryJsonlStamp(dirsMemo.historyDirCandidates),
+      index: fastIndex
+    }
+    return fastIndex
+  }
+
+  const agMeta = readAntigravityMetadata(
+    dirsMemo.allDirs,
+    loadSqliteConstructor(),
+    preferredNormPaths,
+    normCache,
+    {
+      skipOverflowReads: options?.skipOverflowReads,
+      targetSlotDirs: options?.targetSlotDirs,
+      cutoffMs: options?.cutoffMs,
+      historyDirs: dirsMemo.historyDirCandidates.length > 0 ? dirsMemo.historyDirCandidates : dirsMemo.allDirs
+    }
+  )
+  const fullIndex: JournalIndex = {
     byNativeId: new Map(),
     accountHomes,
     antigravitySummaries: agMeta.summaries,
@@ -1014,4 +1810,14 @@ export function readOrcaJournalIndex(
     antigravityHistoryEntries: agMeta.historyEntries,
     cliConfiguredModels: readLocalCliConfiguredModels(homeDir, orcaDirs, accountHomes, disabledAgents)
   }
+  journalHotMemo = {
+    scopeKey,
+    preferredKey,
+    disabledKey,
+    accountHomesKey,
+    dbCacheVersion: summaryDbCacheVersion,
+    historyStamp: readHistoryJsonlStamp(dirsMemo.historyDirCandidates),
+    index: fullIndex
+  }
+  return fullIndex
 }

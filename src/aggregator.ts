@@ -33,6 +33,7 @@ import {
   type ProvenanceClient,
   type ProvenanceClientBreakdownEntry,
   type ProvenanceSummary,
+  type ScopedPeriodsSnapshot,
   type TimeBucket,
   type TokenBreakdown,
   type TpsStats,
@@ -749,11 +750,17 @@ interface EnrichedSession {
   tps: TpsStats
   sparkline: number[]
   maxTurnTimestampMs: number
+  /** Precomputed 32-bit digest for O(1) historical period base fingerprinting across 18 period passes. */
+  histDigest?: number
 }
 
 export function mapOrcaAgentKind(raw: string | null | undefined): AgentKind | null {
   switch (raw?.trim().toLowerCase()) {
-    case 'claude': case 'claude-code': case 'claude code': return 'claude'
+    case 'claude':
+    case 'claude-code':
+    case 'claude code':
+    case 'claude-agent-teams':
+      return 'claude'
     case 'codex': case 'openai-codex': case 'openai codex': return 'codex'
     case 'antigravity': case 'agy': return 'antigravity'
     case 'gemini': case 'gemini-cli': case 'gemini cli': return 'gemini'
@@ -1032,6 +1039,35 @@ function formatLocalSubagentTitle(st: SessionTranscriptState): string | null {
   return role || name || null
 }
 
+const sessionTurnSummaryCache = new WeakMap<
+  SessionTranscriptState,
+  {
+    sig: string
+    result: {
+      tokens: TokenBreakdown
+      tps: TpsStats
+      sparkline: number[]
+      topModel: string
+      maxTurnTimestampMs: number
+    }
+  }
+>()
+
+function computeSessionTurnSummaryCached(
+  st: SessionTranscriptState,
+  pricing: PricingEngine,
+  fallbackModel: string | null
+) {
+  const sig = `${st.lastMtimeMs}|${st.lastSizeBytes}|${st.turnsByKey.size}|${pricing.getRateVersion()}|${fallbackModel ?? ''}`
+  const hit = sessionTurnSummaryCache.get(st)
+  if (hit && hit.sig === sig) {
+    return hit.result
+  }
+  const result = computeTurnSummary(st.agent, st.turnsByKey.values(), pricing, fallbackModel)
+  sessionTurnSummaryCache.set(st, { sig, result })
+  return result
+}
+
 function enrichSessions(
   sessions: SessionTranscriptState[],
   journal: JournalIndex,
@@ -1070,7 +1106,7 @@ function enrichSessions(
       st.latestModel ||
       journal.cliConfiguredModels?.[st.agent] ||
       DEFAULT_MODEL_DISPLAY[st.agent]
-    const summary = computeTurnSummary(st.agent, st.turnsByKey.values(), pricing, fallbackModel)
+    const summary = computeSessionTurnSummaryCached(st, pricing, fallbackModel)
 
     if (summary.tokens.total <= 0 && !jMeta) continue
 
@@ -1239,68 +1275,161 @@ function buildMultiDayBuckets(now: number, days: number): TimeBucket[] {
   return buckets
 }
 
-function aggregatePeriod(
-  enriched: EnrichedSession[],
-  buckets: TimeBucket[],
-  prevStartMs: number,
-  prevEndMs: number,
-  pricing: PricingEngine,
-  agents: readonly AgentKind[] = ALL_AGENTS,
-  omitZeroAgents = false,
-  includeProvenance = true,
-  precomputedFallbackModel?: Readonly<Record<AgentKind, string>>
-): PeriodSummary {
-  if (buckets.length === 0) {
-    return {
-      tokens: emptyTokenBreakdown(),
-      tps: emptyTpsStats(),
-      previousTotalTokens: null,
-      deltaPercent: null,
-      buckets: [],
-      byAgent: [],
-      byModel: [],
-      byProject: [],
-      byBot: [],
-      ...(includeProvenance ? { provenance: emptyProvenanceSummary() } : {})
+interface InlineTurnMetricAcc {
+  tokens: TokenBreakdown
+  hasPriced: boolean
+  hasUnpriced: boolean
+  weightedGenTokens: number
+  weightedDurSec: number
+  peakTps: number
+  latestTps: number
+  latestTs: number
+  modelCounts: Map<string, number>
+}
+
+function createInlineTurnMetricAcc(): InlineTurnMetricAcc {
+  return {
+    tokens: emptyTokenBreakdown(),
+    hasPriced: false,
+    hasUnpriced: false,
+    weightedGenTokens: 0,
+    weightedDurSec: 0,
+    peakTps: 0,
+    latestTps: 0,
+    latestTs: 0,
+    modelCounts: new Map()
+  }
+}
+
+function cloneInlineTurnMetricAcc(src: InlineTurnMetricAcc): InlineTurnMetricAcc {
+  return {
+    tokens: { ...src.tokens },
+    hasPriced: src.hasPriced,
+    hasUnpriced: src.hasUnpriced,
+    weightedGenTokens: src.weightedGenTokens,
+    weightedDurSec: src.weightedDurSec,
+    peakTps: src.peakTps,
+    latestTps: src.latestTps,
+    latestTs: src.latestTs,
+    modelCounts: new Map(src.modelCounts)
+  }
+}
+
+function addTurnToInlineMetricAcc(
+  acc: InlineTurnMetricAcc,
+  turn: ParsedTurnUsage,
+  turnModel: string | null,
+  turnCost: number,
+  turnCostUnavailable: boolean
+): void {
+  acc.tokens.input += turn.input
+  acc.tokens.output += turn.output
+  acc.tokens.reasoning += turn.reasoning
+  acc.tokens.cacheRead += turn.cacheRead
+  acc.tokens.cacheWrite += turn.cacheWrite
+  acc.tokens.total += turn.total
+  acc.tokens.costUsd += turnCost
+  if (turnCostUnavailable) acc.hasUnpriced = true
+  else if (turn.total > 0) acc.hasPriced = true
+
+  if (turnModel) {
+    acc.modelCounts.set(turnModel, (acc.modelCounts.get(turnModel) ?? 0) + turn.total)
+  }
+
+  if (turn.tps !== null && turn.durationSec !== null && turn.tps > 0) {
+    acc.weightedGenTokens += turn.output + turn.reasoning
+    acc.weightedDurSec += turn.durationSec
+    if (turn.tps > acc.peakTps) acc.peakTps = turn.tps
+    if (turn.timestampMs >= acc.latestTs) {
+      acc.latestTs = turn.timestampMs
+      acc.latestTps = turn.tps
     }
   }
+}
 
-  const rangeStartMs = buckets[0].startMs
-  const rangeEndMs = buckets[buckets.length - 1].endMs
-
-  const totalTokens = emptyTokenBreakdown()
-  let totalHasPriced = false
-  let totalHasUnpriced = false
-  let prevTotalTokens = 0
-  const bucketCostFlags = buckets.map(() => ({ hasPriced: false, hasUnpriced: false }))
-
-  let totalGenOut = 0
-  let totalDurSec = 0
-  let peakTps = 0
-  let latestTps = 0
-  let latestTs = 0
-
-  const periodProv = createProvenanceAccumulator()
-  const perAgentProv: Record<AgentKind, ProvenanceAccumulator> = {
-    claude: createProvenanceAccumulator(),
-    codex: createProvenanceAccumulator(),
-    antigravity: createProvenanceAccumulator(),
-    gemini: createProvenanceAccumulator()
+function finalizeInlineTurnMetricAcc(
+  acc: InlineTurnMetricAcc,
+  agent: AgentKind,
+  fallbackModel: string | null
+): { tokens: TokenBreakdown; tps: TpsStats; topModel: string } {
+  const avgTps =
+    acc.weightedDurSec > 0 ? +(acc.weightedGenTokens / acc.weightedDurSec).toFixed(1) : 0
+  let topModel = fallbackModel || DEFAULT_MODEL_DISPLAY[agent]
+  let bestCount = -1
+  for (const [m, cnt] of acc.modelCounts.entries()) {
+    if (cnt > bestCount) {
+      bestCount = cnt
+      topModel = m
+    }
   }
-  const perAgentTurns: Record<AgentKind, ParsedTurnUsage[]> = {
-    claude: [],
-    codex: [],
-    antigravity: [],
-    gemini: []
+  const tokens = applyCostAvailabilityFlags(
+    {
+      ...acc.tokens,
+      costUsd: +acc.tokens.costUsd.toFixed(6)
+    },
+    acc.hasPriced,
+    acc.hasUnpriced
+  )
+  return {
+    tokens,
+    tps: {
+      liveTps: +(acc.latestTps || avgTps).toFixed(1),
+      avgTps,
+      peakTps: +acc.peakTps.toFixed(1)
+    },
+    topModel
   }
-  const perAgentFallbackModel: Record<AgentKind, string> = precomputedFallbackModel
-    ? { ...precomputedFallbackModel }
-    : { ...DEFAULT_MODEL_DISPLAY }
-  const perModelMap = new Map<
+}
+
+function cloneProvenanceAccumulator(src: ProvenanceAccumulator): ProvenanceAccumulator {
+  const clients = new Map<
     string,
-    { agent: AgentKind; modelLabel: string; turns: ParsedTurnUsage[]; prov: ProvenanceAccumulator }
+    {
+      client: ProvenanceClient
+      bucket: ProvenanceBucket
+      label: string
+      tokens: number
+      costUsd: number
+      sessionIds: Set<string>
+      hasPriced: boolean
+      hasUnpriced: boolean
+    }
   >()
-  const perProjectMap = new Map<
+  for (const [k, v] of src.clients.entries()) {
+    clients.set(k, { ...v, sessionIds: new Set(v.sessionIds) })
+  }
+  return {
+    orca: { ...src.orca, sessionIds: new Set(src.orca.sessionIds) },
+    external: { ...src.external, sessionIds: new Set(src.external.sessionIds) },
+    cli: { ...src.cli, sessionIds: new Set(src.cli.sessionIds) },
+    clients
+  }
+}
+
+interface PeriodAccumulator {
+  rangeStartMs: number
+  rangeEndMs: number
+  prevStartMs: number
+  prevEndMs: number
+  buckets: TimeBucket[]
+  bucketCostFlags: Array<{ hasPriced: boolean; hasUnpriced: boolean }>
+  totalTokens: TokenBreakdown
+  totalHasPriced: boolean
+  totalHasUnpriced: boolean
+  prevTotalTokens: number
+  totalGenOut: number
+  totalDurSec: number
+  peakTps: number
+  latestTps: number
+  latestTs: number
+  periodProv: ProvenanceAccumulator
+  perAgentProv: Record<AgentKind, ProvenanceAccumulator>
+  perAgentAcc: Record<AgentKind, InlineTurnMetricAcc>
+  perModelMap: Map<
+    string,
+    { agent: AgentKind; modelLabel: string; acc: InlineTurnMetricAcc; prov: ProvenanceAccumulator }
+  >
+  perProjectMap: Map<
     string,
     {
       label: string
@@ -1310,8 +1439,8 @@ function aggregatePeriod(
       sessionIds: Set<string>
       prov: ProvenanceAccumulator
     }
-  >()
-  const perBotMap = new Map<
+  >
+  perBotMap: Map<
     string,
     {
       label: string
@@ -1322,14 +1451,140 @@ function aggregatePeriod(
       sessionIds: Set<string>
       prov: ProvenanceAccumulator
     }
-  >()
+  >
+}
 
-  for (const session of enriched) {
+function createPeriodAccumulator(
+  buckets: TimeBucket[],
+  prevStartMs: number,
+  prevEndMs: number
+): PeriodAccumulator {
+  return {
+    rangeStartMs: buckets[0].startMs,
+    rangeEndMs: buckets[buckets.length - 1].endMs,
+    prevStartMs,
+    prevEndMs,
+    buckets,
+    bucketCostFlags: buckets.map(() => ({ hasPriced: false, hasUnpriced: false })),
+    totalTokens: emptyTokenBreakdown(),
+    totalHasPriced: false,
+    totalHasUnpriced: false,
+    prevTotalTokens: 0,
+    totalGenOut: 0,
+    totalDurSec: 0,
+    peakTps: 0,
+    latestTps: 0,
+    latestTs: 0,
+    periodProv: createProvenanceAccumulator(),
+    perAgentProv: {
+      claude: createProvenanceAccumulator(),
+      codex: createProvenanceAccumulator(),
+      antigravity: createProvenanceAccumulator(),
+      gemini: createProvenanceAccumulator()
+    },
+    perAgentAcc: {
+      claude: createInlineTurnMetricAcc(),
+      codex: createInlineTurnMetricAcc(),
+      antigravity: createInlineTurnMetricAcc(),
+      gemini: createInlineTurnMetricAcc()
+    },
+    perModelMap: new Map(),
+    perProjectMap: new Map(),
+    perBotMap: new Map()
+  }
+}
+
+function clonePeriodAccumulator(src: PeriodAccumulator): PeriodAccumulator {
+  const perModelMap: PeriodAccumulator['perModelMap'] = new Map()
+  for (const [k, v] of src.perModelMap.entries()) {
+    perModelMap.set(k, {
+      agent: v.agent,
+      modelLabel: v.modelLabel,
+      acc: cloneInlineTurnMetricAcc(v.acc),
+      prov: cloneProvenanceAccumulator(v.prov)
+    })
+  }
+  const perProjectMap: PeriodAccumulator['perProjectMap'] = new Map()
+  for (const [k, v] of src.perProjectMap.entries()) {
+    perProjectMap.set(k, {
+      label: v.label,
+      tokens: { ...v.tokens },
+      hasPriced: v.hasPriced,
+      hasUnpriced: v.hasUnpriced,
+      sessionIds: new Set(v.sessionIds),
+      prov: cloneProvenanceAccumulator(v.prov)
+    })
+  }
+  const perBotMap: PeriodAccumulator['perBotMap'] = new Map()
+  for (const [k, v] of src.perBotMap.entries()) {
+    perBotMap.set(k, {
+      label: v.label,
+      isManual: v.isManual,
+      tokens: { ...v.tokens },
+      hasPriced: v.hasPriced,
+      hasUnpriced: v.hasUnpriced,
+      sessionIds: new Set(v.sessionIds),
+      prov: cloneProvenanceAccumulator(v.prov)
+    })
+  }
+  return {
+    rangeStartMs: src.rangeStartMs,
+    rangeEndMs: src.rangeEndMs,
+    prevStartMs: src.prevStartMs,
+    prevEndMs: src.prevEndMs,
+    buckets: src.buckets.map((b) => ({ ...b, byAgent: { ...b.byAgent } })),
+    bucketCostFlags: src.bucketCostFlags.map((f) => ({ ...f })),
+    totalTokens: { ...src.totalTokens },
+    totalHasPriced: src.totalHasPriced,
+    totalHasUnpriced: src.totalHasUnpriced,
+    prevTotalTokens: src.prevTotalTokens,
+    totalGenOut: src.totalGenOut,
+    totalDurSec: src.totalDurSec,
+    peakTps: src.peakTps,
+    latestTps: src.latestTps,
+    latestTs: src.latestTs,
+    periodProv: cloneProvenanceAccumulator(src.periodProv),
+    perAgentProv: {
+      claude: cloneProvenanceAccumulator(src.perAgentProv.claude),
+      codex: cloneProvenanceAccumulator(src.perAgentProv.codex),
+      antigravity: cloneProvenanceAccumulator(src.perAgentProv.antigravity),
+      gemini: cloneProvenanceAccumulator(src.perAgentProv.gemini)
+    },
+    perAgentAcc: {
+      claude: cloneInlineTurnMetricAcc(src.perAgentAcc.claude),
+      codex: cloneInlineTurnMetricAcc(src.perAgentAcc.codex),
+      antigravity: cloneInlineTurnMetricAcc(src.perAgentAcc.antigravity),
+      gemini: cloneInlineTurnMetricAcc(src.perAgentAcc.gemini)
+    },
+    perModelMap,
+    perProjectMap,
+    perBotMap
+  }
+}
+
+function findBucketIndexBinary(buckets: readonly TimeBucket[], ts: number): number {
+  let lo = 0
+  let hi = buckets.length - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    const b = buckets[mid]
+    if (ts < b.startMs) hi = mid - 1
+    else if (ts >= b.endMs) lo = mid + 1
+    else return mid
+  }
+  return -1
+}
+
+function foldSessionsIntoPeriodAccumulator(
+  acc: PeriodAccumulator,
+  sessions: readonly EnrichedSession[],
+  pricing: PricingEngine
+): void {
+  const { rangeStartMs, rangeEndMs, prevStartMs, prevEndMs, buckets, bucketCostFlags } = acc
+
+  for (const session of sessions) {
     const agent = session.state.agent
     const sessionKey = `${agent}:${session.state.sessionId}`
-    if (!precomputedFallbackModel && session.modelLabel) {
-      perAgentFallbackModel[agent] = session.modelLabel
-    }
     const projectLabel =
       session.projectName && session.workspaceName && session.projectName !== session.workspaceName
         ? `${session.projectName} / ${session.workspaceName}`
@@ -1343,7 +1598,7 @@ function aggregatePeriod(
     for (const turn of session.state.turnsByKey.values()) {
       const ts = turn.timestampMs
       if (ts >= prevStartMs && ts < prevEndMs) {
-        prevTotalTokens += turn.total
+        acc.prevTotalTokens += turn.total
       }
       if (ts < rangeStartMs || ts >= rangeEndMs) {
         continue
@@ -1365,18 +1620,18 @@ function aggregatePeriod(
       const turnCost = turnEst.costUsd
       const turnCostUnavailable = turnEst.costUnavailable
 
-      totalTokens.input += turn.input
-      totalTokens.output += turn.output
-      totalTokens.reasoning += turn.reasoning
-      totalTokens.cacheRead += turn.cacheRead
-      totalTokens.cacheWrite += turn.cacheWrite
-      totalTokens.total += turn.total
-      totalTokens.costUsd += turnCost
-      if (turnCostUnavailable) totalHasUnpriced = true
-      else if (turn.total > 0) totalHasPriced = true
+      acc.totalTokens.input += turn.input
+      acc.totalTokens.output += turn.output
+      acc.totalTokens.reasoning += turn.reasoning
+      acc.totalTokens.cacheRead += turn.cacheRead
+      acc.totalTokens.cacheWrite += turn.cacheWrite
+      acc.totalTokens.total += turn.total
+      acc.totalTokens.costUsd += turnCost
+      if (turnCostUnavailable) acc.totalHasUnpriced = true
+      else if (turn.total > 0) acc.totalHasPriced = true
 
       addToProvenanceAccumulator(
-        periodProv,
+        acc.periodProv,
         session.provenance,
         turn.total,
         turnCost,
@@ -1384,7 +1639,7 @@ function aggregatePeriod(
         turnCostUnavailable
       )
       addToProvenanceAccumulator(
-        perAgentProv[agent],
+        acc.perAgentProv[agent],
         session.provenance,
         turn.total,
         turnCost,
@@ -1392,22 +1647,33 @@ function aggregatePeriod(
         turnCostUnavailable
       )
 
-      const resolvedTurn = turn.model ? turn : { ...turn, model: resolvedTurnModel }
-      perAgentTurns[agent].push(resolvedTurn)
+      addTurnToInlineMetricAcc(
+        acc.perAgentAcc[agent],
+        turn,
+        resolvedTurnModel,
+        turnCost,
+        turnCostUnavailable
+      )
 
       const modelLabel = baseModelLabel(agent, resolvedTurnModel)
       const modelKey = `${agent}::${modelLabel.toLowerCase()}`
-      let modelBucket = perModelMap.get(modelKey)
+      let modelBucket = acc.perModelMap.get(modelKey)
       if (!modelBucket) {
         modelBucket = {
           agent,
           modelLabel,
-          turns: [],
+          acc: createInlineTurnMetricAcc(),
           prov: createProvenanceAccumulator()
         }
-        perModelMap.set(modelKey, modelBucket)
+        acc.perModelMap.set(modelKey, modelBucket)
       }
-      modelBucket.turns.push(resolvedTurn)
+      addTurnToInlineMetricAcc(
+        modelBucket.acc,
+        turn,
+        resolvedTurnModel,
+        turnCost,
+        turnCostUnavailable
+      )
       addToProvenanceAccumulator(
         modelBucket.prov,
         session.provenance,
@@ -1417,7 +1683,7 @@ function aggregatePeriod(
         turnCostUnavailable
       )
 
-      let projBucket = perProjectMap.get(projectKey)
+      let projBucket = acc.perProjectMap.get(projectKey)
       if (!projBucket) {
         projBucket = {
           label: projectLabel,
@@ -1427,7 +1693,7 @@ function aggregatePeriod(
           sessionIds: new Set(),
           prov: createProvenanceAccumulator()
         }
-        perProjectMap.set(projectKey, projBucket)
+        acc.perProjectMap.set(projectKey, projBucket)
       }
       projBucket.tokens.input += turn.input
       projBucket.tokens.output += turn.output
@@ -1448,7 +1714,7 @@ function aggregatePeriod(
         turnCostUnavailable
       )
 
-      let botBucket = perBotMap.get(botKey)
+      let botBucket = acc.perBotMap.get(botKey)
       if (!botBucket) {
         botBucket = {
           label: botLabel,
@@ -1459,7 +1725,7 @@ function aggregatePeriod(
           sessionIds: new Set(),
           prov: createProvenanceAccumulator()
         }
-        perBotMap.set(botKey, botBucket)
+        acc.perBotMap.set(botKey, botBucket)
       }
       botBucket.tokens.input += turn.input
       botBucket.tokens.output += turn.output
@@ -1481,45 +1747,63 @@ function aggregatePeriod(
       )
 
       if (turn.tps !== null && turn.durationSec !== null && turn.tps > 0) {
-        totalGenOut += turn.output + turn.reasoning
-        totalDurSec += turn.durationSec
-        if (turn.tps > peakTps) peakTps = turn.tps
-        if (ts >= latestTs) {
-          latestTs = ts
-          latestTps = turn.tps
+        acc.totalGenOut += turn.output + turn.reasoning
+        acc.totalDurSec += turn.durationSec
+        if (turn.tps > acc.peakTps) acc.peakTps = turn.tps
+        if (ts >= acc.latestTs) {
+          acc.latestTs = ts
+          acc.latestTps = turn.tps
         }
       }
 
-      for (let i = 0; i < buckets.length; i++) {
-        const b = buckets[i]
-        if (ts >= b.startMs && ts < b.endMs) {
-          b.totalTokens += turn.total
-          b.costUsd = +(b.costUsd + turnCost).toFixed(6)
-          b.byAgent[agent] += turn.total
-          if (turnCostUnavailable) bucketCostFlags[i].hasUnpriced = true
-          else if (turn.total > 0) bucketCostFlags[i].hasPriced = true
-          break
-        }
+      const bIdx = findBucketIndexBinary(buckets, ts)
+      if (bIdx >= 0) {
+        const b = buckets[bIdx]
+        b.totalTokens += turn.total
+        b.costUsd += turnCost
+        b.byAgent[agent] += turn.total
+        if (turnCostUnavailable) bucketCostFlags[bIdx].hasUnpriced = true
+        else if (turn.total > 0) bucketCostFlags[bIdx].hasPriced = true
       }
     }
   }
+}
 
+function finalizePeriodAccumulator(
+  acc: PeriodAccumulator,
+  agents: readonly AgentKind[],
+  omitZeroAgents: boolean,
+  includeProvenance: boolean,
+  perAgentFallbackModel: Readonly<Record<AgentKind, string>>
+): PeriodSummary {
+  const { buckets, bucketCostFlags, totalTokens, prevTotalTokens } = acc
   totalTokens.costUsd = +totalTokens.costUsd.toFixed(6)
-  applyCostAvailabilityFlags(totalTokens, totalHasPriced, totalHasUnpriced)
+  applyCostAvailabilityFlags(totalTokens, acc.totalHasPriced, acc.totalHasUnpriced)
   for (let i = 0; i < buckets.length; i++) {
-    applyCostAvailabilityFlags(buckets[i], bucketCostFlags[i].hasPriced, bucketCostFlags[i].hasUnpriced)
+    buckets[i].costUsd = +buckets[i].costUsd.toFixed(6)
+    applyCostAvailabilityFlags(
+      buckets[i],
+      bucketCostFlags[i].hasPriced,
+      bucketCostFlags[i].hasUnpriced
+    )
   }
-  const avgTps = totalDurSec > 0 ? +(totalGenOut / totalDurSec).toFixed(1) : 0
+  const avgTps = acc.totalDurSec > 0 ? +(acc.totalGenOut / acc.totalDurSec).toFixed(1) : 0
 
   const topModels = new Map<AgentKind, { label: string; tokens: number }>()
-  for (const { agent, modelLabel, turns } of perModelMap.values()) {
-    const tokens = turns.reduce((sum, t) => sum + t.total, 0)
-    if (tokens > (topModels.get(agent)?.tokens ?? 0)) topModels.set(agent, { label: modelLabel, tokens })
+  for (const entry of acc.perModelMap.values()) {
+    const tokens = entry.acc.tokens.total
+    if (tokens > (topModels.get(entry.agent)?.tokens ?? 0)) {
+      topModels.set(entry.agent, { label: entry.modelLabel, tokens })
+    }
   }
 
   const byAgent: AgentSummaryRow[] = agents
     .map((agent) => {
-      const sub = computeTurnSummary(agent, perAgentTurns[agent], pricing, perAgentFallbackModel[agent])
+      const sub = finalizeInlineTurnMetricAcc(
+        acc.perAgentAcc[agent],
+        agent,
+        perAgentFallbackModel[agent]
+      )
       const sharePercent =
         totalTokens.total > 0 ? +((sub.tokens.total / totalTokens.total) * 100).toFixed(1) : 0
       const topModel = topModels.get(agent)?.label ?? baseModelLabel(agent, sub.topModel)
@@ -1531,17 +1815,17 @@ function aggregatePeriod(
         tps: sub.tps,
         topModel,
         ...(includeProvenance
-          ? { provenance: finalizeProvenanceSummary(perAgentProv[agent], sub.tokens.costUsd) }
+          ? { provenance: finalizeProvenanceSummary(acc.perAgentProv[agent], sub.tokens.costUsd) }
           : {})
       }
     })
     .filter((row) => !omitZeroAgents || row.tokens.total > 0)
     .sort((a, b) => b.tokens.total - a.tokens.total)
 
-  const sortedModelEntries = Array.from(perModelMap.values())
+  const sortedModelEntries = Array.from(acc.perModelMap.values())
     .map((entry) => ({
       entry,
-      sub: computeTurnSummary(entry.agent, entry.turns, pricing, entry.modelLabel)
+      sub: finalizeInlineTurnMetricAcc(entry.acc, entry.agent, entry.modelLabel)
     }))
     .filter((item) => item.sub.tokens.total > 0)
     .sort(
@@ -1621,7 +1905,7 @@ function aggregatePeriod(
     })
   }
 
-  const sortedProjectEntries = Array.from(perProjectMap.entries())
+  const sortedProjectEntries = Array.from(acc.perProjectMap.entries())
     .filter(([, entry]) => entry.tokens.total > 0)
     .sort(
       ([, a], [, b]) =>
@@ -1683,7 +1967,7 @@ function aggregatePeriod(
     })
   }
 
-  const sortedBotEntries = Array.from(perBotMap.entries())
+  const sortedBotEntries = Array.from(acc.perBotMap.entries())
     .filter(([, entry]) => entry.tokens.total > 0)
     .sort(
       ([, a], [, b]) =>
@@ -1758,9 +2042,9 @@ function aggregatePeriod(
   return {
     tokens: totalTokens,
     tps: {
-      liveTps: +(latestTps || avgTps).toFixed(1),
+      liveTps: +(acc.latestTps || avgTps).toFixed(1),
       avgTps,
-      peakTps: +peakTps.toFixed(1)
+      peakTps: +acc.peakTps.toFixed(1)
     },
     previousTotalTokens: prevTotalTokens > 0 ? prevTotalTokens : null,
     deltaPercent,
@@ -1770,9 +2054,352 @@ function aggregatePeriod(
     byProject,
     byBot,
     ...(includeProvenance
-      ? { provenance: finalizeProvenanceSummary(periodProv, totalTokens.costUsd) }
+      ? { provenance: finalizeProvenanceSummary(acc.periodProv, totalTokens.costUsd) }
       : {})
   }
+}
+
+const MAX_HISTORICAL_PERIOD_BASE_CACHE = 32
+const historicalPeriodBaseCache = new Map<string, PeriodAccumulator>()
+
+interface HistoricalEnrichCacheEntry {
+  key: string
+  enriched: EnrichedSession[]
+  periodsAllCacheKey?: string
+  periodsAll?: ScopedPeriodsSnapshot['all']
+  periodsOrcaAll?: ScopedPeriodsSnapshot['all']
+  periodsExtAll?: ScopedPeriodsSnapshot['all']
+  sessionsAllPreSorted?: WorktreeSessionItem[]
+}
+
+let historicalEnrichCache: HistoricalEnrichCacheEntry | null = null
+
+interface FullPeriodsSnapshotMemo {
+  key: string
+  periods: ScopedPeriodsSnapshot
+  periodsBySource?: {
+    orca: ScopedPeriodsSnapshot
+    external: ScopedPeriodsSnapshot
+  }
+  /** Top <=80 selected EnrichedSession refs (immutable order for this key); `toSessionItem` ALWAYS runs fresh with current `now` so `active` decays accurately. */
+  selectedWorktreeSessions: EnrichedSession[]
+  selectedAllSessions: EnrichedSession[]
+}
+
+interface RawHistDigestEntry {
+  agent: AgentKind
+  sessionId: string
+  filePath: string
+  cwd: string | null
+  latestModel: string | null
+  parentSessionId: string | null
+  cliCustomTitle: string | null
+  titleHint: string | null
+  subagentName: string | null
+  subagentRole: string | null
+  isSubagent: boolean
+  orcaObserved: boolean
+  provDir: string | undefined
+  provOriginator: string | null | undefined
+  provSource: string | null | undefined
+  provEntrypoint: string | null | undefined
+  provPromptSource: string | null | undefined
+  provTurnOrigin: string | null | undefined
+  provOrcaMarker: boolean | undefined
+  digest: number
+}
+
+let fullPeriodsMemo: FullPeriodsSnapshotMemo | null = null
+const journalContentDigestCache = new WeakMap<JournalIndex, string>()
+const rawHistSessionDigestCache = new WeakMap<SessionTranscriptState, RawHistDigestEntry>()
+
+export function clearAggregatorCache(): void {
+  historicalPeriodBaseCache.clear()
+  historicalEnrichCache = null
+  fullPeriodsMemo = null
+}
+
+function getJournalContentDigest(journal: JournalIndex): string {
+  const cached = journalContentDigestCache.get(journal)
+  if (cached !== undefined) return cached
+
+  let h1 = 2166136261
+  let h2 = 0x9e3779b9
+  if (journal.cliConfiguredModels) {
+    const entries = Object.entries(journal.cliConfiguredModels).sort(([a], [b]) => a.localeCompare(b))
+    for (const [k, v] of entries) {
+      h1 = hashStr32(h1, `${k}=${v ?? ''};`)
+    }
+  }
+  for (const [id, meta] of journal.byNativeId.entries()) {
+    let eh = 2166136261
+    eh = hashStr32(eh, id)
+    if (meta.provider) eh = hashStr32(eh, meta.provider)
+    if (meta.title) eh = hashStr32(eh, meta.title)
+    if (meta.workspacePath) eh = hashStr32(eh, meta.workspacePath)
+    if (meta.model) eh = hashStr32(eh, meta.model)
+    eh = (eh ^ (meta.updatedAt | 0)) >>> 0
+    h1 = (h1 ^ eh) >>> 0
+    h2 = (h2 + eh) >>> 0
+  }
+  if (journal.antigravitySummaries) {
+    for (const [cid, s] of journal.antigravitySummaries.entries()) {
+      let eh = 2166136261
+      eh = hashStr32(eh, cid)
+      if (s.title) eh = hashStr32(eh, s.title)
+      if (s.agentName) eh = hashStr32(eh, s.agentName)
+      if (s.parentConversationId) eh = hashStr32(eh, s.parentConversationId)
+      if (s.workspacePath) eh = hashStr32(eh, s.workspacePath)
+      eh = (eh ^ (s.isSubagent ? 1 : 0) ^ (s.updatedAtMs | 0)) >>> 0
+      h1 = (h1 ^ eh) >>> 0
+      h2 = (h2 + eh) >>> 0
+    }
+  }
+  if (journal.antigravityHistoryByConversationId) {
+    for (const [cid, ws] of journal.antigravityHistoryByConversationId.entries()) {
+      const eh = hashStr32(hashStr32(2166136261, cid), ws)
+      h1 = (h1 ^ eh) >>> 0
+      h2 = (h2 + eh) >>> 0
+    }
+  }
+  const digest = `${journal.byNativeId.size}:${journal.antigravitySummaries?.size ?? 0}:${h1.toString(36)}:${h2.toString(36)}`
+  journalContentDigestCache.set(journal, digest)
+  return digest
+}
+
+function computeRawHistoricalSessionsKey(
+  pureHistorical: readonly SessionTranscriptState[],
+  todayStartMs: number,
+  pricing: PricingEngine,
+  journal: JournalIndex,
+  indexedWorkspaces: readonly IndexedWorkspace[],
+  botMap: ReadonlyMap<string, string | null> | undefined,
+  homeDir?: string,
+  orcaAppDirs?: readonly string[]
+): string {
+  let h1 = 2166136261
+  let h2 = 0x9e3779b9
+  let totalTurns = 0
+
+  for (let i = 0; i < pureHistorical.length; i++) {
+    const s = pureHistorical[i]
+    totalTurns += s.turnsByKey.size
+    const prov = s.provenanceSignals
+    const cached = rawHistSessionDigestCache.get(s)
+    let sd: number
+    if (
+      cached &&
+      cached.agent === s.agent &&
+      cached.sessionId === s.sessionId &&
+      cached.filePath === s.filePath &&
+      cached.cwd === s.cwd &&
+      cached.latestModel === s.latestModel &&
+      cached.parentSessionId === s.parentSessionId &&
+      cached.cliCustomTitle === s.cliCustomTitle &&
+      cached.titleHint === s.titleHint &&
+      cached.subagentName === s.subagentName &&
+      cached.subagentRole === s.subagentRole &&
+      cached.isSubagent === s.isSubagent &&
+      cached.orcaObserved === Boolean(s.orcaObserved) &&
+      cached.provDir === prov?.sourceDirKind &&
+      cached.provOriginator === prov?.originator &&
+      cached.provSource === prov?.source &&
+      cached.provEntrypoint === prov?.entrypoint &&
+      cached.provPromptSource === prov?.promptSource &&
+      cached.provTurnOrigin === prov?.turnOrigin &&
+      cached.provOrcaMarker === prov?.orcaMarker
+    ) {
+      sd = cached.digest
+    } else {
+      sd = 2166136261
+      sd = hashStr32(sd, s.agent)
+      sd = hashStr32(sd, s.sessionId)
+      sd = hashStr32(sd, s.filePath)
+      if (s.cwd) sd = hashStr32(sd, s.cwd)
+      if (s.latestModel) sd = hashStr32(sd, s.latestModel)
+      if (s.parentSessionId) sd = hashStr32(sd, s.parentSessionId)
+      if (s.cliCustomTitle) sd = hashStr32(sd, s.cliCustomTitle)
+      if (s.titleHint) sd = hashStr32(sd, s.titleHint)
+      if (s.subagentName) sd = hashStr32(sd, s.subagentName)
+      if (s.subagentRole) sd = hashStr32(sd, s.subagentRole)
+      if (s.isSubagent) sd = (sd ^ 0x33333333) >>> 0
+      if (s.orcaObserved) sd = (sd ^ 0x5a5a5a5a) >>> 0
+      if (prov) {
+        if (prov.sourceDirKind) sd = hashStr32(sd, prov.sourceDirKind)
+        if (prov.originator) sd = hashStr32(sd, prov.originator)
+        if (prov.source) sd = hashStr32(sd, prov.source)
+        if (prov.entrypoint) sd = hashStr32(sd, prov.entrypoint)
+        if (prov.promptSource) sd = hashStr32(sd, prov.promptSource)
+        if (prov.turnOrigin) sd = hashStr32(sd, prov.turnOrigin)
+        if (prov.orcaMarker) sd = (sd ^ 0x6c6c6c6c) >>> 0
+      }
+      rawHistSessionDigestCache.set(s, {
+        agent: s.agent,
+        sessionId: s.sessionId,
+        filePath: s.filePath,
+        cwd: s.cwd,
+        latestModel: s.latestModel,
+        parentSessionId: s.parentSessionId,
+        cliCustomTitle: s.cliCustomTitle,
+        titleHint: s.titleHint,
+        subagentName: s.subagentName,
+        subagentRole: s.subagentRole,
+        isSubagent: s.isSubagent,
+        orcaObserved: Boolean(s.orcaObserved),
+        provDir: prov?.sourceDirKind,
+        provOriginator: prov?.originator,
+        provSource: prov?.source,
+        provEntrypoint: prov?.entrypoint,
+        provPromptSource: prov?.promptSource,
+        provTurnOrigin: prov?.turnOrigin,
+        provOrcaMarker: prov?.orcaMarker,
+        digest: sd
+      })
+    }
+    h1 = (Math.imul(h1 ^ sd, 16777619) + i) >>> 0
+    h2 = (Math.imul(h2 ^ ((s.lastMtimeMs | 0) ^ (s.lastSizeBytes | 0) ^ s.turnsByKey.size), 2654435761) + i) >>> 0
+  }
+
+  let wsSig = ''
+  for (const w of indexedWorkspaces) wsSig += `${w.id}:${w.normPath}:${w.project ?? ''}:${w.name ?? ''};`
+  let botSig = ''
+  if (botMap && botMap.size > 0) {
+    for (const [k, v] of botMap) botSig += `${k}=${v ?? ''};`
+  }
+  const jSig = getJournalContentDigest(journal)
+  const envSig = `${homeDir ?? ''}|${(orcaAppDirs ?? []).join(',')}`
+  return `${todayStartMs}|${pricing.getRateVersion()}|${envSig}|${jSig}|${wsSig}|${botSig}|${pureHistorical.length}:${totalTurns}:${h1.toString(36)}:${h2.toString(36)}`
+}
+
+function hashStr32(h: number, s: string): number {
+  for (let i = 0; i < s.length; i++) {
+    h = Math.imul(h ^ s.charCodeAt(i), 16777619)
+  }
+  return h >>> 0
+}
+
+function computeHistoricalSessionsFingerprint(sessions: readonly EnrichedSession[]): string {
+  let h1 = 2166136261
+  let h2 = 0x9e3779b9
+  let totalTurns = 0
+  let totalTokens = 0
+  for (let i = 0; i < sessions.length; i++) {
+    const s = sessions[i]
+    totalTurns += s.state.turnsByKey.size
+    totalTokens += s.tokens.total
+    let d = s.histDigest
+    if (d === undefined) {
+      d = 2166136261
+      d = hashStr32(d, s.state.agent)
+      d = hashStr32(d, s.state.sessionId)
+      d = hashStr32(d, s.modelLabel)
+      if (s.projectName) d = hashStr32(d, s.projectName)
+      if (s.workspaceName) d = hashStr32(d, s.workspaceName)
+      if (s.botName) d = hashStr32(d, s.botName)
+      d = hashStr32(d, s.provenance.bucket)
+      d = hashStr32(d, s.provenance.client)
+      if (s.provenance.label) d = hashStr32(d, s.provenance.label)
+      d = hashStr32(d, String(s.tokens.costUsd))
+      d = (d ^ (s.tokens.costUnavailable ? 1 : 0) ^ (s.tokens.hasUnpricedCost ? 2 : 0)) >>> 0
+      s.histDigest = d
+    }
+    h1 = (Math.imul(h1 ^ d, 16777619) + i) >>> 0
+    h2 = (Math.imul(h2 ^ ((s.state.lastMtimeMs | 0) ^ (s.state.lastSizeBytes | 0)), 2654435761) + i) >>> 0
+  }
+  return `${sessions.length}:${totalTurns}:${totalTokens}:${h1.toString(36)}:${h2.toString(36)}`
+}
+
+function aggregatePeriod(
+  enriched: EnrichedSession[],
+  buckets: TimeBucket[],
+  prevStartMs: number,
+  prevEndMs: number,
+  pricing: PricingEngine,
+  agents: readonly AgentKind[] = ALL_AGENTS,
+  omitZeroAgents = false,
+  includeProvenance = true,
+  precomputedFallbackModel?: Readonly<Record<AgentKind, string>>,
+  todayStartMs?: number
+): PeriodSummary {
+  if (buckets.length === 0) {
+    return {
+      tokens: emptyTokenBreakdown(),
+      tps: emptyTpsStats(),
+      previousTotalTokens: null,
+      deltaPercent: null,
+      buckets: [],
+      byAgent: [],
+      byModel: [],
+      byProject: [],
+      byBot: [],
+      ...(includeProvenance ? { provenance: emptyProvenanceSummary() } : {})
+    }
+  }
+
+  const perAgentFallbackModel: Record<AgentKind, string> = precomputedFallbackModel
+    ? { ...precomputedFallbackModel }
+    : { ...DEFAULT_MODEL_DISPLAY }
+  if (!precomputedFallbackModel) {
+    for (const session of enriched) {
+      if (session.modelLabel) perAgentFallbackModel[session.state.agent] = session.modelLabel
+    }
+  }
+
+  // Immutable historical base rollup cache: sessions whose file mtime & max turn are strictly
+  // before local midnight never change during the day (invalidated on midnight/pricing/bot/focus/agent change).
+  if (todayStartMs !== undefined && enriched.length >= 16) {
+    const historical: EnrichedSession[] = []
+    const mutable: EnrichedSession[] = []
+    for (const s of enriched) {
+      if (s.state.lastMtimeMs < todayStartMs && s.maxTurnTimestampMs < todayStartMs) {
+        historical.push(s)
+      } else {
+        mutable.push(s)
+      }
+    }
+
+    if (historical.length > 0) {
+      const histFp = computeHistoricalSessionsFingerprint(historical)
+      const cacheKey = `${buckets[0].startMs}|${buckets[buckets.length - 1].endMs}|${buckets.length}|${prevStartMs}|${prevEndMs}|${pricing.getRateVersion()}|${histFp}`
+      let baseAcc = historicalPeriodBaseCache.get(cacheKey)
+      if (!baseAcc) {
+        const baseBuckets = buckets.map((b) => ({ ...b, byAgent: { ...b.byAgent } }))
+        baseAcc = createPeriodAccumulator(baseBuckets, prevStartMs, prevEndMs)
+        foldSessionsIntoPeriodAccumulator(baseAcc, historical, pricing)
+        if (historicalPeriodBaseCache.size >= MAX_HISTORICAL_PERIOD_BASE_CACHE) {
+          const oldest = historicalPeriodBaseCache.keys().next().value
+          if (oldest !== undefined) historicalPeriodBaseCache.delete(oldest)
+        }
+        historicalPeriodBaseCache.set(cacheKey, baseAcc)
+      } else {
+        // Refresh LRU position
+        historicalPeriodBaseCache.delete(cacheKey)
+        historicalPeriodBaseCache.set(cacheKey, baseAcc)
+      }
+
+      const workingAcc = clonePeriodAccumulator(baseAcc)
+      if (mutable.length > 0) {
+        foldSessionsIntoPeriodAccumulator(workingAcc, mutable, pricing)
+      }
+      return finalizePeriodAccumulator(
+        workingAcc,
+        agents,
+        omitZeroAgents,
+        includeProvenance,
+        perAgentFallbackModel
+      )
+    }
+  }
+
+  const acc = createPeriodAccumulator(buckets, prevStartMs, prevEndMs)
+  foldSessionsIntoPeriodAccumulator(acc, enriched, pricing)
+  return finalizePeriodAccumulator(
+    acc,
+    agents,
+    omitZeroAgents,
+    includeProvenance,
+    perAgentFallbackModel
+  )
 }
 
 export function buildDashboardSnapshot(
@@ -1787,20 +2414,144 @@ export function buildDashboardSnapshot(
   const enabledAgents = ALL_AGENTS.filter((a) => !disabledAgents?.has(a))
   const indexedWorkspaces = indexKnownWorkspaces(runtime.knownWorkspaces ?? [])
   const liveBySessionKey = indexLiveAgents(runtime.liveAgents)
-  const enrichedAll = enrichSessions(
-    rawSessions,
-    journal,
-    pricing,
-    indexedWorkspaces,
-    liveBySessionKey,
-    rawSessions,
-    {
-      botByWorkspacePath: runtime.botByWorkspacePath,
-      liveAgents: runtime.liveAgents,
-      homeDir: runtime.homeDir,
-      orcaAppDirs: runtime.orcaAppDirs
+  const todayStart = startOfLocalDay(now).getTime()
+
+  let enrichedAll: EnrichedSession[]
+  let matchedHistEnrichKey: string | null = null
+  if (rawSessions.length >= 32) {
+    const historicalCandidates: SessionTranscriptState[] = []
+    const mutableRaw: SessionTranscriptState[] = []
+    for (let i = 0; i < rawSessions.length; i++) {
+      const s = rawSessions[i]
+      if (s.lastMtimeMs < todayStart && s.updatedAtMs < todayStart) {
+        historicalCandidates.push(s)
+      } else {
+        mutableRaw.push(s)
+      }
     }
-  )
+
+    // Partition out any historical session sharing a sessionId OR parent/child ancestry
+    // with a today/live session (e.g. cross-midnight parent -> child subagent inheritance,
+    // or multi-rollout Codex segments sharing one sessionId), so both sides of a cross-midnight
+    // edge are enriched together with full provenance/bot/spawnedSubagents inheritance.
+    const relatedToMutable = new Set<string>()
+    for (const m of mutableRaw) {
+      relatedToMutable.add(`${m.agent}:${m.sessionId}`)
+      if (m.parentSessionId) relatedToMutable.add(`${m.agent}:${m.parentSessionId}`)
+    }
+    for (const k of liveBySessionKey.keys()) relatedToMutable.add(k)
+
+    const straddlerSet = new Set<SessionTranscriptState>()
+    for (let pass = 0; pass < 4; pass++) {
+      let added = false
+      for (const h of historicalCandidates) {
+        if (straddlerSet.has(h)) continue
+        const hKey = `${h.agent}:${h.sessionId}`
+        const pKey = h.parentSessionId ? `${h.agent}:${h.parentSessionId}` : null
+        if (relatedToMutable.has(hKey) || (pKey !== null && relatedToMutable.has(pKey))) {
+          straddlerSet.add(h)
+          if (!relatedToMutable.has(hKey)) {
+            relatedToMutable.add(hKey)
+            added = true
+          }
+          if (pKey !== null && !relatedToMutable.has(pKey)) {
+            relatedToMutable.add(pKey)
+            added = true
+          }
+        }
+      }
+      if (!added) break
+    }
+
+    const pureHistorical: SessionTranscriptState[] = []
+    const effectiveMutable: SessionTranscriptState[] = [...mutableRaw]
+    for (const h of historicalCandidates) {
+      if (straddlerSet.has(h)) effectiveMutable.push(h)
+      else pureHistorical.push(h)
+    }
+
+    if (pureHistorical.length >= 16) {
+      const histKey = computeRawHistoricalSessionsKey(
+        pureHistorical,
+        todayStart,
+        pricing,
+        journal,
+        indexedWorkspaces,
+        runtime.botByWorkspacePath,
+        runtime.homeDir,
+        runtime.orcaAppDirs
+      )
+      let cachedHistEnriched: EnrichedSession[]
+      if (historicalEnrichCache && historicalEnrichCache.key === histKey) {
+        cachedHistEnriched = historicalEnrichCache.enriched
+      } else {
+        cachedHistEnriched = enrichSessions(
+          pureHistorical,
+          journal,
+          pricing,
+          indexedWorkspaces,
+          new Map(),
+          pureHistorical,
+          {
+            botByWorkspacePath: runtime.botByWorkspacePath,
+            liveAgents: [],
+            homeDir: runtime.homeDir,
+            orcaAppDirs: runtime.orcaAppDirs
+          }
+        )
+        historicalEnrichCache = { key: histKey, enriched: cachedHistEnriched }
+      }
+      matchedHistEnrichKey = histKey
+      const mutableEnriched =
+        effectiveMutable.length > 0
+          ? enrichSessions(
+              effectiveMutable,
+              journal,
+              pricing,
+              indexedWorkspaces,
+              liveBySessionKey,
+              rawSessions,
+              {
+                botByWorkspacePath: runtime.botByWorkspacePath,
+                liveAgents: runtime.liveAgents,
+                homeDir: runtime.homeDir,
+                orcaAppDirs: runtime.orcaAppDirs
+              }
+            )
+          : []
+      enrichedAll = [...cachedHistEnriched, ...mutableEnriched]
+    } else {
+      enrichedAll = enrichSessions(
+        rawSessions,
+        journal,
+        pricing,
+        indexedWorkspaces,
+        liveBySessionKey,
+        rawSessions,
+        {
+          botByWorkspacePath: runtime.botByWorkspacePath,
+          liveAgents: runtime.liveAgents,
+          homeDir: runtime.homeDir,
+          orcaAppDirs: runtime.orcaAppDirs
+        }
+      )
+    }
+  } else {
+    enrichedAll = enrichSessions(
+      rawSessions,
+      journal,
+      pricing,
+      indexedWorkspaces,
+      liveBySessionKey,
+      rawSessions,
+      {
+        botByWorkspacePath: runtime.botByWorkspacePath,
+        liveAgents: runtime.liveAgents,
+        homeDir: runtime.homeDir,
+        orcaAppDirs: runtime.orcaAppDirs
+      }
+    )
+  }
   const userSessions = enrichedAll.filter((s) => !s.isSubagent)
 
   const focusedPathNorm = normalizeFsPath(runtime.focusedPath)
@@ -1835,6 +2586,33 @@ export function buildDashboardSnapshot(
   const worktreeUserSessions = worktreeAllSessions.filter((s) => !s.isSubagent)
 
   const activeParents = buildActiveParentIndex(enrichedAll, now)
+
+  // Compute fast memo key for periods + periodsBySource when historical enrich cache matched.
+  // Note: `sessions` and `sessionsAll` are NEVER memoized here because `item.active` decays with `now`.
+  const fullMemoKey = matchedHistEnrichKey
+    ? (() => {
+        let mh = 2166136261
+        let todayCount = 0
+        for (const s of enrichedAll) {
+          if (s.state.lastMtimeMs >= todayStart || s.maxTurnTimestampMs >= todayStart) {
+            todayCount++
+            mh = hashStr32(
+              mh,
+              `${s.state.agent}:${s.state.sessionId}:${s.modelLabel}:${s.workspacePath ?? ''}:${s.projectName ?? ''}:${s.botName ?? ''}:${s.provenance.bucket}:${s.provenance.client}:${s.provenance.label ?? ''}:${s.tokens.costUsd}:${s.tokens.costUnavailable ? 1 : 0}:${s.tokens.hasUnpricedCost ? 1 : 0}:${s.state.lastEventState ?? ''}:${s.state.activeBackgroundTasks?.size ?? 0}`
+            )
+            mh = (Math.imul(mh ^ (s.tokens.total | 0) ^ ((s.state.updatedAtMs | 0) << 1), 16777619) ^ s.state.turnsByKey.size) >>> 0
+          }
+        }
+        for (const la of runtime.liveAgents) {
+          mh = hashStr32(mh, `${la.sessionId ?? ''}:${la.state}:${la.stateStartedAt}`)
+        }
+        return `${todayStart}|${pricing.getRateVersion()}|${effectivePathNorm ?? ''}|${runtime.focusedId ?? ''}|${enabledAgents.join(',')}|${enrichedAll.length}|${todayCount}|${mh.toString(36)}|${matchedHistEnrichKey}`
+      })()
+    : null
+
+  const canReuseFullPeriodsMemo = Boolean(
+    fullMemoKey !== null && fullPeriodsMemo && fullPeriodsMemo.key === fullMemoKey
+  )
 
   const toSessionItem = (s: EnrichedSession): WorktreeSessionItem => {
     const sKey = `${s.state.agent}:${s.state.sessionId}`
@@ -1897,21 +2675,27 @@ export function buildDashboardSnapshot(
     return Array.from(deduped.values()).sort((a, b) => b.state.updatedAtMs - a.state.updatedAtMs)
   }
 
-  const enabledWorktreeUserSessions = disabledAgents?.size
-    ? worktreeUserSessions.filter((s) => !disabledAgents.has(s.state.agent))
-    : worktreeUserSessions
-  const sessionsList: WorktreeSessionItem[] = selectDualAxisSessions(
-    enabledWorktreeUserSessions,
-    MAX_SESSIONS_LIST
-  ).map(toSessionItem)
+  const selectedWorktreeSessions: EnrichedSession[] = canReuseFullPeriodsMemo
+    ? fullPeriodsMemo!.selectedWorktreeSessions
+    : selectDualAxisSessions(
+        disabledAgents?.size
+          ? worktreeUserSessions.filter((s) => !disabledAgents.has(s.state.agent))
+          : worktreeUserSessions,
+        MAX_SESSIONS_LIST
+      )
 
-  const enabledUserSessions = disabledAgents?.size
-    ? userSessions.filter((s) => !disabledAgents.has(s.state.agent))
-    : userSessions
-  const sessionsAllList: WorktreeSessionItem[] = selectDualAxisSessions(
-    enabledUserSessions,
-    MAX_SESSIONS_LIST
-  ).map(toSessionItem)
+  const selectedAllSessions: EnrichedSession[] = canReuseFullPeriodsMemo
+    ? fullPeriodsMemo!.selectedAllSessions
+    : selectDualAxisSessions(
+        disabledAgents?.size
+          ? userSessions.filter((s) => !disabledAgents.has(s.state.agent))
+          : userSessions,
+        MAX_SESSIONS_LIST
+      )
+
+  // Always map selected <=80 sessions fresh with current `now` and `activeParents` so `active` decays accurately!
+  const sessionsList: WorktreeSessionItem[] = selectedWorktreeSessions.map(toSessionItem)
+  const sessionsAllList: WorktreeSessionItem[] = selectedAllSessions.map(toSessionItem)
 
   // Route each exact host match to its transcript's group.
   const subagentSessions = enrichedAll.filter((s) => s.isSubagent)
@@ -2001,7 +2785,6 @@ export function buildDashboardSnapshot(
   const avgAcrossLive = fallbackAvgCount > 0 ? +(fallbackAvgSum / fallbackAvgCount).toFixed(1) : 0
 
   // 3. Day / Week / Month periods for both 'all' and 'worktree' scopes
-  const todayStart = startOfLocalDay(now).getTime()
   const yesterdayStart = todayStart - 86_400_000
 
   const buildScopePeriods = (
@@ -2053,7 +2836,8 @@ export function buildDashboardSnapshot(
         enabledAgents,
         omitZeroAgents,
         includeProvenance,
-        scopeFallbackModel
+        scopeFallbackModel,
+        todayStart
       ),
       week: aggregatePeriod(
         weekSessions,
@@ -2064,7 +2848,8 @@ export function buildDashboardSnapshot(
         enabledAgents,
         omitZeroAgents,
         includeProvenance,
-        scopeFallbackModel
+        scopeFallbackModel,
+        todayStart
       ),
       month: aggregatePeriod(
         monthSessions,
@@ -2075,7 +2860,8 @@ export function buildDashboardSnapshot(
         enabledAgents,
         omitZeroAgents,
         includeProvenance,
-        scopeFallbackModel
+        scopeFallbackModel,
+        todayStart
       )
     }
   }
@@ -2090,7 +2876,39 @@ export function buildDashboardSnapshot(
         : s.provenance.bucket === 'external' || s.provenance.bucket === 'cli'
     )
 
-  const hasNonOrcaSessions = enrichedAll.some((s) => s.provenance.bucket !== 'orca')
+  let periodsResult: ScopedPeriodsSnapshot
+  let periodsBySourceResult: { orca: ScopedPeriodsSnapshot; external: ScopedPeriodsSnapshot } | undefined
+  if (canReuseFullPeriodsMemo) {
+    periodsResult = fullPeriodsMemo!.periods
+    periodsBySourceResult = fullPeriodsMemo!.periodsBySource
+  } else {
+    const hasNonOrcaSessions = enrichedAll.some((s) => s.provenance.bucket !== 'orca')
+    periodsResult = {
+      all: buildScopePeriods(enrichedAll),
+      worktree: buildScopePeriods(worktreeAllSessions)
+    }
+    periodsBySourceResult = hasNonOrcaSessions
+      ? {
+          orca: {
+            all: buildScopePeriods(filterBySource(enrichedAll, 'orca'), true, false),
+            worktree: buildScopePeriods(filterBySource(worktreeAllSessions, 'orca'), true, false)
+          },
+          external: {
+            all: buildScopePeriods(filterBySource(enrichedAll, 'external'), true, true),
+            worktree: buildScopePeriods(filterBySource(worktreeAllSessions, 'external'), true, true)
+          }
+        }
+      : undefined
+    if (fullMemoKey !== null) {
+      fullPeriodsMemo = {
+        key: fullMemoKey,
+        periods: periodsResult,
+        periodsBySource: periodsBySourceResult,
+        selectedWorktreeSessions,
+        selectedAllSessions
+      }
+    }
+  }
 
   return {
     generatedAt: now,
@@ -2114,24 +2932,8 @@ export function buildDashboardSnapshot(
     },
     sessions: sessionsList,
     sessionsAll: sessionsAllList,
-    periods: {
-      all: buildScopePeriods(enrichedAll),
-      worktree: buildScopePeriods(worktreeAllSessions)
-    },
-    ...(hasNonOrcaSessions
-      ? {
-          periodsBySource: {
-            orca: {
-              all: buildScopePeriods(filterBySource(enrichedAll, 'orca'), true, false),
-              worktree: buildScopePeriods(filterBySource(worktreeAllSessions, 'orca'), true, false)
-            },
-            external: {
-              all: buildScopePeriods(filterBySource(enrichedAll, 'external'), true, true),
-              worktree: buildScopePeriods(filterBySource(worktreeAllSessions, 'external'), true, true)
-            }
-          }
-        }
-      : {})
+    periods: periodsResult,
+    ...(periodsBySourceResult ? { periodsBySource: periodsBySourceResult } : {})
   }
 }
 
@@ -2765,22 +3567,48 @@ export function pollSingleLiveAgent(
 ): LiveAgentCard | null {
   if (!sessionKey || typeof sessionKey !== 'string') return null
   runtime = withoutDisabledLiveAgents(runtime)
-  const recentCutoff = now - 6 * 3600_000
+  const targetKeys = new Set<string>([sessionKey])
+  const bareTargetIds = new Set<string>()
+  const addTargetKey = (key: string) => {
+    targetKeys.add(key)
+    const idx = key.indexOf(':')
+    bareTargetIds.add(idx > 0 ? key.slice(idx + 1) : key)
+  }
+  addTargetKey(sessionKey)
+
+  const terminalLookupId = sessionKey.startsWith('terminal:')
+    ? sessionKey.slice('terminal:'.length)
+    : null
+  for (const la of runtime.liveAgents) {
+    const lk = liveSessionKey(la)
+    if (
+      (terminalLookupId && la.terminalId === terminalLookupId) ||
+      la.terminalId === sessionKey ||
+      (lk && lk === sessionKey)
+    ) {
+      if (lk) addTargetKey(lk)
+      if (la.sessionId) bareTargetIds.add(la.sessionId)
+    }
+  }
+
   const rawByKey = new Map<string, SessionTranscriptState[]>()
+  const hotSet = new Set<SessionTranscriptState>()
+  const queue: SessionTranscriptState[] = []
+
+  // First pass: index keys and collect ONLY target session(s) + direct children (O(N), avoids enriching 100+ unrelated sessions!)
   for (const st of rawSessions) {
     const k = `${st.agent}:${st.sessionId}`
     const list = rawByKey.get(k)
     if (list) list.push(st)
     else rawByKey.set(k, [st])
-  }
-  const hotSet = new Set<SessionTranscriptState>()
-  const queue: SessionTranscriptState[] = []
-  for (const st of rawSessions) {
-    if (
-      st.updatedAtMs >= recentCutoff ||
-      `${st.agent}:${st.sessionId}` === sessionKey ||
-      st.sessionId === sessionKey
-    ) {
+
+    const isTarget = targetKeys.has(k) || bareTargetIds.has(st.sessionId)
+    const isDirectChild =
+      Boolean(st.parentSessionId) &&
+      (bareTargetIds.has(st.parentSessionId) ||
+        targetKeys.has(st.parentSessionId) ||
+        targetKeys.has(`${st.agent}:${st.parentSessionId}`))
+    if (isTarget || isDirectChild) {
       hotSet.add(st)
       queue.push(st)
     }
@@ -2810,7 +3638,7 @@ export function pollSingleLiveAgent(
     pricing,
     indexedWorkspaces,
     indexLiveAgents(runtime.liveAgents),
-    rawSessions,
+    hotRaw,
     {
       botByWorkspacePath: runtime.botByWorkspacePath,
       liveAgents: runtime.liveAgents,
@@ -2831,9 +3659,6 @@ export function pollSingleLiveAgent(
     indexedWorkspaces
   })
 
-  const terminalLookupId = sessionKey.startsWith('terminal:')
-    ? sessionKey.slice('terminal:'.length)
-    : null
   const hit = liveCards.find(
     (c) =>
       c.sessionKey === sessionKey ||
