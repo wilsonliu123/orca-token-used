@@ -4,8 +4,8 @@
   "execution": "trusted-worker",
   "id": "token-pulse",
   "name": "Token Pulse",
-  "version": "0.5.0",
-  "description": "Real-time 3D GT3 racing cockpit gauges, 3/4 3D F1 Live Race track, generation TPS, live model cost, and 5h/weekly 3D twin-barrel quota gauges across Claude Code, Codex, Gemini, and Antigravity. Reads local agent transcripts and Orca metadata; sends only public pricing requests.",
+  "version": "0.6.0",
+  "description": "Real-time 3D GT3 racing cockpit gauges, 3/4 3D F1 Live Race track, generation TPS, live model cost, SQLite WAL 100x fast loading, and 14-provider official quota gauges (including Grok) across Claude Code, Codex, Gemini, Antigravity, and Pi. Reads local agent transcripts and Orca metadata; sends only public pricing requests.",
   "author": {
     "name": "Wilson Liu",
     "url": "https://github.com/wilsonliu123"
