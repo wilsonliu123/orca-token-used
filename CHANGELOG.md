@@ -2,6 +2,30 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.6.0] - 2026-12-30
+
+### Added
+
+- **100x load & polling acceleration engine (`DiskIndexCache`, incremental baseline & view-sliced IPC, #67)**:
+  - **Persistent SQLite WAL disk index (`src/disk-cache.ts`, `src/scanner.ts`)**: Added plugin-owned `DiskIndexCache` (`index-cache.v1.sqlite` in WAL mode with automatic JSON fallback, `0700`/`0600` POSIX permissions, `16 MiB` hard cap, corruption self-healing, inode swap detection, and dirty-delta flushing) so cold boots and background polls skip re-parsing unchanged transcripts and hydrate instantaneously.
+  - **Slot-scoped Antigravity summary DB PK lookups (`src/journal.ts`)**: Replaced full-table `conversation_summaries.db` scans with `brain/<id>` primary-key queries, `-shm` header invalidation guards, and non-starving 2s general refresh scheduling alongside 800ms live polls.
+  - **Incremental Aggregator historical baseline (`src/aggregator.ts`)**: Cached immutable historical period accumulators across Day/Week/Month scopes so live polls only merge hot/active sessions instead of re-aggregating 65 days of history on every tick.
+  - **View-sliced IPC & Zero-CLS canvas-preserving panel patching (`src/worker.ts`, `src/panel/app.ts`)**: Added `view.set` / view-sliced `dashboard.get` payloads with content-hash broadcast deduplication and in-place DOM body patching that preserves mounted Live Race and 3D Cockpit `<canvas>` elements across updates.
+  - **Claude Agent Teams & multi-account discovery (`src/aggregator.ts`, `src/journal.ts`, `src/scanner.ts`)**: Mapped `claude-agent-teams` cleanly to `claude` and added inode-deduplicated discovery of `<Orca data>/claude-accounts/*` and `claude-observed-config-dirs.json` with symlink/path-escape guards.
+- **14-provider dynamic official quotas including Grok (`src/quotas.ts`, `src/protocol.ts`, `src/panel/`, #68)**:
+  - Expanded `orca account list --json` consumption to dynamically surface up to 14 providers (including Grok, Cursor, Copilot, Gemini, Kiro, MiniMax, Z.AI, OpenRouter, `opencodeGo`, `mistralVibe`, and core providers) while auto-hiding unavailable/empty dynamic providers and filtering non-provider keys.
+  - Implemented Scheme A anti-jitter sorting (status tier → single-pool before multi-pool → fixed provider order), strict zero-fake-zero rules (omitting `.tp-quota-local-strip` for providers without local tracking; displaying honest `5h · N/A` + `Weekly-only` / `30d` monthly windows without synthetic `5h·LOC`), `30d` monthly window propagation to Live Cockpit (`q7Title="30d"`) and status bar quota alerts, and immediate dynamic-provider cache cleanup when all core quota providers are disabled.
+- **Pi coding agent tracking (`src/parsers.ts`, `src/scanner.ts`, `src/aggregator.ts`, `src/disk-cache.ts`, #68)**:
+  - Added `pi` as the 5th `AgentKind` parsing Pi v3 JSONL sessions (`~/.pi/agent/sessions/**/*.jsonl`) with native cost ingestion, incremental tail reading, full SQLite WAL `DiskIndexCache` persistence, and an `enablePi` setting (default `true`) that immediately purges Pi sessions and SQLite WAL cache rows when turned off.
+  - Added six-surface brand palette tokens (`--tp-pi`, `--tp-agent-txt-pi`, `--tp-provider-grok`) with daylight light-mode anti-black-slab contrast guards and 6-locale i18n parity.
+- **P1-4 interactive `[×N]` multi-account local aggregate scope pill (`src/panel/app.ts`, `src/panel/styles.css`, #68)**:
+  - Added a compact, zero-prose `[×N]` dual-user scope pill beside local 5h/7d usage stats whenever a provider has `accounts.length > 1`, toggling the provider's collapsible account breakdown with accessible tooltip/ARIA labels and full AAA status-tag support (omitted for single/zero-account providers).
+
+### Notes
+
+- **Permissions & compatibility**: Manifest capabilities remain unchanged at 6 (`workspace:read`, `workspace:write` used for click-to-focus terminal jump, `agent:read`, `history:read`, `storage:own`, `settings:own`) — **zero re-consent required** (`needsReconsent: false`). Settings count is 9 (`+enablePi`).
+- **Verification**: 320 / 320 tests pass across 23 test files (including `src/pra-100x.test.ts` and locked acceptance suite `test/prb-dynamic-quotas-pi.test.ts`).
+
 ## [0.5.0] - 2026-12-28
 
 ### Added
