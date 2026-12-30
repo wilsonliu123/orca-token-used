@@ -1,6 +1,6 @@
 import type {} from 'orca'
 
-export type AgentKind = 'claude' | 'codex' | 'antigravity' | 'gemini'
+export type AgentKind = 'claude' | 'codex' | 'antigravity' | 'gemini' | 'pi'
 
 export type DashboardTab = 'live' | 'sessions' | 'day' | 'week' | 'month' | 'quotas'
 
@@ -277,7 +277,21 @@ export interface PricingStatus {
   lastError: string | null
 }
 
-export type QuotaProviderKind = 'codex' | 'antigravity' | 'claude'
+export type QuotaProviderKind =
+  | 'claude'
+  | 'codex'
+  | 'antigravity'
+  | 'grok'
+  | 'opencode-go'
+  | 'gemini'
+  | 'cursor'
+  | 'copilot'
+  | 'kimi'
+  | 'minimax'
+  | 'deepseek'
+  | 'zcode'
+  | 'muse'
+  | 'mistral-vibe'
 
 export type QuotaProviderStatus = 'ok' | 'unavailable' | 'error' | 'loading'
 
@@ -366,12 +380,17 @@ export interface QuotaProviderSnapshot {
   authKind: string | null
   session: QuotaWindow | null
   weekly: QuotaWindow | null
+  monthly?: QuotaWindow | null
   pools: QuotaPool[]
   resetCredits: QuotaResetCredits | null
   accounts: QuotaAccountSummary[]
   updatedAt: number | null
   /** Whether Orca supplied official quota windows or model pools for this provider. */
   officialQuotaAvailable?: boolean
+  /** Whether Orca reported a corresponding `*Configured` flag as true for this provider. */
+  configured?: boolean
+  /** Whether Token Pulse tracks local transcripts for this provider (`false` hides local strip). */
+  hasLocalTracking?: boolean
   local: {
     window5h: LocalQuotaUsageWindow
     window7d: LocalQuotaUsageWindow
@@ -380,6 +399,89 @@ export interface QuotaProviderSnapshot {
     modelMix7d?: LocalModelMixEntry[]
     cacheHitRate7d?: number | null
   }
+}
+
+export const CORE_QUOTA_PROVIDERS: readonly QuotaProviderKind[] = ['codex', 'antigravity', 'claude']
+
+export const QUOTA_PROVIDER_DISPLAY_ORDER: readonly QuotaProviderKind[] = [
+  'claude',
+  'codex',
+  'antigravity',
+  'grok',
+  'opencode-go',
+  'gemini',
+  'cursor',
+  'copilot',
+  'kimi',
+  'minimax',
+  'deepseek',
+  'zcode',
+  'muse',
+  'mistral-vibe'
+]
+
+const LOCAL_TRACKED_QUOTA_PROVIDERS = new Set<QuotaProviderKind>([
+  'claude',
+  'codex',
+  'antigravity',
+  'gemini'
+])
+
+export function isCoreQuotaProvider(provider: QuotaProviderKind): boolean {
+  return provider === 'claude' || provider === 'codex' || provider === 'antigravity'
+}
+
+export function providerHasLocalTracking(provider: QuotaProviderKind): boolean {
+  return LOCAL_TRACKED_QUOTA_PROVIDERS.has(provider)
+}
+
+export function isLocalOnlyQuotaProvider(p: QuotaProviderSnapshot): boolean {
+  return (
+    p.provider === 'antigravity' &&
+    p.officialQuotaAvailable === false &&
+    p.status !== 'loading' &&
+    p.status !== 'error' &&
+    !p.error
+  )
+}
+
+export function isQuotaProviderVisible(
+  p: QuotaProviderSnapshot,
+  disabledProviders?: ReadonlySet<QuotaProviderKind>
+): boolean {
+  if (disabledProviders?.has(p.provider)) return false
+  if (isCoreQuotaProvider(p.provider)) return true
+  if (p.status === 'unavailable') return false
+  const hasWindowOrPool =
+    p.session !== null ||
+    p.weekly !== null ||
+    (p.monthly !== undefined && p.monthly !== null) ||
+    p.pools.length > 0
+  if (p.status === 'ok' && hasWindowOrPool) return true
+  if (p.configured === true || p.accounts.length > 0) return true
+  return false
+}
+
+const DISPLAY_ORDER_INDEX = new Map<QuotaProviderKind, number>(
+  QUOTA_PROVIDER_DISPLAY_ORDER.map((id, idx) => [id, idx])
+)
+
+export function sortQuotaProvidersForDisplay(
+  providers: readonly QuotaProviderSnapshot[]
+): QuotaProviderSnapshot[] {
+  return [...providers].sort((a, b) => {
+    const tierA = a.status === 'ok' || isLocalOnlyQuotaProvider(a) ? 0 : 1
+    const tierB = b.status === 'ok' || isLocalOnlyQuotaProvider(b) ? 0 : 1
+    if (tierA !== tierB) return tierA - tierB
+
+    const multiA = a.pools.length > 1 ? 1 : 0
+    const multiB = b.pools.length > 1 ? 1 : 0
+    if (multiA !== multiB) return multiA - multiB
+
+    const idxA = DISPLAY_ORDER_INDEX.get(a.provider) ?? 999
+    const idxB = DISPLAY_ORDER_INDEX.get(b.provider) ?? 999
+    return idxA - idxB
+  })
 }
 
 export const DEFAULT_QUOTA_ALERT_PERCENT = 85

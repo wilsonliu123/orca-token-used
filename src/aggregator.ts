@@ -43,13 +43,14 @@ import { inferSourceDirKind } from './scanner'
 
 export { type OrcaLiveAgentInfo }
 
-export const ALL_AGENTS: readonly AgentKind[] = ['claude', 'codex', 'antigravity', 'gemini']
+export const ALL_AGENTS: readonly AgentKind[] = ['claude', 'codex', 'antigravity', 'gemini', 'pi']
 
 const DEFAULT_MODEL_DISPLAY: Record<AgentKind, string> = {
   claude: 'claude-sonnet-4-6',
   codex: 'gpt-6.1-sol',
   antigravity: 'gemini-3-pro',
-  gemini: 'gemini-2.5-pro'
+  gemini: 'gemini-2.5-pro',
+  pi: 'claude-sonnet-4-6'
 }
 
 export interface KnownOrcaWorkspace {
@@ -764,6 +765,7 @@ export function mapOrcaAgentKind(raw: string | null | undefined): AgentKind | nu
     case 'codex': case 'openai-codex': case 'openai codex': return 'codex'
     case 'antigravity': case 'agy': return 'antigravity'
     case 'gemini': case 'gemini-cli': case 'gemini cli': return 'gemini'
+    case 'pi': return 'pi'
     default: return null
   }
 }
@@ -1246,7 +1248,7 @@ function buildDayBuckets(now: number): TimeBucket[] {
       endMs: end.getTime(),
       totalTokens: 0,
       costUsd: 0,
-      byAgent: { claude: 0, codex: 0, antigravity: 0, gemini: 0 }
+      byAgent: { claude: 0, codex: 0, antigravity: 0, gemini: 0, pi: 0 }
     })
   }
   return buckets
@@ -1269,7 +1271,7 @@ function buildMultiDayBuckets(now: number, days: number): TimeBucket[] {
       endMs: end.getTime(),
       totalTokens: 0,
       costUsd: 0,
-      byAgent: { claude: 0, codex: 0, antigravity: 0, gemini: 0 }
+      byAgent: { claude: 0, codex: 0, antigravity: 0, gemini: 0, pi: 0 }
     })
   }
   return buckets
@@ -1480,13 +1482,15 @@ function createPeriodAccumulator(
       claude: createProvenanceAccumulator(),
       codex: createProvenanceAccumulator(),
       antigravity: createProvenanceAccumulator(),
-      gemini: createProvenanceAccumulator()
+      gemini: createProvenanceAccumulator(),
+      pi: createProvenanceAccumulator()
     },
     perAgentAcc: {
       claude: createInlineTurnMetricAcc(),
       codex: createInlineTurnMetricAcc(),
       antigravity: createInlineTurnMetricAcc(),
-      gemini: createInlineTurnMetricAcc()
+      gemini: createInlineTurnMetricAcc(),
+      pi: createInlineTurnMetricAcc()
     },
     perModelMap: new Map(),
     perProjectMap: new Map(),
@@ -1548,13 +1552,15 @@ function clonePeriodAccumulator(src: PeriodAccumulator): PeriodAccumulator {
       claude: cloneProvenanceAccumulator(src.perAgentProv.claude),
       codex: cloneProvenanceAccumulator(src.perAgentProv.codex),
       antigravity: cloneProvenanceAccumulator(src.perAgentProv.antigravity),
-      gemini: cloneProvenanceAccumulator(src.perAgentProv.gemini)
+      gemini: cloneProvenanceAccumulator(src.perAgentProv.gemini),
+      pi: cloneProvenanceAccumulator(src.perAgentProv.pi)
     },
     perAgentAcc: {
       claude: cloneInlineTurnMetricAcc(src.perAgentAcc.claude),
       codex: cloneInlineTurnMetricAcc(src.perAgentAcc.codex),
       antigravity: cloneInlineTurnMetricAcc(src.perAgentAcc.antigravity),
-      gemini: cloneInlineTurnMetricAcc(src.perAgentAcc.gemini)
+      gemini: cloneInlineTurnMetricAcc(src.perAgentAcc.gemini),
+      pi: cloneInlineTurnMetricAcc(src.perAgentAcc.pi)
     },
     perModelMap,
     perProjectMap,
@@ -1819,7 +1825,9 @@ function finalizePeriodAccumulator(
           : {})
       }
     })
-    .filter((row) => !omitZeroAgents || row.tokens.total > 0)
+    .filter((row) =>
+      row.agent === 'pi' ? row.tokens.total > 0 : !omitZeroAgents || row.tokens.total > 0
+    )
     .sort((a, b) => b.tokens.total - a.tokens.total)
 
   const sortedModelEntries = Array.from(acc.perModelMap.values())
@@ -3072,8 +3080,10 @@ function hasActiveChildInIndex(
 }
 
 function sessionMetadata(journal: JournalIndex, state: SessionTranscriptState) {
-  const meta = journal.byNativeId.get(`${state.agent}:${state.sessionId}`) ??
-    journal.byNativeId.get(state.sessionId)
+  const byNativeId = journal?.byNativeId
+  if (!byNativeId) return undefined
+  const meta =
+    byNativeId.get(`${state.agent}:${state.sessionId}`) ?? byNativeId.get(state.sessionId)
   return meta?.provider === state.agent ? meta : undefined
 }
 

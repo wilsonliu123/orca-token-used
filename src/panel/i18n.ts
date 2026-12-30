@@ -98,11 +98,13 @@ export interface UiMessages {
   activeBadge: string
   quota5hLabel: string
   quotaWeeklyLabel: string
+  quotaMonthlyLabel: string
   quotaUsedLabel: string
   quotaResetsIn: (countdown: string) => string
   quotaResetSoon: string
   quotaNotApplicable: string
   quotaWeeklyOnlyHint: string
+  quotaMonthlyOnlyHint: string
   quotaResetCredits: (count: number) => string
   quotaNextExpiry: (when: string) => string
   quotaLocalUsage5h: string
@@ -131,6 +133,8 @@ export interface UiMessages {
   quotaRefreshAction: string
   quotaOtherAccounts: string
   quotaActiveAccountBadge: string
+  quotaAcctScopeTooltip: (count: number) => string
+  quotaAcctScopeAaaLabel: (count: number) => string
   quotaStatusOk: string
   themeMenuAriaLabel: string
   themeTriggerTooltip: (themeLabel: string) => string
@@ -267,11 +271,13 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     activeBadge: '進行中',
     quota5hLabel: '5 小時視窗',
     quotaWeeklyLabel: '每週 (7d)',
+    quotaMonthlyLabel: '每月 (30d)',
     quotaUsedLabel: '已用',
     quotaResetsIn: (countdown) => `${countdown} 後重置`,
     quotaResetSoon: '即將重置',
     quotaNotApplicable: '不適用',
     quotaWeeklyOnlyHint: '僅含每週額度 · 無 5 小時上限',
+    quotaMonthlyOnlyHint: '僅含每月額度 · 無 5 小時上限',
     quotaResetCredits: (count) => `${count} 次重置額度`,
     quotaNextExpiry: (when) => `到期 ${when}`,
     quotaLocalUsage5h: '本機 5h',
@@ -301,6 +307,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     quotaRefreshAction: '重新整理',
     quotaOtherAccounts: '帳號列表',
     quotaActiveAccountBadge: '使用中',
+    quotaAcctScopeTooltip: (count) => `全機合計（全部 ${count} 個帳號）；上方錶盤為使用中帳號額度`,
+    quotaAcctScopeAaaLabel: (count) => `全機 ×${count}`,
     quotaStatusOk: '正常',
     themeMenuAriaLabel: '面板主題選單',
     themeTriggerTooltip: (themeLabel) => `切換面板主題（目前：${themeLabel}）`,
@@ -347,7 +355,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       claude: 'Claude Code',
       codex: 'Codex',
       antigravity: 'Antigravity',
-      gemini: 'Gemini CLI'
+      gemini: 'Gemini CLI',
+      pi: 'Pi'
     }
   },
   'zh-CN': {
@@ -466,11 +475,13 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     activeBadge: '进行中',
     quota5hLabel: '5 小时窗口',
     quotaWeeklyLabel: '每周 (7d)',
+    quotaMonthlyLabel: '每月 (30d)',
     quotaUsedLabel: '已用',
     quotaResetsIn: (countdown) => `${countdown} 后重置`,
     quotaResetSoon: '即将重置',
     quotaNotApplicable: '不适用',
     quotaWeeklyOnlyHint: '仅含每周额度 · 无 5 小时上限',
+    quotaMonthlyOnlyHint: '仅含每月额度 · 无 5 小时上限',
     quotaResetCredits: (count) => `${count} 次重置额度`,
     quotaNextExpiry: (when) => `到期 ${when}`,
     quotaLocalUsage5h: '本地 5h',
@@ -500,6 +511,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     quotaRefreshAction: '刷新',
     quotaOtherAccounts: '账号列表',
     quotaActiveAccountBadge: '使用中',
+    quotaAcctScopeTooltip: (count) => `全机合计（全部 ${count} 个账号）；上方表盘为使用中账号额度`,
+    quotaAcctScopeAaaLabel: (count) => `全机 ×${count}`,
     quotaStatusOk: '正常',
     themeMenuAriaLabel: '面板主题菜单',
     themeTriggerTooltip: (themeLabel) => `切换面板主题（当前：${themeLabel}）`,
@@ -546,7 +559,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       claude: 'Claude Code',
       codex: 'Codex',
       antigravity: 'Antigravity',
-      gemini: 'Gemini CLI'
+      gemini: 'Gemini CLI',
+      pi: 'Pi'
     }
   },
   en: {
@@ -665,11 +679,13 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     activeBadge: 'active',
     quota5hLabel: '5h Window',
     quotaWeeklyLabel: 'Weekly (7d)',
+    quotaMonthlyLabel: 'Monthly (30d)',
     quotaUsedLabel: 'used',
     quotaResetsIn: (countdown) => `Resets in ${countdown}`,
     quotaResetSoon: 'Resetting soon',
     quotaNotApplicable: 'N/A',
     quotaWeeklyOnlyHint: 'Weekly-only plan · No 5h limit',
+    quotaMonthlyOnlyHint: 'Monthly-only plan · No 5h limit',
     quotaResetCredits: (count) => `${count} reset credits`,
     quotaNextExpiry: (when) => `exp ${when}`,
     quotaLocalUsage5h: 'Local 5h',
@@ -699,6 +715,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     quotaRefreshAction: 'Refresh',
     quotaOtherAccounts: 'Accounts',
     quotaActiveAccountBadge: 'active',
+    quotaAcctScopeTooltip: (count) => `Machine total (all ${count} accounts); gauges above show active account`,
+    quotaAcctScopeAaaLabel: (count) => `ALL ×${count}`,
     quotaStatusOk: 'OK',
     themeMenuAriaLabel: 'Panel theme menu',
     themeTriggerTooltip: (themeLabel) => `Switch panel theme (Current: ${themeLabel})`,
@@ -745,7 +763,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       claude: 'Claude Code',
       codex: 'Codex',
       antigravity: 'Antigravity',
-      gemini: 'Gemini CLI'
+      gemini: 'Gemini CLI',
+      pi: 'Pi'
     }
   },
   ja: {
@@ -864,11 +883,13 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     activeBadge: '実行中',
     quota5hLabel: '5時間枠',
     quotaWeeklyLabel: '週間 (7d)',
+    quotaMonthlyLabel: '月間 (30d)',
     quotaUsedLabel: '使用済',
     quotaResetsIn: (countdown) => `あと ${countdown}`,
     quotaResetSoon: 'まもなくリセット',
     quotaNotApplicable: '対象外',
     quotaWeeklyOnlyHint: '週間プランのみ · 5時間枠なし',
+    quotaMonthlyOnlyHint: '月間プランのみ · 5時間枠なし',
     quotaResetCredits: (count) => `リセット枠 ${count}`,
     quotaNextExpiry: (when) => `期限 ${when}`,
     quotaLocalUsage5h: 'ローカル 5h',
@@ -898,6 +919,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     quotaRefreshAction: '更新',
     quotaOtherAccounts: 'アカウント',
     quotaActiveAccountBadge: '有効',
+    quotaAcctScopeTooltip: (count) => `端末合計（全 ${count} アカウント）；上のメーターは使用中アカウント`,
+    quotaAcctScopeAaaLabel: (count) => `合計 ×${count}`,
     quotaStatusOk: '正常',
     themeMenuAriaLabel: 'パネルテーマメニュー',
     themeTriggerTooltip: (themeLabel) => `パネルテーマを切替（現在：${themeLabel}）`,
@@ -944,7 +967,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       claude: 'Claude Code',
       codex: 'Codex',
       antigravity: 'Antigravity',
-      gemini: 'Gemini CLI'
+      gemini: 'Gemini CLI',
+      pi: 'Pi'
     }
   },
   ko: {
@@ -1063,11 +1087,13 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     activeBadge: '활성',
     quota5hLabel: '5시간 창',
     quotaWeeklyLabel: '주간 (7d)',
+    quotaMonthlyLabel: '월간 (30d)',
     quotaUsedLabel: '사용',
     quotaResetsIn: (countdown) => `${countdown} 후 초기화`,
     quotaResetSoon: '곧 초기화',
     quotaNotApplicable: '해당 없음',
     quotaWeeklyOnlyHint: '주간 전용 플랜 · 5시간 한도 없음',
+    quotaMonthlyOnlyHint: '월간 전용 플랜 · 5시간 한도 없음',
     quotaResetCredits: (count) => `리셋 크레딧 ${count}`,
     quotaNextExpiry: (when) => `만료 ${when}`,
     quotaLocalUsage5h: '로컬 5h',
@@ -1097,6 +1123,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     quotaRefreshAction: '새로고침',
     quotaOtherAccounts: '계정 목록',
     quotaActiveAccountBadge: '활성',
+    quotaAcctScopeTooltip: (count) => `기기 합계(전체 ${count}개 계정); 상단 게이지는 활성 계정 기준`,
+    quotaAcctScopeAaaLabel: (count) => `전체 ×${count}`,
     quotaStatusOk: '정상',
     themeMenuAriaLabel: '패널 테마 메뉴',
     themeTriggerTooltip: (themeLabel) => `패널 테마 전환 (현재: ${themeLabel})`,
@@ -1143,7 +1171,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       claude: 'Claude Code',
       codex: 'Codex',
       antigravity: 'Antigravity',
-      gemini: 'Gemini CLI'
+      gemini: 'Gemini CLI',
+      pi: 'Pi'
     }
   },
   cs: {
@@ -1262,11 +1291,13 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     activeBadge: 'aktivní',
     quota5hLabel: '5h okno',
     quotaWeeklyLabel: 'Týdenní (7d)',
+    quotaMonthlyLabel: 'Měsíční (30d)',
     quotaUsedLabel: 'využito',
     quotaResetsIn: (countdown) => `Reset za ${countdown}`,
     quotaResetSoon: 'Brzy se resetuje',
     quotaNotApplicable: 'Neuplatňuje se',
     quotaWeeklyOnlyHint: 'Pouze týdenní plán · bez 5h limitu',
+    quotaMonthlyOnlyHint: 'Pouze měsíční plán · bez 5h limitu',
     quotaResetCredits: (count) => `Resetovacích kreditů: ${count}`,
     quotaNextExpiry: (when) => `vyprší ${when}`,
     quotaLocalUsage5h: 'Lokálně 5h',
@@ -1296,6 +1327,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
     quotaRefreshAction: 'Obnovit',
     quotaOtherAccounts: 'Účty',
     quotaActiveAccountBadge: 'aktivní',
+    quotaAcctScopeTooltip: (count) => `Součet zařízení (všech ${count} účtů); ukazatele výše zobrazují aktivní účet`,
+    quotaAcctScopeAaaLabel: (count) => `VŠE ×${count}`,
     quotaStatusOk: 'OK',
     themeMenuAriaLabel: 'Nabídka motivu panelu',
     themeTriggerTooltip: (themeLabel) => `Přepnout motiv panelu (aktuální: ${themeLabel})`,
@@ -1342,7 +1375,8 @@ const MESSAGES: Record<SupportedLocale, UiMessages> = {
       claude: 'Claude Code',
       codex: 'Codex',
       antigravity: 'Antigravity',
-      gemini: 'Gemini CLI'
+      gemini: 'Gemini CLI',
+      pi: 'Pi'
     }
   }
 }

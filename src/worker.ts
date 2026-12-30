@@ -727,7 +727,7 @@ export function summarizeQuotasForStatus(quotasSnap: QuotasSnapshot | undefined)
     const shortLabel = shortQuotaProviderLabel(provider)
     const inspectWindow = (
       poolLabel: string,
-      winLabel: '5h' | '7d',
+      winLabel: '5h' | '7d' | '30d',
       win: { usedPercent: number } | null | undefined
     ): void => {
       if (!win || !Number.isFinite(win.usedPercent)) return
@@ -749,6 +749,7 @@ export function summarizeQuotasForStatus(quotasSnap: QuotasSnapshot | undefined)
     } else {
       inspectWindow('', '5h', provider.session)
       inspectWindow('', '7d', provider.weekly)
+      inspectWindow('', '30d', provider.monthly)
     }
   }
 
@@ -1040,7 +1041,8 @@ const AGENT_ENABLE_SETTING: ReadonlyArray<readonly [AgentKind, string]> = [
   ['claude', 'enableClaude'],
   ['codex', 'enableCodex'],
   ['antigravity', 'enableAntigravity'],
-  ['gemini', 'enableGemini']
+  ['gemini', 'enableGemini'],
+  ['pi', 'enablePi']
 ]
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
@@ -1251,7 +1253,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       runtime.disabledAgents = disabled
       scanner.setDisabledAgents(disabled)
       quotas.setDisabledProviders(
-        [...disabled].filter((a): a is 'claude' | 'codex' | 'antigravity' => a === 'claude' || a === 'codex' || a === 'antigravity')
+        [...disabled].filter(
+          (a): a is 'claude' | 'codex' | 'antigravity' | 'gemini' =>
+            a === 'claude' || a === 'codex' || a === 'antigravity' || a === 'gemini'
+        )
       )
     } catch {
       // Use defaults if settings:own unavailable

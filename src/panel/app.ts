@@ -28,6 +28,8 @@ import {
   type BackgroundTaskInfo,
   classifyQuotaSeverity,
   type DashboardSnapshot,
+  isLocalOnlyQuotaProvider,
+  isQuotaProviderVisible,
   type LiveAgentCard,
   type LocalActivityBucket,
   type LocalDailyBucket,
@@ -38,6 +40,7 @@ import {
   type ProvenanceBucket,
   type ProvenanceClient,
   type ProvenanceSummary,
+  providerHasLocalTracking,
   type QuotaAccountSummary,
   type QuotaPool,
   type QuotaProviderKind,
@@ -48,6 +51,7 @@ import {
   type QuotaWindow,
   type ScopeMode,
   type SessionsSortMode,
+  sortQuotaProvidersForDisplay,
   type SourceFilterMode,
   type StatsBreakdownMode,
   type TimeBucket,
@@ -247,7 +251,8 @@ export const AGENT_COLORS: Record<AgentKind, string> = {
   claude: 'var(--tp-claude)',
   codex: 'var(--tp-codex)',
   antigravity: 'var(--tp-antigravity)',
-  gemini: 'var(--tp-gemini)'
+  gemini: 'var(--tp-gemini)',
+  pi: 'var(--tp-pi)'
 }
 
 export const TAB_ORDER: readonly ViewTab[] = ['live', 'sessions', 'day', 'week', 'month', 'quotas']
@@ -295,6 +300,14 @@ const THEME_CHECK_SVG = `<svg viewBox="0 0 16 16" fill="none" stroke="currentCol
 const REFRESH_ICON_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`
 
 const FOCUS_TERMINAL_ICON_SVG = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 11L11 5"/><path d="M6 5h5v5"/></svg>`
+
+const PI_LOGO_SVG = `<svg viewBox="0 0 14 14" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4h9"/><path d="M5.2 4v6.5"/><path d="M9.2 4v5.2c0 .9.5 1.3 1.3 1.3"/></svg>`
+
+const GROK_LOGO_SVG = `<svg viewBox="0 0 14 14" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><line x1="3" y1="11" x2="11" y2="3"/></svg>`
+
+const FALLBACK_PROVIDER_LOGO_SVG = `<svg viewBox="0 0 14 14" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.6 10.6a5.5 5.5 0 1 1 8.8 0"/><path d="M7 7.6l2.4-2.4"/><circle cx="7" cy="7.6" r="0.9" fill="currentColor" stroke="none"/></svg>`
+
+const MULTI_ACCOUNT_USERS_SVG = `<svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.5" cy="3.8" r="1.8"/><path d="M1.4 10.2c.2-1.8 1.5-2.9 3.1-2.9s2.9 1.1 3.1 2.9"/><circle cx="8.6" cy="4.2" r="1.4"/><path d="M8.5 7.5c1.1.2 1.9 1.1 2.1 2.5"/></svg>`
 
 export function renderFocusTerminalBtnHtml(
   terminalId: string | null | undefined,
@@ -349,6 +362,9 @@ function renderCostInlineHtml(cost: CostDisplayInput, msg: UiMessages): string {
 function providerLogoHtml(providerLabel: string, agent?: AgentKind): string {
   if (agent === 'antigravity') {
     return `<img class="tp-provider-logo tp-provider-logo-antigravity" src="${PROVIDER_LOGO_DATA.antigravity}" alt="" aria-hidden="true" />`
+  }
+  if (agent === 'pi') {
+    return `<span class="tp-provider-logo tp-provider-logo-pi" aria-hidden="true">${PI_LOGO_SVG}</span>`
   }
   const provider = providerLabel.toLowerCase()
   const key = provider.includes('openai')
@@ -1245,7 +1261,7 @@ export function renderStackedChartSvg(buckets: TimeBucket[], msg: UiMessages): s
     })
     .join('')
 
-  const agentStackOrder: readonly AgentKind[] = ['claude', 'codex', 'antigravity', 'gemini']
+  const agentStackOrder: readonly AgentKind[] = ['claude', 'codex', 'antigravity', 'gemini', 'pi']
   const barsSvg: string[] = []
 
   for (let i = 0; i < buckets.length; i++) {
@@ -1334,6 +1350,9 @@ function formatCockpitSubResetText(
   nowMs: number,
   msg: UiMessages
 ): string {
+  if (win.mode === 'na') {
+    return ''
+  }
   if (win.mode === 'local') {
     return formatCockpitLocalSubCost(win.localCostUsd)
   }
@@ -1350,6 +1369,9 @@ function formatCockpitSubResetText(
 }
 
 function formatCockpitWindowBadge(win: CockpitGaugeWindowReading): string {
+  if (win.mode === 'na') {
+    return 'N/A'
+  }
   if (win.mode === 'local') {
     return win.localTokens > 0 ? `LOC · ${formatCockpitLocalTokensShort(win.localTokens)}` : 'LOC'
   }
@@ -1386,6 +1408,7 @@ function buildLiveCockpitRenderData(
         : 'LOC',
     q5SubText: formatCockpitSubResetText(resolved.window5h, nowMs, msg),
     q7SubText: formatCockpitSubResetText(resolved.window7d, nowMs, msg),
+    ...(resolved.q7Title ? { q7Title: resolved.q7Title } : {}),
     alertPercent: snap.quotas?.alertPercent ?? null,
     liveCostText: formatCostDisplay(tokens),
     todayCostText: formatCostDisplay(todayTokens),
@@ -2139,12 +2162,20 @@ function renderPeriodView(
     </div>
   `
 
+  const disabledSet = new Set<AgentKind>(snap.disabledAgents ?? [])
+  const legendEntries: ReadonlyArray<readonly [AgentKind, string]> = [
+    ['claude', 'Claude'],
+    ['antigravity', 'AGY'],
+    ['codex', 'Codex'],
+    ['gemini', 'Gemini'],
+    ['pi', 'Pi']
+  ]
+  const visibleLegendEntries = legendEntries.filter(([ak]) => !disabledSet.has(ak))
   const chartLegendHtml = `
     <div class="tp-chart-agent-legend" aria-hidden="true">
-      <span><i class="tp-dot" style="background:var(--tp-claude)"></i>Claude</span>
-      <span><i class="tp-dot" style="background:var(--tp-antigravity)"></i>AGY</span>
-      <span><i class="tp-dot" style="background:var(--tp-codex)"></i>Codex</span>
-      <span><i class="tp-dot" style="background:var(--tp-gemini)"></i>Gemini</span>
+      ${visibleLegendEntries
+        .map(([ak, label]) => `<span><i class="tp-dot" style="background:${AGENT_COLORS[ak]}"></i>${label}</span>`)
+        .join('')}
     </div>
   `
 
@@ -2421,7 +2452,12 @@ export function renderQuotaGaugeSvg(
 function quotaProviderLogoHtml(provider: QuotaProviderKind): string {
   if (provider === 'codex') return providerLogoHtml('OpenAI', 'codex')
   if (provider === 'claude') return providerLogoHtml('Anthropic', 'claude')
-  return providerLogoHtml('Antigravity', 'antigravity')
+  if (provider === 'antigravity') return providerLogoHtml('Antigravity', 'antigravity')
+  if (provider === 'gemini') return providerLogoHtml('Google', 'gemini')
+  if (provider === 'grok') {
+    return `<span class="tp-provider-logo tp-provider-logo-grok" aria-hidden="true">${GROK_LOGO_SVG}</span>`
+  }
+  return `<span class="tp-provider-logo tp-provider-logo-fallback" aria-hidden="true">${FALLBACK_PROVIDER_LOGO_SVG}</span>`
 }
 
 function formatResetCreditsSummary(
@@ -2542,13 +2578,21 @@ function renderLocalUsageTiles(
 
 function renderLocalUsageCompactStrip(
   local: { window5h: LocalQuotaUsageWindow; window7d: LocalQuotaUsageWindow },
-  msg: UiMessages
+  msg: UiMessages,
+  scopePill?: { provider: QuotaProviderKind; accountCount: number; expanded: boolean }
 ): string {
   const hits5h = local.window5h.rateLimitHits ?? 0
   const hits7d = local.window7d.rateLimitHits ?? 0
   const totalHits = hits5h + hits7d
+  let scopePillHtml = ''
+  if (scopePill && scopePill.accountCount > 1) {
+    const tooltip = msg.quotaAcctScopeTooltip(scopePill.accountCount)
+    const aaaLabel = msg.quotaAcctScopeAaaLabel(scopePill.accountCount)
+    scopePillHtml = `<button type="button" class="tp-quota-acct-scope-pill" data-quota-acct-toggle="quotas:accounts:${escapeHtml(scopePill.provider)}" aria-expanded="${scopePill.expanded ? 'true' : 'false'}" data-tooltip="${escapeHtml(tooltip)}" aria-label="${escapeHtml(tooltip)}">${MULTI_ACCOUNT_USERS_SVG}<span class="tp-quota-acct-scope-count">×${scopePill.accountCount}</span><span class="tp-aaa-status-tag tp-quota-acct-scope-aaa">${escapeHtml(aaaLabel)}</span></button>`
+  }
   return `
     <div class="tp-quota-local-strip">
+      ${scopePillHtml}
       <span>${escapeHtml(msg.quotaLocalUsage5h)}: <strong style="color:var(--tp-fg)">${formatTokens(local.window5h.totalTokens)}</strong> · ${renderCostPillHtml(local.window5h, msg)}</span>
       <span>${escapeHtml(msg.quotaLocalUsage7d)}: <strong style="color:var(--tp-fg)">${formatTokens(local.window7d.totalTokens)}</strong> · ${renderCostPillHtml(local.window7d, msg)}</span>
       ${totalHits > 0 ? `<span class="tp-quota-429-badge">${escapeHtml(msg.quotaRateLimitsShort(totalHits))}</span>` : ''}
@@ -2760,7 +2804,8 @@ function renderQuota3dCanvasHtml(
   sourceId: string,
   title: string,
   window5h: CockpitGaugeWindowReading,
-  window7d: CockpitGaugeWindowReading
+  window7d: CockpitGaugeWindowReading,
+  rightTitle = '7d'
 ): string {
   const q5Label = formatCockpitWindowBadge(window5h)
   const q7Label = formatCockpitWindowBadge(window7d)
@@ -2780,7 +2825,7 @@ function renderQuota3dCanvasHtml(
         data-tp-q5-value="${q5Val.toFixed(2)}"
         data-tp-q7-value="${q7Val.toFixed(2)}"
         role="img"
-        aria-label="${escapeHtml(`${title} · 5h ${q5Label} · 7d ${q7Label}`)}"
+        aria-label="${escapeHtml(`${title} · 5h ${q5Label} · ${rightTitle} ${q7Label}`)}"
       ></canvas>
     </div>
   `
@@ -2841,12 +2886,14 @@ function renderQuotaProviderCard(
   collapsedGroups: CollapsedGroups,
   alertPercent?: number | null
 ): string {
-  const localOnly =
-    p.provider === 'antigravity' &&
-    p.officialQuotaAvailable === false &&
-    p.status !== 'loading' &&
-    p.status !== 'error' &&
-    !p.error
+  const localOnly = isLocalOnlyQuotaProvider(p)
+  const hasLocal = p.hasLocalTracking ?? providerHasLocalTracking(p.provider)
+  const accountsGroupKey = `quotas:accounts:${p.provider}`
+  const accountsExpanded = !(collapsedGroups[accountsGroupKey] ?? true)
+  const scopePill =
+    p.accounts.length > 1
+      ? { provider: p.provider, accountCount: p.accounts.length, expanded: accountsExpanded }
+      : undefined
   const statusLabel =
     localOnly
       ? msg.quotaLocalOnlyLabel
@@ -2875,29 +2922,34 @@ function renderQuotaProviderCard(
       <div class="tp-quota-pools-grid">
         ${p.pools.map((pool) => renderQuotaPoolSection(p, pool, msg, nowMs, alertPercent)).join('')}
       </div>
-      ${renderLocalUsageCompactStrip(p.local, msg)}
+      ${hasLocal ? renderLocalUsageCompactStrip(p.local, msg, scopePill) : ''}
     `
-  } else if (p.status === 'ok' && (p.session !== null || p.weekly !== null)) {
+  } else if (p.status === 'ok' && (p.session !== null || p.weekly !== null || p.monthly != null)) {
     const { window5h, window7d } = buildProviderWindowReadings(p, null, alertPercent)
+    const isMonthlyOnly = !p.weekly && p.monthly != null
+    const rightWindow = p.weekly ?? p.monthly ?? null
+    const rightLabel = isMonthlyOnly ? msg.quotaMonthlyLabel : msg.quotaWeeklyLabel
+    const leftNaHint = isMonthlyOnly ? msg.quotaMonthlyOnlyHint : msg.quotaWeeklyOnlyHint
+    const rightShortTitle = isMonthlyOnly ? '30d' : '7d'
     const leftTile = p.session
       ? renderQuotaWindowTile(p.session, msg.quota5hLabel, msg, nowMs, alertPercent)
-      : renderQuotaNaTile(msg.quota5hLabel, msg.quotaWeeklyOnlyHint, p.resetCredits, msg, nowMs)
-    const rightTile = p.weekly
-      ? renderQuotaWindowTile(p.weekly, msg.quotaWeeklyLabel, msg, nowMs, alertPercent)
-      : renderQuotaNaTile(msg.quotaWeeklyLabel, msg.quotaNotApplicable, null, msg, nowMs)
+      : renderQuotaNaTile(msg.quota5hLabel, leftNaHint, p.resetCredits, msg, nowMs)
+    const rightTile = rightWindow
+      ? renderQuotaWindowTile(rightWindow, rightLabel, msg, nowMs, alertPercent)
+      : renderQuotaNaTile(rightLabel, msg.quotaNotApplicable, null, msg, nowMs)
     const extraCreditsHtml =
       p.session !== null && p.resetCredits
         ? `<div class="tp-quota-credits-pill">${escapeHtml(formatResetCreditsSummary(p.resetCredits, nowMs, msg))}</div>`
         : ''
 
     bodyHtml = `
-      ${renderQuota3dCanvasHtml(p.provider, p.label, window5h, window7d)}
+      ${renderQuota3dCanvasHtml(p.provider, p.label, window5h, window7d, rightShortTitle)}
       <div class="tp-quota-gauge-grid tp-quota-telemetry-strip">
         ${leftTile}
         ${rightTile}
       </div>
       ${extraCreditsHtml}
-      ${renderLocalUsageCompactStrip(p.local, msg)}
+      ${hasLocal ? renderLocalUsageCompactStrip(p.local, msg, scopePill) : ''}
     `
   } else {
     const reasonText =
@@ -2909,13 +2961,13 @@ function renderQuotaProviderCard(
     const reasonRole = p.status === 'error' ? ' role="alert"' : ''
     bodyHtml = `
       <div class="${reasonCls}"${reasonRole}>${escapeHtml(reasonText)}</div>
-      ${renderLocalUsageTiles(p.local, msg)}
+      ${hasLocal ? renderLocalUsageTiles(p.local, msg) : ''}
     `
   }
 
   let accountsHtml = ''
   if (p.accounts.length > 1) {
-    const groupKey = `quotas:accounts:${p.provider}`
+    const groupKey = accountsGroupKey
     const rows = p.accounts
       .map((acc) => {
         const name = acc.email || acc.label || acc.id || acc.authKind || 'account'
@@ -3032,7 +3084,16 @@ export function renderQuotasView(
     `
   }
 
-  const cardsHtml = quotas.providers
+  const visibleProviders = sortQuotaProvidersForDisplay(
+    quotas.providers.filter((p) => isQuotaProviderVisible(p))
+  )
+  const isDense = visibleProviders.length >= 5
+  const has3ColEligible = visibleProviders.filter((p) => p.pools.length <= 1).length >= 3
+  const gridClasses = ['tp-quota-cards-grid']
+  if (isDense) gridClasses.push('is-dense')
+  if (has3ColEligible) gridClasses.push('has-3col-eligible')
+
+  const cardsHtml = visibleProviders
     .map((p) => renderQuotaProviderCard(p, msg, nowMs, collapsedGroups, quotas.alertPercent))
     .join('')
 
@@ -3040,7 +3101,7 @@ export function renderQuotasView(
     <div class="tp-quota-list">
       ${toolbarHtml}
       ${errorBannerHtml}
-      ${cardsHtml ? `<div class="tp-quota-cards-grid">${cardsHtml}</div>` : `<div class="tp-empty">${escapeHtml(quotasOff ? msg.quotaSourceOff : msg.quotaNoDataLabel)}</div>`}
+      ${cardsHtml ? `<div class="${gridClasses.join(' ')}">${cardsHtml}</div>` : `<div class="tp-empty">${escapeHtml(quotasOff ? msg.quotaSourceOff : msg.quotaNoDataLabel)}</div>`}
     </div>
   `
 }
@@ -3823,7 +3884,7 @@ function buildSnapshotContentSignature(
       (snap.quotas?.providers ?? [])
         .map(
           (p) =>
-            `${p.provider}:${p.status}:${p.session?.usedPercent ?? ''}:${p.session?.resetsAt ?? ''}:${p.weekly?.usedPercent ?? ''}:${p.weekly?.resetsAt ?? ''}:${p.local.window5h.totalTokens}:${p.local.window7d.totalTokens}:${p.pools.map((pl) => `${pl.id}=${pl.session?.usedPercent ?? ''}@${pl.session?.resetsAt ?? ''}/${pl.weekly?.usedPercent ?? ''}@${pl.weekly?.resetsAt ?? ''}`).join(',')}`
+            `${p.provider}:${p.status}:${p.session?.usedPercent ?? ''}:${p.session?.resetsAt ?? ''}:${p.weekly?.usedPercent ?? ''}:${p.weekly?.resetsAt ?? ''}:${p.monthly?.usedPercent ?? ''}:${p.monthly?.resetsAt ?? ''}:${p.local.window5h.totalTokens}:${p.local.window7d.totalTokens}:${p.pools.map((pl) => `${pl.id}=${pl.session?.usedPercent ?? ''}@${pl.session?.resetsAt ?? ''}/${pl.weekly?.usedPercent ?? ''}@${pl.weekly?.resetsAt ?? ''}`).join(',')}`
         )
         .join(';')
   } else if (tab === 'sessions') {
@@ -3840,7 +3901,7 @@ function buildSnapshotContentSignature(
     tabDataSig = (snap.quotas?.providers ?? [])
       .map(
         (p) =>
-          `${p.provider}:${p.status}:${p.error ?? ''}:${p.accountEmail ?? ''}:${p.session?.usedPercent ?? ''}:${p.session?.resetsAt ?? ''}:${p.weekly?.usedPercent ?? ''}:${p.weekly?.resetsAt ?? ''}:${p.accounts.length}:${p.local.window5h.totalTokens}:${p.local.window5h.costUsd}:${p.local.window5h.costUnavailable ? 1 : 0}:${p.local.window7d.totalTokens}:${p.local.window7d.costUsd}:${p.local.window7d.costUnavailable ? 1 : 0}:${p.local.cacheHitRate7d ?? ''}:${p.pools.map((pl) => `${pl.id}=${pl.session?.usedPercent ?? ''}@${pl.session?.resetsAt ?? ''}/${pl.weekly?.usedPercent ?? ''}@${pl.weekly?.resetsAt ?? ''}`).join(',')}`
+          `${p.provider}:${p.status}:${p.error ?? ''}:${p.accountEmail ?? ''}:${p.session?.usedPercent ?? ''}:${p.session?.resetsAt ?? ''}:${p.weekly?.usedPercent ?? ''}:${p.weekly?.resetsAt ?? ''}:${p.monthly?.usedPercent ?? ''}:${p.monthly?.resetsAt ?? ''}:${p.accounts.length}:${p.local.window5h.totalTokens}:${p.local.window5h.costUsd}:${p.local.window5h.costUnavailable ? 1 : 0}:${p.local.window7d.totalTokens}:${p.local.window7d.costUsd}:${p.local.window7d.costUnavailable ? 1 : 0}:${p.local.cacheHitRate7d ?? ''}:${p.pools.map((pl) => `${pl.id}=${pl.session?.usedPercent ?? ''}@${pl.session?.resetsAt ?? ''}/${pl.weekly?.usedPercent ?? ''}@${pl.weekly?.resetsAt ?? ''}`).join(',')}`
       )
       .join(';')
   } else {
@@ -3852,7 +3913,7 @@ function buildSnapshotContentSignature(
     const bucketsSig = period.buckets
       .map(
         (b) =>
-          `${b.startMs}:${b.totalTokens}:${b.costUsd}:${b.byAgent.claude ?? 0}/${b.byAgent.codex ?? 0}/${b.byAgent.antigravity ?? 0}/${b.byAgent.gemini ?? 0}`
+          `${b.startMs}:${b.totalTokens}:${b.costUsd}:${b.byAgent.claude ?? 0}/${b.byAgent.codex ?? 0}/${b.byAgent.antigravity ?? 0}/${b.byAgent.gemini ?? 0}/${b.byAgent.pi ?? 0}`
       )
       .join(';')
     const modelsSig = (period.byModel ?? [])
@@ -4546,44 +4607,60 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
       const alertPct = snapshot.quotas.alertPercent ?? null
       const readingsById = new Map<
         string,
-        { window5h: CockpitGaugeWindowReading; window7d: CockpitGaugeWindowReading }
+        { window5h: CockpitGaugeWindowReading; window7d: CockpitGaugeWindowReading; q7Title: string }
       >()
       for (const p of snapshot.quotas.providers) {
         if (p.pools.length > 0) {
           for (const pool of p.pools) {
-            readingsById.set(
-              `${p.provider}:${pool.id}`,
-              buildProviderWindowReadings(p, pool, alertPct)
-            )
+            readingsById.set(`${p.provider}:${pool.id}`, {
+              ...buildProviderWindowReadings(p, pool, alertPct),
+              q7Title: '7d'
+            })
           }
         } else {
-          readingsById.set(p.provider, buildProviderWindowReadings(p, null, alertPct))
+          const q7Title = !p.weekly && p.monthly != null ? '30d' : '7d'
+          readingsById.set(p.provider, {
+            ...buildProviderWindowReadings(p, null, alertPct),
+            q7Title
+          })
         }
       }
 
       for (const [id, canvas] of activeQuotaCanvases.entries()) {
         const pair = readingsById.get(id)
         if (!pair) continue
-        const { window5h, window7d } = pair
+        const { window5h, window7d, q7Title } = pair
         const q5 =
           window5h.mode === 'percent'
             ? (window5h.percent ?? 0)
-            : Math.round(window5h.valueNorm * 100)
+            : window5h.mode === 'local'
+              ? Math.round(window5h.valueNorm * 100)
+              : 0
         const q7 =
           window7d.mode === 'percent'
             ? (window7d.percent ?? 0)
-            : Math.round(window7d.valueNorm * 100)
+            : window7d.mode === 'local'
+              ? Math.round(window7d.valueNorm * 100)
+              : 0
         const quotaData: CockpitQuotaRenderData = {
           q5Mode: window5h.mode,
           q7Mode: window7d.mode,
           q5LocalText:
-            window5h.localTokens > 0 ? formatCockpitLocalTokensShort(window5h.localTokens) : 'LOC',
+            window5h.mode === 'na'
+              ? ''
+              : window5h.localTokens > 0
+                ? formatCockpitLocalTokensShort(window5h.localTokens)
+                : 'LOC',
           q7LocalText:
-            window7d.localTokens > 0 ? formatCockpitLocalTokensShort(window7d.localTokens) : 'LOC',
+            window7d.mode === 'na'
+              ? ''
+              : window7d.localTokens > 0
+                ? formatCockpitLocalTokensShort(window7d.localTokens)
+                : 'LOC',
           q5SubText: formatCockpitSubResetText(window5h, renderNowMs, msg),
           q7SubText: formatCockpitSubResetText(window7d, renderNowMs, msg),
           q5Title: '5h',
-          q7Title: '7d',
+          q7Title,
           alertPercent: alertPct
         }
 
@@ -5760,6 +5837,16 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
       const key = group?.dataset.collapseKey
       if (!key || !group) return
       collapsedGroups[key] = !group.open
+      const escapedKey =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(key)
+          : key.replace(/"/g, '\\"')
+      const toggleBtn = appRoot?.querySelector<HTMLButtonElement>(
+        `button[data-quota-acct-toggle="${escapedKey}"]`
+      )
+      if (toggleBtn) {
+        toggleBtn.setAttribute('aria-expanded', group.open ? 'true' : 'false')
+      }
       try {
         localStorage.setItem('tp.collapsedGroups', JSON.stringify(collapsedGroups))
       } catch {
@@ -6072,6 +6159,28 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
           // Ignore
         }
         renderApp()
+      }
+      return
+    }
+
+    const acctScopeToggleBtn = target.closest<HTMLButtonElement>('[data-quota-acct-toggle]')
+    if (acctScopeToggleBtn) {
+      const groupKey = (acctScopeToggleBtn.dataset.quotaAcctToggle ?? '').trim()
+      if (groupKey) {
+        const nextCollapsed = !(collapsedGroups[groupKey] ?? true)
+        collapsedGroups[groupKey] = nextCollapsed
+        acctScopeToggleBtn.setAttribute('aria-expanded', nextCollapsed ? 'false' : 'true')
+        const detailsEl = appRoot?.querySelector<HTMLDetailsElement>(
+          `details[data-collapse-key="${groupKey.replace(/"/g, '\\"')}"]`
+        )
+        if (detailsEl) {
+          detailsEl.open = !nextCollapsed
+        }
+        try {
+          localStorage.setItem('tp.collapsedGroups', JSON.stringify(collapsedGroups))
+        } catch {
+          // Ignore storage access errors in strict frames
+        }
       }
       return
     }

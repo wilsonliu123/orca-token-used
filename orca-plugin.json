@@ -144,6 +144,13 @@
         "description": "When off, stops reading Gemini CLI transcripts and settings, clears its cached sessions, and hides it from the UI.",
         "type": "boolean",
         "default": true
+      },
+      {
+        "key": "enablePi",
+        "title": "Track Pi",
+        "description": "When off, stops reading Pi transcripts and settings, clears its cached sessions, and hides it from the UI.",
+        "type": "boolean",
+        "default": true
       }
     ],
     "statusBarItems": [

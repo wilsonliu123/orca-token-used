@@ -3,10 +3,16 @@ import { mergeSessionTranscriptStates, type SessionTranscriptState } from './par
 import { baseModelLabel, type PricingEngine } from './pricing'
 import {
   applyCostAvailabilityFlags,
+  CORE_QUOTA_PROVIDERS,
+  isCoreQuotaProvider,
+  isLocalOnlyQuotaProvider,
+  isQuotaProviderVisible,
   type LocalActivityBucket,
   type LocalDailyBucket,
   type LocalModelMixEntry,
   type LocalQuotaUsageWindow,
+  providerHasLocalTracking,
+  QUOTA_PROVIDER_DISPLAY_ORDER,
   type QuotaAccountSummary,
   type QuotaPool,
   type QuotaProviderKind,
@@ -14,8 +20,19 @@ import {
   type QuotaProviderStatus,
   type QuotaResetCredits,
   type QuotasSnapshot,
-  type QuotaWindow
+  type QuotaWindow,
+  sortQuotaProvidersForDisplay
 } from './protocol'
+
+export {
+  CORE_QUOTA_PROVIDERS,
+  isCoreQuotaProvider,
+  isLocalOnlyQuotaProvider,
+  isQuotaProviderVisible,
+  providerHasLocalTracking,
+  QUOTA_PROVIDER_DISPLAY_ORDER,
+  sortQuotaProvidersForDisplay
+}
 
 type LocalUsageByProvider = {
   window5h: LocalQuotaUsageWindow
@@ -37,13 +54,95 @@ const ACTIVITY_5H_BUCKETS = 10
 const SEVEN_DAYS_MS = 7 * 86400_000
 const DAILY_7D_BUCKETS = 7
 
-export const QUOTA_PROVIDERS: readonly QuotaProviderKind[] = ['codex', 'antigravity', 'claude']
+export const QUOTA_PROVIDERS: readonly QuotaProviderKind[] = [
+  'codex',
+  'antigravity',
+  'claude',
+  'grok',
+  'opencode-go',
+  'gemini',
+  'cursor',
+  'copilot',
+  'kimi',
+  'minimax',
+  'deepseek',
+  'zcode',
+  'muse',
+  'mistral-vibe'
+]
 
 const PROVIDER_LABELS: Record<QuotaProviderKind, string> = {
+  claude: 'Claude',
   codex: 'Codex',
   antigravity: 'Antigravity',
-  claude: 'Claude'
+  grok: 'Grok',
+  'opencode-go': 'OpenCode Go',
+  gemini: 'Gemini',
+  cursor: 'Cursor',
+  copilot: 'Copilot',
+  kimi: 'Kimi',
+  minimax: 'MiniMax',
+  deepseek: 'DeepSeek',
+  zcode: 'ZCode',
+  muse: 'Muse',
+  'mistral-vibe': 'Mistral Vibe'
 }
+
+interface DynamicQuotaProviderSpec {
+  id: QuotaProviderKind
+  rateLimitKey: string
+  sectionKeys: readonly string[]
+  configuredFlagKeys: readonly string[]
+}
+
+const DYNAMIC_QUOTA_PROVIDER_SPECS: readonly DynamicQuotaProviderSpec[] = [
+  { id: 'grok', rateLimitKey: 'grok', sectionKeys: ['grok'], configuredFlagKeys: ['grokAuthConfigured'] },
+  {
+    id: 'opencode-go',
+    rateLimitKey: 'opencodeGo',
+    sectionKeys: ['opencodeGo', 'opencode-go'],
+    configuredFlagKeys: ['opencodeGoApiKeyConfigured']
+  },
+  { id: 'gemini', rateLimitKey: 'gemini', sectionKeys: ['gemini'], configuredFlagKeys: [] },
+  {
+    id: 'cursor',
+    rateLimitKey: 'cursor',
+    sectionKeys: ['cursor'],
+    configuredFlagKeys: ['cursorAuthConfigured']
+  },
+  {
+    id: 'copilot',
+    rateLimitKey: 'copilot',
+    sectionKeys: ['copilot'],
+    configuredFlagKeys: ['copilotAuthConfigured']
+  },
+  { id: 'kimi', rateLimitKey: 'kimi', sectionKeys: ['kimi'], configuredFlagKeys: [] },
+  {
+    id: 'minimax',
+    rateLimitKey: 'minimax',
+    sectionKeys: ['minimax'],
+    configuredFlagKeys: ['minimaxApiKeyConfigured', 'minimaxCookieConfigured']
+  },
+  {
+    id: 'deepseek',
+    rateLimitKey: 'deepseek',
+    sectionKeys: ['deepseek'],
+    configuredFlagKeys: ['deepseekApiKeyConfigured']
+  },
+  {
+    id: 'zcode',
+    rateLimitKey: 'zcode',
+    sectionKeys: ['zcode'],
+    configuredFlagKeys: ['zcodePlanApiKeyConfigured']
+  },
+  { id: 'muse', rateLimitKey: 'muse', sectionKeys: ['muse'], configuredFlagKeys: [] },
+  {
+    id: 'mistral-vibe',
+    rateLimitKey: 'mistralVibe',
+    sectionKeys: ['mistralVibe', 'mistral-vibe'],
+    configuredFlagKeys: []
+  }
+]
 
 export type ExecQuotaCli = (signal: AbortSignal) => Promise<unknown>
 
@@ -147,11 +246,11 @@ export function emptyLocalUsageByProvider(now?: number): Record<QuotaProviderKin
     modelMix7d: [],
     cacheHitRate7d: null
   })
-  return {
-    codex: empty(),
-    antigravity: empty(),
-    claude: empty()
+  const out = {} as Record<QuotaProviderKind, LocalUsageByProvider>
+  for (const provider of QUOTA_PROVIDERS) {
+    out[provider] = empty()
   }
+  return out
 }
 
 function parseQuotaWindow(raw: unknown): QuotaWindow | null {
@@ -242,13 +341,14 @@ function normalizeStatus(
   session: QuotaWindow | null,
   weekly: QuotaWindow | null,
   pools: QuotaPool[],
-  error: string | null
+  error: string | null,
+  monthly: QuotaWindow | null = null
 ): QuotaProviderStatus {
   const s = asString(rawStatus)?.toLowerCase()
   if (s === 'ok' || s === 'unavailable' || s === 'error' || s === 'loading') {
     return s
   }
-  if (session || weekly || pools.length > 0) return 'ok'
+  if (session || weekly || monthly || pools.length > 0) return 'ok'
   if (error) return 'error'
   if (s === 'fetching' || s === 'idle') return 'loading'
   return 'unavailable'
@@ -259,10 +359,11 @@ function normalizeCachedStatus(
   session: QuotaWindow | null,
   weekly: QuotaWindow | null,
   pools: QuotaPool[],
-  error: string | null
+  error: string | null,
+  monthly: QuotaWindow | null = null
 ): QuotaProviderStatus {
-  const status = normalizeStatus(rawStatus, session, weekly, pools, error)
-  if (status === 'loading' && !session && !weekly && pools.length === 0 && !error) {
+  const status = normalizeStatus(rawStatus, session, weekly, pools, error, monthly)
+  if (status === 'loading' && !session && !weekly && !monthly && pools.length === 0 && !error) {
     return 'unavailable'
   }
   return status
@@ -502,6 +603,7 @@ function buildCodexSnapshot(result: Record<string, unknown>): QuotaProviderSnaps
     resetCredits,
     accounts,
     updatedAt,
+    hasLocalTracking: true,
     local: {
       window5h: emptyLocalQuotaUsageWindow(),
       window7d: emptyLocalQuotaUsageWindow()
@@ -576,6 +678,7 @@ function buildAntigravitySnapshot(result: Record<string, unknown>): QuotaProvide
     accounts,
     updatedAt,
     officialQuotaAvailable,
+    hasLocalTracking: true,
     local: {
       window5h: emptyLocalQuotaUsageWindow(),
       window7d: emptyLocalQuotaUsageWindow()
@@ -630,6 +733,100 @@ function buildClaudeSnapshot(result: Record<string, unknown>): QuotaProviderSnap
     resetCredits: null,
     accounts,
     updatedAt,
+    hasLocalTracking: true,
+    local: {
+      window5h: emptyLocalQuotaUsageWindow(),
+      window7d: emptyLocalQuotaUsageWindow()
+    }
+  }
+}
+
+function buildDynamicProviderSnapshot(
+  spec: DynamicQuotaProviderSpec,
+  result: Record<string, unknown>
+): QuotaProviderSnapshot | null {
+  const rateLimits = asRecord(result.rateLimits)
+  const limits =
+    (rateLimits && Object.prototype.hasOwnProperty.call(rateLimits, spec.rateLimitKey)
+      ? asRecord(rateLimits[spec.rateLimitKey])
+      : null) ??
+    (rateLimits && Object.prototype.hasOwnProperty.call(rateLimits, spec.id)
+      ? asRecord(rateLimits[spec.id])
+      : null)
+
+  let section: Record<string, unknown> | null = null
+  for (const key of spec.sectionKeys) {
+    const rec = asRecord(result[key])
+    if (rec) {
+      section = rec
+      break
+    }
+  }
+
+  const configured = spec.configuredFlagKeys.some((flagKey) => rateLimits?.[flagKey] === true)
+  if (!limits && !section && !configured) return null
+
+  const activeId =
+    asString(section?.activeAccountId) ?? asString(section?.selectedAccountId) ?? null
+  const sectionAccounts = parseAccountListEntries(section?.accounts, activeId)
+  const limitAccounts = parseAccountListEntries(limits?.accounts, activeId)
+  const mergedAccounts = mergeAccounts(sectionAccounts, limitAccounts)
+  const activeAccount = mergedAccounts.find((a) => a.active) ?? mergedAccounts[0] ?? null
+
+  const session = parseQuotaWindow(limits?.session) ?? activeAccount?.session ?? null
+  const weekly = parseQuotaWindow(limits?.weekly) ?? activeAccount?.weekly ?? null
+  const monthly = parseQuotaWindow(limits?.monthly)
+  const poolsFromLimits = parsePoolsFromBuckets(limits?.buckets)
+  const pools = poolsFromLimits.length > 0 ? poolsFromLimits : (activeAccount?.pools ?? [])
+  const resetCredits = parseResetCredits(limits?.rateLimitResetCredits)
+  const error = asString(limits?.error) ?? activeAccount?.error ?? null
+  const status = normalizeStatus(
+    limits?.status ?? activeAccount?.status,
+    session,
+    weekly,
+    pools,
+    error,
+    monthly
+  )
+  const updatedAt = asFiniteNumber(limits?.updatedAt)
+
+  const accounts = backfillActiveAccountQuota(mergedAccounts, {
+    session,
+    weekly,
+    pools,
+    status,
+    error,
+    identityHints: [extractIdentityHintFromMetadata(limits)]
+  })
+
+  const meta = asRecord(limits?.usageMetadata)
+  const accountEmail =
+    activeAccount?.email ??
+    asString(asRecord(section?.currentAccount)?.email) ??
+    extractEmailFromMetadata(limits) ??
+    null
+  const authKind =
+    activeAccount?.authKind ??
+    asString(asRecord(section?.currentAccount)?.authMethod) ??
+    asString(meta?.credentialSource) ??
+    null
+
+  return {
+    provider: spec.id,
+    label: PROVIDER_LABELS[spec.id],
+    status,
+    error,
+    accountEmail,
+    authKind,
+    session,
+    weekly,
+    ...(monthly ? { monthly } : {}),
+    pools,
+    resetCredits,
+    accounts,
+    updatedAt,
+    ...(configured ? { configured: true } : {}),
+    hasLocalTracking: providerHasLocalTracking(spec.id),
     local: {
       window5h: emptyLocalQuotaUsageWindow(),
       window7d: emptyLocalQuotaUsageWindow()
@@ -652,11 +849,16 @@ export function parseOrcaAccountListPayload(payload: unknown): QuotaProviderSnap
     throw new Error('Missing result field in orca account list --json')
   }
 
-  return [
+  const out: QuotaProviderSnapshot[] = [
     buildCodexSnapshot(result),
     buildAntigravitySnapshot(result),
     buildClaudeSnapshot(result)
   ]
+  for (const spec of DYNAMIC_QUOTA_PROVIDER_SPECS) {
+    const snap = buildDynamicProviderSnapshot(spec, result)
+    if (snap) out.push(snap)
+  }
+  return out
 }
 
 export function computeLocalRollingUsage(
@@ -702,7 +904,12 @@ export function computeLocalRollingUsage(
 
   // Share session deduplication/merging with aggregator so Stats and Quotas stay consistent.
   const quotaSessions = sessions.filter(
-    (st) => !st.isInternalHelper && (st.agent === 'codex' || st.agent === 'antigravity' || st.agent === 'claude')
+    (st) =>
+      !st.isInternalHelper &&
+      (st.agent === 'codex' ||
+        st.agent === 'antigravity' ||
+        st.agent === 'claude' ||
+        st.agent === 'gemini')
   )
   const deduped = mergeSessionTranscriptStates(quotaSessions)
 
@@ -1029,12 +1236,14 @@ function mergeReusedCachedProvider(
     ...(prev.officialQuotaAvailable !== undefined
       ? { officialQuotaAvailable: prev.officialQuotaAvailable }
       : {}),
+    ...(parsed.configured ? { configured: true } : {}),
+    hasLocalTracking: parsed.hasLocalTracking ?? providerHasLocalTracking(parsed.provider),
     local: parsed.local
   }
 }
 
 function coerceTransientLoadingToUnavailable(p: QuotaProviderSnapshot): QuotaProviderSnapshot {
-  if (p.status === 'loading' && !p.session && !p.weekly && p.pools.length === 0 && !p.error) {
+  if (p.status === 'loading' && !p.session && !p.weekly && !p.monthly && p.pools.length === 0 && !p.error) {
     return { ...p, status: 'unavailable' }
   }
   return p
@@ -1151,9 +1360,10 @@ export class QuotaEngine {
       if (!rec || !kind || !QUOTA_PROVIDERS.includes(kind) || this.disabledProviders.has(kind)) continue
       const session = parseQuotaWindow(rec.session)
       const weekly = parseQuotaWindow(rec.weekly)
+      const monthly = parseQuotaWindow(rec.monthly)
       const pools = sanitizeCachedPools(rec.pools)
       const error = asString(rec.error)
-      const status = normalizeCachedStatus(rec.status, session, weekly, pools, error)
+      const status = normalizeCachedStatus(rec.status, session, weekly, pools, error, monthly)
       const accountEmail = asString(rec.accountEmail)
       const accounts = backfillActiveAccountQuota(sanitizeCachedAccounts(rec.accounts), {
         session,
@@ -1172,6 +1382,7 @@ export class QuotaEngine {
         authKind: asString(rec.authKind),
         session,
         weekly,
+        ...(monthly ? { monthly } : {}),
         pools,
         resetCredits: parseResetCredits(rec.resetCredits),
         accounts,
@@ -1181,6 +1392,11 @@ export class QuotaEngine {
           : rec.officialQuotaAvailable === true
             ? { officialQuotaAvailable: true }
             : {}),
+        ...(rec.configured === true ? { configured: true } : {}),
+        hasLocalTracking:
+          typeof rec.hasLocalTracking === 'boolean'
+            ? rec.hasLocalTracking
+            : providerHasLocalTracking(kind),
         local: {
           window5h: emptyLocalQuotaUsageWindow(),
           window7d: emptyLocalQuotaUsageWindow()
@@ -1190,8 +1406,10 @@ export class QuotaEngine {
 
     if (validProviders.length > 0) {
       const covered = Array.isArray(obj.coveredProviders)
-        ? obj.coveredProviders.filter((p): p is QuotaProviderKind => QUOTA_PROVIDERS.includes(p as QuotaProviderKind))
-        : QUOTA_PROVIDERS
+        ? obj.coveredProviders.filter((p): p is QuotaProviderKind =>
+            CORE_QUOTA_PROVIDERS.includes(p as QuotaProviderKind)
+          )
+        : CORE_QUOTA_PROVIDERS
       this.officialProviders = validProviders
       this.coveredProviders = new Set(covered.filter((p) => !this.disabledProviders.has(p)))
       this.syncedAt = syncedAt
@@ -1200,12 +1418,19 @@ export class QuotaEngine {
   }
 
   toStorableCache(): StoredQuotasCache | null {
+    if (!this.hasActiveProviders()) return null
     if (!this.syncedAt || !this.officialProviders) return null
+    const storableProviders = this.officialProviders.filter((p) =>
+      isQuotaProviderVisible(p, this.disabledProviders)
+    )
+    if (storableProviders.length === 0) return null
     return {
       version: 1,
       syncedAt: this.syncedAt,
-      coveredProviders: [...this.coveredProviders].filter((p) => !this.warmupPending.has(p)),
-      providers: this.officialProviders.map((p) => ({
+      coveredProviders: [...this.coveredProviders].filter(
+        (p) => isCoreQuotaProvider(p) && !this.warmupPending.has(p)
+      ),
+      providers: storableProviders.map((p) => ({
         ...coerceTransientLoadingToUnavailable(p),
         local: {
           window5h: emptyLocalQuotaUsageWindow(),
@@ -1222,6 +1447,7 @@ export class QuotaEngine {
 
   needsRefresh(now = this.nowFn()): boolean {
     if (!this.syncedAt || !this.officialProviders) return true
+    if (this.needsReenableRefresh) return true
     if (this.activeProviders().some((p) => !this.coveredProviders.has(p))) return true
     const earliest = this.getEarliestWarmupAt()
     if (this.warmupPending.size > 0 && earliest !== null && now >= earliest) {
@@ -1259,8 +1485,10 @@ export class QuotaEngine {
       try {
         const raw = await this.execCli(controller.signal)
         // The response always carries every provider (the per-agent form has no rate limits), so what belongs
-        // to a switched-off provider is discarded right here: never kept, shown or cached.
-        const providers = parseOrcaAccountListPayload(raw).filter((p) => !this.disabledProviders.has(p.provider))
+        // to a switched-off or hidden dynamic provider is discarded right here: never kept, shown or cached.
+        const providers = parseOrcaAccountListPayload(raw).filter((p) =>
+          isQuotaProviderVisible(p, this.disabledProviders)
+        )
         if (!controller.signal.aborted) {
           const completedAt = now ?? this.nowFn()
           const rawResult = asRecord(asRecord(raw)?.result) ?? {}
@@ -1282,7 +1510,7 @@ export class QuotaEngine {
             const provider = parsed.provider
             const accountKey = getAccountIdentityKey(parsed)
             const hasRealOutcome =
-              Boolean(parsed.session || parsed.weekly || parsed.pools.length > 0) ||
+              Boolean(parsed.session || parsed.weekly || parsed.monthly || parsed.pools.length > 0) ||
               parsed.officialQuotaAvailable === true ||
               parsed.error !== null ||
               (parsed.updatedAt !== null && parsed.updatedAt > 0 && parsed.status !== 'loading')
@@ -1360,6 +1588,7 @@ export class QuotaEngine {
           this.warmupPending = nextPending
           this.officialProviders = reconciled
           this.coveredProviders = new Set(this.activeProviders())
+          this.needsReenableRefresh = false
           this.syncedAt = completedAt
           this.source = 'live'
           this.lastError = null
@@ -1408,13 +1637,18 @@ export class QuotaEngine {
 
   private disabledProviders = new Set<QuotaProviderKind>()
   private coveredProviders = new Set<QuotaProviderKind>()
+  private needsReenableRefresh = false
 
   /** Providers switched off in the plugin settings are left out of every snapshot. */
   setDisabledProviders(providers: Iterable<QuotaProviderKind>): void {
     const next = new Set(providers)
     const newlyDisabled = [...next].some((p) => !this.disabledProviders.has(p))
+    const newlyReenabled = [...this.disabledProviders].some((p) => !next.has(p))
     this.disabledProviders = next
     if (newlyDisabled && this.inFlight) this.abortInFlight()
+    if (newlyReenabled && this.officialProviders !== null) {
+      this.needsReenableRefresh = true
+    }
     // Forget what was fetched for providers that are now off (so it is not cached either).
     for (const p of next) {
       this.coveredProviders.delete(p)
@@ -1422,11 +1656,15 @@ export class QuotaEngine {
     }
     if (this.officialProviders) {
       const remaining = this.officialProviders.filter((p) => !next.has(p.provider))
-      if (remaining.length > 0 || this.officialProviders.length === 0) {
+      if (
+        this.activeProviders().length > 0 &&
+        (remaining.length > 0 || this.officialProviders.length === 0)
+      ) {
         this.officialProviders = remaining
       } else {
         this.officialProviders = null
         this.coveredProviders.clear()
+        this.needsReenableRefresh = false
         this.syncedAt = null
         this.lastError = null
         this.source = 'loading'
@@ -1443,7 +1681,7 @@ export class QuotaEngine {
   private lastLocalUsageResult: Record<QuotaProviderKind, LocalUsageByProvider> | null = null
 
   private activeProviders(): QuotaProviderKind[] {
-    return QUOTA_PROVIDERS.filter((p) => !this.disabledProviders.has(p))
+    return CORE_QUOTA_PROVIDERS.filter((p) => !this.disabledProviders.has(p))
   }
 
   private computeLocalRollingUsageCached(
@@ -1507,13 +1745,14 @@ export class QuotaEngine {
           resetCredits: null,
           accounts: [],
           updatedAt: null,
+          hasLocalTracking: providerHasLocalTracking(provider),
           local: localByProvider[provider]
         }))
       }
     }
 
     const byKind = new Map(this.officialProviders.map((p) => [p.provider, p]))
-    const providers = this.activeProviders().map((kind) => {
+    const providers: QuotaProviderSnapshot[] = this.activeProviders().map((kind) => {
       const base = byKind.get(kind)
       if (!base) {
         return {
@@ -1529,14 +1768,26 @@ export class QuotaEngine {
           resetCredits: null,
           accounts: [],
           updatedAt: null,
+          hasLocalTracking: providerHasLocalTracking(kind),
           local: localByProvider[kind]
         }
       }
       return {
         ...base,
+        hasLocalTracking: base.hasLocalTracking ?? providerHasLocalTracking(kind),
         local: localByProvider[kind]
       }
     })
+
+    for (const p of this.officialProviders) {
+      if (isCoreQuotaProvider(p.provider)) continue
+      if (!isQuotaProviderVisible(p, this.disabledProviders)) continue
+      providers.push({
+        ...p,
+        hasLocalTracking: p.hasLocalTracking ?? providerHasLocalTracking(p.provider),
+        local: localByProvider[p.provider]
+      })
+    }
 
     return {
       source: this.source,

@@ -46,6 +46,7 @@ export type TranscriptDirKind =
   | 'codex-shared'
   | 'claude-home'
   | 'gemini-cli'
+  | 'pi-agent'
   | 'unknown'
 
 export interface SessionProvenanceSignals {
@@ -1949,4 +1950,140 @@ export function parseGeminiSessionJson(
   }
 
   return state
+}
+
+function asNonNegFiniteNumber(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return 0
+  return raw
+}
+
+/**
+ * Incrementally parses Pi v3 JSONL session lines (`~/.pi/agent/sessions/<encoded-dir>/*.jsonl`).
+ * Preserves line-1 session header (`id`, `cwd`) across subsequent byte-offset tail reads and
+ * records usage-bearing assistant turns with native `usage.cost.total` when available.
+ */
+export function applyPiLines(state: SessionTranscriptState, lines: string[]): void {
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i]
+    if (!rawLine || !rawLine.trim()) continue
+
+    let obj: Record<string, unknown>
+    try {
+      const parsed = JSON.parse(rawLine)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+      obj = parsed as Record<string, unknown>
+    } catch {
+      continue
+    }
+
+    const lineType = typeof obj.type === 'string' ? obj.type : ''
+    const outerTsMs = parseIsoMs(obj.timestamp)
+
+    if (lineType === 'session') {
+      if (typeof obj.id === 'string' && obj.id.trim()) {
+        state.sessionId = obj.id.trim()
+      }
+      if (typeof obj.cwd === 'string' && obj.cwd.trim()) {
+        state.cwd = obj.cwd.trim()
+        state.cwdIsHeuristic = false
+      }
+      touchTimestamps(state, outerTsMs)
+      continue
+    }
+
+    if (lineType !== 'message') {
+      touchTimestamps(state, outerTsMs)
+      continue
+    }
+
+    const msgRaw = obj.message
+    if (!msgRaw || typeof msgRaw !== 'object' || Array.isArray(msgRaw)) continue
+    const msg = msgRaw as Record<string, unknown>
+
+    const tsMs = parseIsoMs(msg.timestamp) ?? outerTsMs
+    touchTimestamps(state, tsMs)
+
+    const role = typeof msg.role === 'string' ? msg.role : ''
+    if (role === 'user') {
+      const text = extractMessageText(msg.content)
+      if (hasOrcaPromptMarker(text)) {
+        ensureProvenanceSignals(state).orcaMarker = true
+      }
+      if (!state.titleHint && text) {
+        const preview = sanitizePromptPreview(text)
+        if (preview) state.titleHint = preview
+      }
+      if (tsMs) state.lastInferenceStartMs = tsMs
+      state.lastEventState = 'working'
+      continue
+    }
+
+    if (role !== 'assistant') {
+      continue
+    }
+
+    const model =
+      typeof msg.model === 'string' && msg.model.trim() ? msg.model.trim() : null
+    if (model) {
+      state.latestModel = model
+    }
+
+    const stopReason = typeof msg.stopReason === 'string' ? msg.stopReason.toLowerCase() : ''
+    if (stopReason === 'stop' || stopReason === 'end_turn' || stopReason === 'aborted') {
+      state.lastEventState = 'done'
+    } else if (stopReason) {
+      state.lastEventState = 'working'
+    }
+
+    const usageRaw = msg.usage
+    if (!usageRaw || typeof usageRaw !== 'object' || Array.isArray(usageRaw)) continue
+    const usage = usageRaw as Record<string, unknown>
+
+    const input = asNonNegFiniteNumber(usage.input)
+    const output = asNonNegFiniteNumber(usage.output)
+    const cacheRead = asNonNegFiniteNumber(usage.cacheRead)
+    const cacheWrite = asNonNegFiniteNumber(usage.cacheWrite)
+    const reasoning = asNonNegFiniteNumber(usage.reasoning)
+    const summed = input + output + cacheRead + cacheWrite + reasoning
+    const rawTotal = asNonNegFiniteNumber(usage.totalTokens)
+    const total = rawTotal > 0 ? rawTotal : summed
+    if (total <= 0) continue
+
+    let explicitCostUsd: number | null = null
+    const costRaw = usage.cost
+    if (costRaw && typeof costRaw === 'object' && !Array.isArray(costRaw)) {
+      const totalCost = (costRaw as Record<string, unknown>).total
+      if (typeof totalCost === 'number' && Number.isFinite(totalCost) && totalCost >= 0) {
+        explicitCostUsd = totalCost
+      }
+    }
+
+    const turnTs = tsMs ?? (state.updatedAtMs || Date.now())
+    const { durationSec, tps } = computeValidDurationAndTps(
+      state.lastInferenceStartMs,
+      turnTs,
+      output + reasoning
+    )
+    state.lastInferenceStartMs = null
+
+    const msgId = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : null
+    const turnKey = msgId
+      ? `pi:${msgId}`
+      : `pi:${turnTs}:${state.offsetBytes}:${i}:${input}:${output}:${total}`
+
+    state.turnsByKey.set(turnKey, {
+      turnKey,
+      timestampMs: turnTs,
+      input,
+      output,
+      reasoning,
+      cacheRead,
+      cacheWrite,
+      total,
+      durationSec,
+      tps,
+      model: model || state.latestModel,
+      explicitCostUsd
+    })
+  }
 }

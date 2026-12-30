@@ -90,7 +90,8 @@ const DEFAULT_AGENT_FALLBACK_MODEL: Record<AgentKind, string> = {
   claude: 'claude-sonnet-4-6',
   codex: 'gpt-6.1-sol',
   antigravity: 'gemini-3-pro',
-  gemini: 'gemini-2.5-pro'
+  gemini: 'gemini-2.5-pro',
+  pi: 'claude-sonnet-4-6'
 }
 
 const BEDROCK_PROVIDER_RE = /^(?:(?:us|eu|apac|global|jp|au)\.)?(anthropic|openai|google|deepseek)\./
@@ -151,6 +152,8 @@ export function providerLabelForAgent(agent: AgentKind, model?: string | null): 
     case 'antigravity':
     case 'gemini':
       return 'Google'
+    case 'pi':
+      return 'Pi'
   }
 }
 

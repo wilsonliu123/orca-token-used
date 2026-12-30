@@ -132,6 +132,7 @@ export function inferAgentFromTerminalTitle(rawTitle: unknown): AgentKind | null
   }
   if (t === 'codex' || t.startsWith('codex ')) return 'codex'
   if (t === 'gemini' || t.startsWith('gemini ')) return 'gemini'
+  if (t === 'pi' || t.startsWith('pi ')) return 'pi'
   return null
 }
 
