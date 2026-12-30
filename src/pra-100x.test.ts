@@ -1603,4 +1603,277 @@ describe('PR-A R2 Review Fixes: SQLite handle reuse, inode swap, livePoll non-st
       fs.rmSync(tmpRoot, { recursive: true, force: true })
     }
   })
+
+  test('PR-A + PR-B integration: SQLite WAL DiskIndexCache persists/purges Pi on enablePi:false, view slices keep dynamic quotas, and render signature tracks Pi + monthly quotas', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tp-pra-prb-int-'))
+    const homeDir = path.join(tmpRoot, 'home')
+    const orcaDir = path.join(tmpRoot, 'orca')
+    const cacheDir = path.join(tmpRoot, 'cache')
+    const wsPath = path.join(tmpRoot, 'ws-pi')
+    fs.mkdirSync(wsPath, { recursive: true })
+    const now = Date.now()
+    const origHome = process.env.TOKEN_PULSE_HOME_DIR
+    const origOrca = process.env.TOKEN_PULSE_ORCA_DATA_DIR
+    const origCache = process.env.TOKEN_PULSE_CACHE_DIR
+    const origNeedsSync = PricingEngine.prototype.needsSync
+    PricingEngine.prototype.needsSync = () => false
+    try {
+      process.env.TOKEN_PULSE_HOME_DIR = homeDir
+      process.env.TOKEN_PULSE_ORCA_DATA_DIR = orcaDir
+      process.env.TOKEN_PULSE_CACHE_DIR = cacheDir
+
+      // Write a Pi v3 JSONL session
+      const piFile = path.join(homeDir, '.pi', 'agent', 'sessions', '--ws-pi--', '2026-12-30T01-00-00-000Z_pi-sess-1.jsonl')
+      fs.mkdirSync(path.dirname(piFile), { recursive: true })
+      fs.writeFileSync(
+        piFile,
+        [
+          JSON.stringify({ type: 'session', version: 3, id: 'pi-sess-1', timestamp: new Date(now - 20_000).toISOString(), cwd: wsPath }),
+          JSON.stringify({
+            type: 'message',
+            id: 'pi-m1',
+            timestamp: new Date(now - 10_000).toISOString(),
+            message: {
+              role: 'assistant',
+              provider: 'anthropic',
+              model: 'claude-sonnet-4-6',
+              usage: { input: 2000, output: 800, cacheRead: 100, cacheWrite: 0, totalTokens: 2900, cost: { total: 0.018 } }
+            }
+          })
+        ].join('\n') + '\n',
+        'utf8'
+      )
+
+      // 1. Direct DiskIndexCache round-trip for 'pi'
+      const scanner1 = new TranscriptScanner({ homeDir, orcaAppDirs: [orcaDir] })
+      scanner1.scan({ now })
+      assert.ok(scanner1.getSessions().some((s) => s.agent === 'pi' && s.sessionId === 'pi-sess-1'))
+      const dc1 = new DiskIndexCache({ cacheDir })
+      dc1.load(now - 65 * 86_400_000)
+      assert.equal(dc1.getEngine(), 'sqlite')
+      scanner1.markAllDiskEntriesDirty()
+      assert.equal(scanner1.flushToDiskCache(dc1, now), true)
+      dc1.close()
+
+      const dc2 = new DiskIndexCache({ cacheDir })
+      const loaded = dc2.load(now - 65 * 86_400_000)
+      assert.ok(
+        loaded.transcripts.some((t) => t.agent === 'pi' && t.filePath.endsWith('pi-sess-1.jsonl')),
+        'SQLite WAL DiskIndexCache must persist and reload Pi transcript entries'
+      )
+      dc2.close()
+
+      // 2. Worker settings enablePi: false must purge 'pi' from SQLite WAL on disk
+      workerModule.setWorktreePsRunnerForTests(async () => ({ ok: true, result: { worktrees: [] } }))
+      workerModule.setTabTitleRunnerForTests(async () => ({ ok: true, result: { visualLayouts: [] } }))
+      workerModule.setQuotaEngineOptionsForTests({
+        execCli: async () =>
+          JSON.stringify({
+            providers: [
+              {
+                provider: 'grok',
+                label: 'Grok',
+                status: 'ok',
+                plan: 'SuperGrok',
+                monthly: { usedPercent: 42, resetsAt: now + 86_400_000 }
+              }
+            ]
+          }),
+        warmupRetryDelaysMs: []
+      })
+      const host = mockHost({
+        settings: { pricingSyncHours: 24, livePollSeconds: 10, enablePi: true },
+        storage: {
+          'pricingCatalog.v1': {
+            version: 1,
+            syncedAt: now,
+            rates: { 'claude-sonnet-4-6': { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } }
+          }
+        },
+        results: {
+          'workspace.list': () => ({
+            workspaces: [
+              { id: 'ws-pi', kind: 'worktree' as const, name: 'ws-pi', project: 'demo', branch: 'main', path: wsPath, hostId: 'local' }
+            ],
+            truncated: false
+          }),
+          'workspace.readContext': () => ({
+            workspaceId: 'ws-pi',
+            branch: 'main',
+            displayName: 'ws-pi',
+            terminals: []
+          }),
+          'agents.list': () => ({ agents: [] }),
+          'terminal.list': () => ({ terminals: [] })
+        }
+      })
+      const worker = await mountWorker(workerModule, { host })
+      try {
+        const snapLive = (await worker.request('dashboard.get', {
+          forceScan: true,
+          tab: 'live',
+          scope: 'all',
+          sourceFilter: 'all',
+          sessionsScope: 'worktree'
+        })) as DashboardSnapshot
+        assert.ok(snapLive.quotas, 'live view slice must include quotas snapshot')
+
+        // Switch to quotas view slice and verify monthly/dynamic quota + signature sensitivity
+        const snapQuotas = (await worker.request('dashboard.get', {
+          forceScan: false,
+          tab: 'quotas',
+          scope: 'all',
+          sourceFilter: 'all',
+          sessionsScope: 'worktree'
+        })) as DashboardSnapshot
+        assert.ok(snapQuotas.quotas, 'quotas view slice must include full quotas snapshot')
+
+        // 3. computePanelRenderSignature reacts to b.byAgent.pi and p.monthly?.usedPercent
+        const daySnap = (await worker.request('dashboard.get', {
+          forceScan: false,
+          tab: 'day',
+          scope: 'all',
+          sourceFilter: 'all',
+          sessionsScope: 'worktree'
+        })) as DashboardSnapshot
+        const snapWithPi = structuredClone(daySnap)
+        snapWithPi.periods.all.day.buckets = [
+          {
+            key: 'b0',
+            label: '00:00',
+            startMs: now - 3600_000,
+            endMs: now,
+            totalTokens: 100,
+            costUsd: 0.01,
+            byAgent: { claude: 0, codex: 0, antigravity: 0, gemini: 0, pi: 100 }
+          }
+        ]
+        const snapWithPi2 = structuredClone(snapWithPi)
+        snapWithPi2.periods.all.day.buckets[0].byAgent.pi = 250
+        const baseInput: PanelRenderSignatureInput = {
+          snap: snapWithPi,
+          tab: 'day',
+          scope: 'all',
+          sourceFilter: 'all',
+          sessionsScope: 'worktree',
+          sessionsSort: 'newest',
+          statsBreakdown: 'agent',
+          locale: 'en',
+          theme: 'orca',
+          isRefreshing: false,
+          isRefreshingQuotas: false,
+          quotasError: null,
+          quotasRevision: 0,
+          selectedLiveAgentKey: null,
+          liveBotFilter: { kind: 'all' },
+          collapsedGroups: {},
+          themeMenuOpen: false
+        }
+        assert.notEqual(
+          computePanelRenderSignature({ ...baseInput, snap: snapWithPi }),
+          computePanelRenderSignature({ ...baseInput, snap: snapWithPi2 }),
+          'computePanelRenderSignature must detect byAgent.pi bucket changes'
+        )
+        const qSnap1 = structuredClone(snapQuotas)
+        qSnap1.quotas = {
+          ...(qSnap1.quotas ?? { fetchedAt: now, source: 'live', providers: [] }),
+          providers: [
+            {
+              provider: 'grok',
+              label: 'Grok',
+              status: 'ok',
+              source: 'orca',
+              accountEmail: null,
+              plan: 'SuperGrok',
+              session: null,
+              weekly: null,
+              monthly: { usedPercent: 20, resetsAt: now + 86_400_000, resetDescription: null },
+              resetCredits: null,
+              pools: [],
+              accounts: [],
+              local: {
+                window5h: { totalTokens: 0, input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0, turnCount: 0, rateLimitHits: null },
+                window7d: { totalTokens: 0, input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, costUsd: 0, turnCount: 0, rateLimitHits: null },
+                cacheHitRate7d: null
+              },
+              error: null
+            }
+          ]
+        }
+        const qSnap2 = structuredClone(qSnap1)
+        qSnap2.quotas!.providers[0].monthly!.usedPercent = 55
+        assert.notEqual(
+          computePanelRenderSignature({ ...baseInput, tab: 'quotas', snap: qSnap1 }),
+          computePanelRenderSignature({ ...baseInput, tab: 'quotas', snap: qSnap2 }),
+          'computePanelRenderSignature must detect monthly quota percent changes'
+        )
+      } finally {
+        await worker.deactivate()
+      }
+
+      // 4. Mounting worker with enablePi: false immediately purges Pi rows from SQLite WAL DiskIndexCache
+      const hostDisabled = mockHost({
+        settings: { pricingSyncHours: 24, livePollSeconds: 10, enablePi: false },
+        storage: {
+          'pricingCatalog.v1': {
+            version: 1,
+            syncedAt: now,
+            rates: { 'claude-sonnet-4-6': { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 } }
+          }
+        },
+        results: {
+          'workspace.list': () => ({
+            workspaces: [
+              { id: 'ws-pi', kind: 'worktree' as const, name: 'ws-pi', project: 'demo', branch: 'main', path: wsPath, hostId: 'local' }
+            ],
+            truncated: false
+          }),
+          'workspace.readContext': () => ({
+            workspaceId: 'ws-pi',
+            branch: 'main',
+            displayName: 'ws-pi',
+            terminals: []
+          }),
+          'agents.list': () => ({ agents: [] }),
+          'terminal.list': () => ({ terminals: [] })
+        }
+      })
+      const workerDisabled = await mountWorker(workerModule, { host: hostDisabled })
+      try {
+        const snapDisabled = (await workerDisabled.request('dashboard.get', {
+          forceScan: true,
+          tab: 'day',
+          scope: 'all',
+          sourceFilter: 'all',
+          sessionsScope: 'worktree'
+        })) as DashboardSnapshot
+        assert.ok(snapDisabled.disabledAgents?.includes('pi'))
+      } finally {
+        await workerDisabled.deactivate()
+      }
+      const dcVerify = new DiskIndexCache({ cacheDir })
+      try {
+        const afterPurge = dcVerify.load(now - 65 * 86_400_000)
+        assert.equal(
+          afterPurge.transcripts.some((t) => t.agent === 'pi'),
+          false,
+          'Disabling enablePi must immediately purge Pi rows from SQLite WAL DiskIndexCache'
+        )
+      } finally {
+        dcVerify.close()
+      }
+    } finally {
+      PricingEngine.prototype.needsSync = origNeedsSync
+      workerModule.setWorktreePsRunnerForTests(null)
+      workerModule.setTabTitleRunnerForTests(null)
+      workerModule.setQuotaEngineOptionsForTests(null)
+      if (origHome === undefined) delete process.env.TOKEN_PULSE_HOME_DIR
+      else process.env.TOKEN_PULSE_HOME_DIR = origHome
+      if (origOrca === undefined) delete process.env.TOKEN_PULSE_ORCA_DATA_DIR
+      else process.env.TOKEN_PULSE_ORCA_DATA_DIR = origOrca
+      if (origCache === undefined) delete process.env.TOKEN_PULSE_CACHE_DIR
+      else process.env.TOKEN_PULSE_CACHE_DIR = origCache
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
 })
