@@ -333,6 +333,7 @@ export class PricingEngine {
   private rates: Record<string, ModelRatePerMillion> = { ...BUILTIN_MODEL_RATES }
   private sortedKnownIds: string[] = []
   private resolvedRateCache = new Map<string, ModelRatePerMillion | null>()
+  private rateVersion = 1
   private source: PricingStatus['source'] = 'builtin'
   private syncedAt: number | null = null
   private lastError: string | null = null
@@ -345,7 +346,12 @@ export class PricingEngine {
     this.rebuildRateIndex()
   }
 
+  getRateVersion(): number {
+    return this.rateVersion
+  }
+
   private rebuildRateIndex(): void {
+    this.rateVersion++
     this.sortedKnownIds = Object.keys(this.rates).sort((a, b) => b.length - a.length)
     this.resolvedRateCache.clear()
   }

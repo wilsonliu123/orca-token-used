@@ -514,6 +514,8 @@ describe('P0-2 & P2: Worker instant snapshot, non-blocking refresh & tail I/O', 
     })
 
     let statusBarDelayMs = 0
+    const origNeedsSync = PricingEngine.prototype.needsSync
+    PricingEngine.prototype.needsSync = () => false
     try {
       process.env.TOKEN_PULSE_HOME_DIR = tmpHome
       process.env.TOKEN_PULSE_ORCA_DATA_DIR = path.join(tmpHome, 'orca-app')
@@ -625,6 +627,7 @@ describe('P0-2 & P2: Worker instant snapshot, non-blocking refresh & tail I/O', 
         await worker.deactivate()
       }
     } finally {
+      PricingEngine.prototype.needsSync = origNeedsSync
       TranscriptScanner.prototype.scanAsync = origScanAsync
       workerModule.setWorktreePsRunnerForTests(null)
       workerModule.setQuotaEngineOptionsForTests(null)
@@ -913,10 +916,13 @@ describe('P0-2 & P2: Frontend bootstrap forceScan: false, manual forceScan: true
     }, generatedAt)
   }
 
-  test('computePanelRenderSignature stays identical for cloned same-generatedAt snapshots and changes on EVERY UI state mutation', () => {
+  test('computePanelRenderSignature stays identical for cloned snapshots even with newer generatedAt and changes on EVERY data or UI state mutation', () => {
     const snap1 = makeSampleSnapshot(1_800_000_001_000)
     const snap1Clone = JSON.parse(JSON.stringify(snap1)) as DashboardSnapshot
-    const snap2 = makeSampleSnapshot(1_800_000_002_000)
+    const snap2SameDataNewTs = makeSampleSnapshot(1_800_000_002_000)
+    const snap3ChangedData = JSON.parse(JSON.stringify(snap1)) as DashboardSnapshot
+    snap3ChangedData.live.tokens.total = 4200
+    snap3ChangedData.live.tps.liveTps = 18.5
 
     const base: PanelRenderSignatureInput = {
       snap: snap1,
@@ -948,9 +954,14 @@ describe('P0-2 & P2: Frontend bootstrap forceScan: false, manual forceScan: true
       baseSig,
       'Cloned identical snapshot must yield exact same render signature'
     )
+    assert.equal(
+      computePanelRenderSignature({ ...base, snap: snap2SameDataNewTs }),
+      baseSig,
+      'Newer generatedAt with identical snapshot data must yield exact same render signature (zero idle DOM rebuild)'
+    )
 
     const mutations: Array<[string, Partial<PanelRenderSignatureInput>]> = [
-      ['newer generatedAt', { snap: snap2 }],
+      ['changed live telemetry data', { snap: snap3ChangedData }],
       ['tab', { tab: 'day' }],
       ['scope', { scope: 'worktree' }],
       ['locale', { locale: 'zh-TW' }],
