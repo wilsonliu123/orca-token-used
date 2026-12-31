@@ -1585,7 +1585,7 @@ function drawChamferedKerbStrip(
   w: number,
   h: number,
   primary: string,
-  secondary: string,
+  _secondary: string,
   isAAA: boolean,
   isTerm: boolean,
   isLight = false
@@ -1602,28 +1602,16 @@ function drawChamferedKerbStrip(
     }
     return
   }
-  const segW = 11
+  // Low-noise 1.5px monochrome tick edge line (replaces loud red/white beveled curbs)
+  const tickPrimary = isLight ? 'rgba(15, 23, 42, 0.16)' : 'rgba(255, 255, 255, 0.15)'
+  const tickSecondary = isLight ? 'rgba(15, 23, 42, 0.03)' : 'rgba(255, 255, 255, 0.03)'
+  const segW = 10
   let idx = 0
-  for (let x = -4; x < w + segW; x += segW) {
-    ctx.fillStyle = idx % 2 === 0 ? primary : secondary
-    ctx.beginPath()
-    ctx.moveTo(x + 2, y)
-    ctx.lineTo(x + segW + 2, y)
-    ctx.lineTo(x + segW, y + h)
-    ctx.lineTo(x, y + h)
-    ctx.closePath()
-    ctx.fill()
-    if (isLight && idx % 2 !== 0) {
-      ctx.strokeStyle = 'rgba(15, 23, 42, 0.24)'
-      ctx.lineWidth = 0.6
-      ctx.stroke()
-    }
+  for (let x = 0; x < w; x += segW) {
+    ctx.fillStyle = idx % 2 === 0 ? tickPrimary : tickSecondary
+    ctx.fillRect(x, y, Math.min(segW, w - x), h)
     idx++
   }
-  ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.55)' : 'rgba(255, 255, 255, 0.28)'
-  ctx.fillRect(0, y, w, 0.75)
-  ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.32)' : 'rgba(0, 0, 0, 0.42)'
-  ctx.fillRect(0, y + h - 0.75, w, 0.75)
 }
 
 export function paintTrackAsphalt3D(
@@ -1732,8 +1720,8 @@ export function paintTrackAsphalt3D(
     ctx.fillRect(gx, gy, 1, 1)
   }
 
-  // 3D beveled red/white F1 chamfered curbs along top and bottom borders
-  const kerbH = h >= 44 ? 2.5 : 2
+  // Low-noise 1.5px monochrome tick edges along top and bottom track borders
+  const kerbH = 1.5
   drawChamferedKerbStrip(ctx, 0, w, kerbH, palette.kerbPrimary, palette.kerbSecondary, false, false, palette.isLight)
   drawChamferedKerbStrip(
     ctx,

@@ -34,7 +34,6 @@ import {
   type PanelRenderSignatureInput
 } from './panel/app'
 import {
-  createCockpitGaugeController,
   resolveLiveQuotaGaugeSource
 } from './panel/cockpit-gauges'
 import { PricingEngine } from './pricing'
@@ -899,7 +898,7 @@ describe('PR-A Aggregator incremental rollup parity, IPC tab slicing, readTabTit
 })
 
 describe('PR-A Panel optimizations: Canvas preservation & Zero-CLS historyHydrating micro-states', () => {
-  test('patchMainBodyPreservingCanvases preserves live cockpit, race asphalt, and 3D F1 car canvas instances across innerHTML updates', () => {
+  test('patchMainBodyPreservingCanvases preserves race asphalt and 3D F1 car canvas instances across innerHTML updates', () => {
     const makeCanvas = (attrs: Record<string, string>, agentKey?: string) => {
       const map = new Map(Object.entries(attrs))
       const node: any = {
@@ -918,19 +917,16 @@ describe('PR-A Panel optimizations: Canvas preservation & Zero-CLS historyHydrat
       return node
     }
 
-    const oldCockpit = makeCanvas({ 'data-tp-cockpit-canvas': 'live', 'aria-label': 'old' })
     const oldAsphalt = makeCanvas({ 'data-tp-race-asphalt': '1', 'data-tp-lane-count': '2', 'data-tp-stage-height': '120' })
     const oldCar = makeCanvas({ 'data-tp-race-car-canvas': '1', 'data-tp-car-role': 'main', 'data-tp-car-slot': '1', 'data-tp-car-state': 'working' }, 'claude:s1')
 
-    const freshCockpit = makeCanvas({ 'data-tp-cockpit-canvas': 'live', 'aria-label': 'new' })
     const freshAsphalt = makeCanvas({ 'data-tp-race-asphalt': '1', 'data-tp-lane-count': '3', 'data-tp-stage-height': '180' })
     const freshCar = makeCanvas({ 'data-tp-race-car-canvas': '1', 'data-tp-car-role': 'main', 'data-tp-car-slot': '1', 'data-tp-car-state': 'waiting' }, 'claude:s1')
 
     let patched = false
     const mockMain: any = {
       set innerHTML(_v: string) { patched = true },
-      querySelector(sel: string) {
-        if (sel === 'canvas[data-tp-cockpit-canvas="live"]') return patched ? freshCockpit : oldCockpit
+      querySelector() {
         return null
       },
       querySelectorAll(sel: string) {
@@ -941,7 +937,6 @@ describe('PR-A Panel optimizations: Canvas preservation & Zero-CLS historyHydrat
     }
 
     patchMainBodyPreservingCanvases(mockMain, '<div class="next"></div>')
-    assert.equal(freshCockpit.replacedBy, oldCockpit, 'Live cockpit canvas instance must be preserved')
     assert.equal(freshAsphalt.replacedBy, oldAsphalt, 'Race asphalt canvas instance must be preserved')
     assert.equal(oldAsphalt.getAttribute('data-tp-lane-count'), '3', 'Preserved asphalt canvas must sync updated lane count')
     assert.equal(freshCar.replacedBy, oldCar, '3D F1 car canvas instance must be preserved')
@@ -1754,83 +1749,16 @@ describe('PR-A R2 Review Fixes: SQLite handle reuse, inode swap, livePoll non-st
         const resolvedLive = resolveLiveQuotaGaugeSource(monthlyAlertSnap, 'grok')
         assert.equal(resolvedLive.provider, 'grok')
         assert.equal(resolvedLive.q7Title, '30d', 'Live cockpit resolved source must carry q7Title="30d" for monthly-only provider')
-        const drawnTexts: string[] = []
-        const stubGrad = { addColorStop() {} }
-        const stubCtx = {
-          save() {},
-          restore() {},
-          scale() {},
-          clearRect() {},
-          fillRect() {},
-          strokeRect() {},
-          beginPath() {},
-          closePath() {},
-          moveTo() {},
-          lineTo() {},
-          arc() {},
-          ellipse() {},
-          roundRect() {},
-          clip() {},
-          fill() {},
-          stroke() {},
-          translate() {},
-          rotate() {},
-          setLineDash() {},
-          createLinearGradient: () => stubGrad,
-          createRadialGradient: () => stubGrad,
-          createConicGradient: () => stubGrad,
-          createPattern: () => null,
-          measureText: (t: string) => ({ width: t.length * 6 }),
-          strokeText() {},
-          rect() {},
-          quadraticCurveTo() {},
-          bezierCurveTo() {},
-          fillText: (t: string) => {
-            drawnTexts.push(String(t))
-          }
-        }
-        const stubCanvas = {
-          width: 420,
-          height: 150,
-          clientWidth: 420,
-          clientHeight: 150,
-          getBoundingClientRect: () => ({ width: 420, height: 150 }),
-          getContext: () => stubCtx
-        } as unknown as HTMLCanvasElement
-        const ctrl = createCockpitGaugeController({
-          canvas: stubCanvas,
-          mode: 'live',
-          prefersReducedMotion: true,
-          liveData: {
-            q5Mode: resolvedLive.window5h.mode,
-            q7Mode: resolvedLive.window7d.mode,
-            q5LocalText: 'LOC',
-            q7LocalText: 'LOC',
-            q5SubText: '',
-            q7SubText: '1d',
-            q7Title: resolvedLive.q7Title,
-            alertPercent: 85,
-            liveCostText: '$0.00',
-            todayCostText: '$0.00',
-            avgTpsText: '0.0/s',
-            peakTpsText: '0.0/s',
-            activeTokensText: '0',
-            activeAgentsText: '0 RUN',
-            cacheHitText: '—',
-            avgLabel: 'AVG',
-            peakLabel: 'PEAK',
-            liveCostLabel: 'LIVE',
-            todayLabel: 'TODAY',
-            tokensLabel: 'TOK',
-            cacheLabel: 'CACHE',
-            sparkline: []
-          }
+        const liveHudHtml = renderDashboardShellHtml({
+          snap: monthlyAlertSnap,
+          tab: 'live',
+          scope: 'all',
+          locale: 'en',
+          cockpitPinnedSourceId: 'grok',
+          nowMs: now
         })
-        ctrl.setTargets({ tps: 0, q5: 0, q7: 90 })
-        ctrl.renderNow()
-        ctrl.dispose()
-        assert.ok(drawnTexts.includes('30d'), `Live cockpit must draw "30d" sub-label for monthly-only provider, got ${JSON.stringify(drawnTexts)}`)
-        assert.equal(drawnTexts.includes('7d'), false, 'Live cockpit must not mislabel monthly-only provider as "7d"')
+        assert.ok(liveHudHtml.includes('data-tp-meter-window="30d"'), 'Live HUD must render "30d" meter for monthly-only provider')
+        assert.equal(liveHudHtml.includes('data-tp-meter-window="7d"'), false, 'Live HUD must not mislabel monthly-only provider as "7d"')
 
         // 2c. Disabling all core quota providers must clear cached dynamic provider state & toStorableCache()
         const qe = new QuotaEngine({

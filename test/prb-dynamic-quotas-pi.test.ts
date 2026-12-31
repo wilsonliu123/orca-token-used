@@ -811,7 +811,7 @@ describe('PR-B Block 1 | 14-provider dynamic quotas consumption, zero-fake-zero,
       )
     }
 
-    // Specific Grok weekly-only assertions: must show 5h · N/A + Weekly-only, never 5h-LOC
+    // Specific Grok weekly-only assertions: must render single 7d bar + Weekly-only hint, NO 5h bar, NO 5h·LOC
     const grokSnap = quotasSnap.providers.find((p) => (p.provider as string) === 'grok')!
     const grokReadings = buildProviderWindowReadings(grokSnap, null, 85)
     assert.notEqual(
@@ -823,21 +823,21 @@ describe('PR-B Block 1 | 14-provider dynamic quotas consumption, zero-fake-zero,
 
     const grokCard = cardsById.get('grok')!
     assert.equal(
-      grokCard.html.includes('data-tp-quota-5h-mode="local"'),
-      false,
-      'Grok canvas must not carry data-tp-quota-5h-mode="local"'
+      (grokCard.html.match(/role="progressbar"/g) ?? []).length,
+      1,
+      'Grok weekly-only card must render exactly 1 progressbar (7d only, no empty 5h bar)'
     )
     assert.equal(
-      /5h[\s·-]*LOC/i.test(grokCard.html),
+      /5h[\s·-]*LOC|5h local est\./i.test(grokCard.html),
       false,
-      'Grok weekly-only card must never mislabel 5h as 5h-LOC / 5h·LOC'
+      'Grok weekly-only card must never mislabel 5h as 5h-LOC / 5h local est.'
     )
-    assert.match(grokCard.html, /Weekly-only/i, 'Grok weekly-only card must show Weekly-only')
-    assert.match(
-      grokCard.html,
-      /5h[\s\S]{0,120}N\/A/i,
-      'Grok weekly-only card must present 5h · N/A'
+    assert.equal(
+      grokCard.html.includes('data-tp-meter-window="5h"'),
+      false,
+      'Grok weekly-only card must not render an empty 5h window bar'
     )
+    assert.match(grokCard.html, /Official:\s*weekly only/i, 'Grok weekly-only card must show Official: weekly only')
 
     // Contrast: Codex still keeps local tracking strip and 5h-LOC fallback
     const codexSnap = quotasSnap.providers.find((p) => p.provider === 'codex')!

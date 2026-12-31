@@ -1523,7 +1523,7 @@ describe('Cockpit Gauges A: Multi-Provider / Pool Source Resolution & Graceful D
     assert.ok(res.window7d.localCostUsd > 0, 'Local 7d fallback must carry real local USD spend')
   })
 
-  test('A7: Enforces 0..100 clamping, clockwise angle monotonicity, and exact severity thresholds (84 ok / 85 warn / 94 warn / 95 crit; local never alarms)', async () => {
+  test('A7: Enforces 0..100 clamping, compact rate monotonicity, and exact severity thresholds (84 ok / 85 warn / 94 warn / 95 crit; local never alarms)', async () => {
     const mod = await loadCockpitGauges()
 
     // Severity boundary matrix
@@ -1537,18 +1537,10 @@ describe('Cockpit Gauges A: Multi-Provider / Pool Source Resolution & Graceful D
     assert.equal(mod.classifyCockpitGaugeSeverity(95, 'local', 85), 'ok')
     assert.equal(mod.classifyCockpitGaugeSeverity(100, 'local', 85), 'ok')
 
-    // Clockwise monotonic needle sweep & strict 0..100 clamping
-    const aNeg = mod.computeCockpitNeedleAngleDeg(-18)
-    const a0 = mod.computeCockpitNeedleAngleDeg(0)
-    const a23 = mod.computeCockpitNeedleAngleDeg(23)
-    const a61 = mod.computeCockpitNeedleAngleDeg(61)
-    const a85 = mod.computeCockpitNeedleAngleDeg(85)
-    const a100 = mod.computeCockpitNeedleAngleDeg(100)
-    const aOver = mod.computeCockpitNeedleAngleDeg(147)
-
-    assert.equal(aNeg, a0, 'Negative percent must clamp to 0% start angle')
-    assert.equal(aOver, a100, 'Over-100% must clamp to 100% end angle')
-    assert.ok(a0 < a23 && a23 < a61 && a61 < a85 && a85 < a100, 'Needle angle must strictly increase clockwise')
+    // Local log-norm monotonicity & bounds
+    assert.equal(mod.computeLocalUsageNorm(0), 0)
+    assert.ok(mod.computeLocalUsageNorm(50_000) < mod.computeLocalUsageNorm(500_000))
+    assert.ok(mod.computeLocalUsageNorm(500_000) < mod.computeLocalUsageNorm(5_000_000))
 
     // Snapshot clamping check
     const clampedSnap = makeSnapshot({
@@ -1575,246 +1567,74 @@ describe('Cockpit Gauges A: Multi-Provider / Pool Source Resolution & Graceful D
 })
 
 // ============================================================================
-// Suite B: Second-Order Spring Physics & 0-rAF Idle Gate
+// Suite B: Pure DOM 0-rAF Idle Guarantee & Zero Gauge Observer Leak
 // ============================================================================
 
-describe('Cockpit Gauges B: Second-Order Spring Physics & 0-rAF Idle Gate', () => {
-  test('B1: stepGaugeSpring converges cleanly on ramp-up, ramp-down, and micro-nudge within exact settle threshold', async () => {
-    const mod = await loadCockpitGauges()
-    const cases: Array<{ label: string; start: number; target: number }> = [
-      { label: 'ramp-up 12->87', start: 12, target: 87 },
-      { label: 'ramp-down 91->18', start: 91, target: 18 },
-      { label: 'small-nudge 64->67.5', start: 64, target: 67.5 }
-    ]
-
-    for (const tc of cases) {
-      let cur = tc.start
-      let vel = 0
-      let settled = false
-      let steps = 0
-
-      for (let i = 0; i < 360; i++) {
-        const next = mod.stepGaugeSpring(cur, vel, tc.target, 1 / 60)
-        assert.ok(Number.isFinite(next.value), `${tc.label}: step ${i} value must be finite`)
-        assert.ok(Number.isFinite(next.velocity), `${tc.label}: step ${i} velocity must be finite`)
-        cur = next.value
-        vel = next.velocity
-        steps = i + 1
-        if (next.settled) {
-          settled = true
-          break
-        }
-      }
-
-      assert.equal(settled, true, `${tc.label}: must reach settled === true`)
-      assert.ok(steps > 1, `${tc.label}: must animate over multiple frames rather than single-step teleport`)
-      assert.equal(cur, tc.target, `${tc.label}: settled value must snap cleanly to exact target`)
-      assert.equal(vel, 0, `${tc.label}: settled velocity must zero out`)
+describe('Cockpit Gauges B: Pure DOM 0-rAF Idle Gate & Zero Gauge ResizeObserver Overhead', () => {
+  test('B1: Mounted Live & Quotas views render flat precision DOM meters with 0 requestAnimationFrame calls and 0 gauge ResizeObservers', async () => {
+    let observedCount = 0
+    const OrigRO = (globalThis as Record<string, unknown>).ResizeObserver
+    ;(globalThis as Record<string, unknown>).ResizeObserver = class {
+      observe() { observedCount++ }
+      unobserve() {}
+      disconnect() {}
     }
-
-    // Exact settle threshold verification: |cur - target| < 0.08 && |vel| < 0.15
-    const inside = mod.stepGaugeSpring(74.95, 0.05, 75, 1 / 60)
-    assert.equal(inside.settled, true)
-    assert.equal(inside.value, 75)
-    assert.equal(inside.velocity, 0)
-
-    // Still moving fast right on target must NOT prematurely settle
-    const fastPass = mod.stepGaugeSpring(74.99, 28.5, 75, 1 / 60)
-    assert.equal(fastPass.settled, false)
-  })
-
-  test('B2: stepGaugeSpring handles dt <= 0, dt = 0, and huge tab-switch dt = 2.5 safely without NaN or explosion', async () => {
-    const mod = await loadCockpitGauges()
-
-    for (const badDt of [0, -0.016, -3.2]) {
-      const r = mod.stepGaugeSpring(37.5, 11.2, 84.0, badDt)
-      assert.ok(Number.isFinite(r.value), `dt=${badDt}: value must stay finite`)
-      assert.ok(Number.isFinite(r.velocity), `dt=${badDt}: velocity must stay finite`)
-      assert.equal(r.value, 37.5, `dt=${badDt}: non-positive dt must not corrupt position`)
-    }
-
-    // Large background-tab jump (2.5s) must be clamped so Euler/spring integration never explodes
-    const jump = mod.stepGaugeSpring(14.0, 0, 92.0, 2.5)
-    assert.ok(Number.isFinite(jump.value))
-    assert.ok(Number.isFinite(jump.velocity))
-    assert.ok(jump.value >= 0 && jump.value <= 130, `dt=2.5 must remain bounded, got ${jump.value}`)
-    assert.ok(Math.abs(jump.velocity) < 5000, `dt=2.5 velocity must not explode, got ${jump.velocity}`)
-  })
-
-  test('B3: createCockpitGaugeController wakes rAF on target change, sleeps at 0-rAF once settled, and ignores duplicate targets', async () => {
-    const mod = await loadCockpitGauges()
     const h = createCockpitRuntimeHarness({
       initialTab: 'live',
       initialTheme: 'orca',
       initialSnapshot: makeSnapshot()
     })
     try {
-      const canvas = createMockNode('canvas') as unknown as HTMLCanvasElement
-      const ctrl = mod.createCockpitGaugeController({
-        canvas,
-        mode: 'live',
-        theme: 'orca',
-        isLight: false,
-        prefersReducedMotion: false
-      })
+      initBrowserPanel()
+      await Promise.resolve()
+      await Promise.resolve()
+      assert.equal(h.rafCallCount(), 0, 'Flat Live HUD must make 0 requestAnimationFrame calls')
+      assert.equal(observedCount, 0, 'Flat Live HUD must register 0 ResizeObservers')
 
-      ctrl.setTargets({ tps: 114.6, q5: 67, q7: 43 })
-      assert.equal(ctrl.isAnimating(), true, 'Changing targets must wake rAF loop')
-      assert.ok(h.rafCallCount() >= 1)
-
-      const frames = h.drainRafFrames(320, 16.6667)
-      assert.ok(frames > 1 && frames < 320, `Spring must settle in bounded frames (got ${frames})`)
-      assert.equal(ctrl.isAnimating(), false, 'Settled controller must enter 0-rAF idle sleep')
-      assert.equal(h.rafQueue.length, 0, 'Zero pending rAF callbacks allowed after settling')
-      assert.deepEqual(ctrl.getCurrentValues(), { tps: 114.6, q5: 67, q7: 43 })
-
-      const rafCountAtSleep = h.rafCallCount()
-      // Repeating identical targets must NOT restart rAF
-      ctrl.setTargets({ tps: 114.6, q5: 67, q7: 43 })
-      assert.equal(ctrl.isAnimating(), false)
-      assert.equal(h.rafCallCount(), rafCountAtSleep, 'Unchanged targets must preserve 0-rAF sleep')
-      assert.equal(h.rafQueue.length, 0)
-
-      ctrl.dispose()
+      // Repeated 2s push stays strictly 0-rAF
+      const snap2 = makeSnapshot({ generatedAt: Date.UTC(2026, 11, 28, 14, 22, 12) })
+      snap2.live.tps.liveTps = 132.4
+      h.emitDashboardUpdated(snap2)
+      assert.equal(h.rafCallCount(), 0, 'Live HUD updates must stay 0-rAF')
+      assert.equal(observedCount, 0, 'Live HUD updates must not create ResizeObservers')
     } finally {
+      ;(globalThis as Record<string, unknown>).ResizeObserver = OrigRO
       h.cleanup()
     }
   })
 
-  test('B4: prefersReducedMotion, theme="aaa", and document.hidden each force instant single-frame snap with 0 rAF calls', async () => {
-    const mod = await loadCockpitGauges()
-
-    const snapScenarios: Array<{
-      label: string
-      theme: PanelTheme
-      reduced: boolean
-      hidden: boolean
-      targets: CockpitGaugeTargets
-    }> = [
-      { label: 'prefersReducedMotion=true', theme: 'orca', reduced: true, hidden: false, targets: { tps: 148.2, q5: 89, q7: 71 } },
-      { label: 'theme=aaa', theme: 'aaa', reduced: false, hidden: false, targets: { tps: 93.7, q5: 56, q7: 96 } },
-      { label: 'document.hidden=true', theme: 'glass-dark', reduced: false, hidden: true, targets: { tps: 172.5, q5: 81, q7: 64 } }
+  test('B2: prefersReducedMotion, theme="aaa", and document.hidden keep 0 rAF calls on Live and Quotas updates', async () => {
+    const snapScenarios: Array<{ label: string; theme: PanelTheme; reduced: boolean; hidden: boolean }> = [
+      { label: 'prefersReducedMotion=true', theme: 'orca', reduced: true, hidden: false },
+      { label: 'theme=aaa', theme: 'aaa', reduced: false, hidden: false },
+      { label: 'document.hidden=true', theme: 'glass-dark', reduced: false, hidden: true }
     ]
-
     for (const sc of snapScenarios) {
       const h = createCockpitRuntimeHarness({
-        initialTab: 'live',
+        initialTab: 'quotas',
         initialTheme: sc.theme,
         initialSnapshot: makeSnapshot(),
         prefersReducedMotion: sc.reduced
       })
       try {
         if (sc.hidden) h.setHidden(true)
-        const canvasNode = createMockNode('canvas')
-        const ctrl = mod.createCockpitGaugeController({
-          canvas: canvasNode as unknown as HTMLCanvasElement,
-          mode: 'live',
-          theme: sc.theme,
-          prefersReducedMotion: sc.reduced
-        })
-
-        ctrl.setTargets(sc.targets)
+        initBrowserPanel()
+        await Promise.resolve()
+        await Promise.resolve()
         assert.equal(h.rafCallCount(), 0, `${sc.label}: MUST make 0 requestAnimationFrame calls`)
-        assert.equal(ctrl.isAnimating(), false, `${sc.label}: must not animate`)
-        assert.deepEqual(ctrl.getCurrentValues(), sc.targets, `${sc.label}: must snap immediately to targets`)
-        assert.ok((canvasNode._ctx?.drawCount ?? 0) > 0, `${sc.label}: must synchronously draw snapped frame to canvas`)
-
-        ctrl.dispose()
       } finally {
         h.cleanup()
       }
     }
   })
-
-  test('B5: dispose() cancels in-flight rAF, removes listeners/observers, and ignores subsequent events', async () => {
-    const mod = await loadCockpitGauges()
-    const h = createCockpitRuntimeHarness({
-      initialTab: 'live',
-      initialTheme: 'orca',
-      initialSnapshot: makeSnapshot()
-    })
-
-    let observedCount = 0
-    let disconnectedCount = 0
-    const OrigRO = (globalThis as Record<string, unknown>).ResizeObserver
-    ;(globalThis as Record<string, unknown>).ResizeObserver = class {
-      observe() {
-        observedCount++
-      }
-      unobserve() {}
-      disconnect() {
-        disconnectedCount++
-      }
-    }
-
-    const docAddCountBefore = { n: 0 }
-    const docRemoveCount = { n: 0 }
-    const winAddCount = { n: 0 }
-    const winRemoveCount = { n: 0 }
-    const origDocAdd = (globalThis as { document: { addEventListener: Function } }).document.addEventListener
-    const origDocRem = (globalThis as { document: { removeEventListener: Function } }).document.removeEventListener
-    const origWinAdd = (globalThis as { window: { addEventListener: Function } }).window.addEventListener
-    const origWinRem = (globalThis as { window: { removeEventListener: Function } }).window.removeEventListener
-    ;(globalThis as { document: { addEventListener: Function } }).document.addEventListener = (...args: unknown[]) => {
-      docAddCountBefore.n++
-      return origDocAdd(...args)
-    }
-    ;(globalThis as { document: { removeEventListener: Function } }).document.removeEventListener = (...args: unknown[]) => {
-      docRemoveCount.n++
-      return origDocRem(...args)
-    }
-    ;(globalThis as { window: { addEventListener: Function } }).window.addEventListener = (...args: unknown[]) => {
-      winAddCount.n++
-      return origWinAdd(...args)
-    }
-    ;(globalThis as { window: { removeEventListener: Function } }).window.removeEventListener = (...args: unknown[]) => {
-      winRemoveCount.n++
-      return origWinRem(...args)
-    }
-
-    try {
-      const canvasNode = createMockNode('canvas')
-      const ctrl = mod.createCockpitGaugeController({
-        canvas: canvasNode as unknown as HTMLCanvasElement,
-        mode: 'live',
-        theme: 'orca',
-        prefersReducedMotion: false
-      })
-
-      ctrl.setTargets({ tps: 196.4, q5: 82, q7: 59 })
-      assert.equal(ctrl.isAnimating(), true)
-      assert.ok(h.rafQueue.length >= 1)
-
-      const drawsBeforeDispose = canvasNode._ctx?.drawCount ?? 0
-      const rafBeforeDispose = h.rafCallCount()
-
-      ctrl.dispose()
-      assert.equal(ctrl.isAnimating(), false)
-      assert.ok(h.cancelRafCallCount() >= 1, 'dispose() must cancel active rAF handle')
-      assert.equal(h.rafQueue.length, 0)
-      assert.equal(disconnectedCount, observedCount, 'Every ResizeObserver observed by controller must be disconnected on dispose()')
-      assert.equal(docRemoveCount.n, docAddCountBefore.n, 'Every document listener registered by controller must be removed on dispose()')
-      assert.equal(winRemoveCount.n, winAddCount.n, 'Every window listener registered by controller must be removed on dispose()')
-
-      // Post-dispose mutations & events must be complete no-ops
-      ctrl.setTargets({ tps: 24.5, q5: 19, q7: 12 })
-      h.setHidden(true)
-      h.setHidden(false)
-      assert.equal(h.rafCallCount(), rafBeforeDispose, 'No rAF may be scheduled after dispose()')
-      assert.equal(canvasNode._ctx?.drawCount ?? 0, drawsBeforeDispose, 'No canvas draw may occur after dispose()')
-    } finally {
-      ;(globalThis as Record<string, unknown>).ResizeObserver = OrigRO
-      h.cleanup()
-    }
-  })
 })
 
 // ============================================================================
-// Suite C: Live 3D Triple-Barrel, Quotas 3D Twin-Barrel, 2s In-Place & @container
+// Suite C: Flat Live HUD, Flat Quotas Meters, 2s In-Place Updates & @container
 // ============================================================================
 
-describe('Cockpit Gauges C: Live 3D Cockpit, Quotas 3D Gauges, 2s In-Place Updates & Responsive @container', () => {
-  test('C1: Live view renders cockpit DOM, canvas, token bar, and interactive shoulder provider menu with Escape dismissal', async () => {
+describe('Cockpit Gauges C: Flat Live HUD, Quotas Precision Meters, 2s In-Place Updates & Responsive @container', () => {
+  test('C1: Live view renders flat HUD DOM, linear meters, token bar, and interactive shoulder provider menu with Escape dismissal', async () => {
     const snap = makeSnapshot()
     const html = renderDashboardShellHtml({
       snap,
@@ -1824,9 +1644,10 @@ describe('Cockpit Gauges C: Live 3D Cockpit, Quotas 3D Gauges, 2s In-Place Updat
       theme: 'orca'
     })
     assert.ok(html.includes('data-tp-cockpit="live"'), 'Live view must render [data-tp-cockpit="live"]')
-    assert.ok(html.includes('data-tp-cockpit-canvas="live"'), 'Live view must render <canvas data-tp-cockpit-canvas="live">')
+    assert.equal(html.includes('data-tp-cockpit-canvas="live"'), false, 'Live view must not render legacy 3D canvas')
     assert.ok(html.includes('data-tp-cockpit-provider-btn="1"'), 'Live view must render shoulder provider button')
     assert.ok(html.includes('data-tp-cockpit-token-bar="1"'), 'Live view must render bottom 3-color token bar')
+    assert.ok(html.includes('role="progressbar"'), 'Live view must render precision linear progressbars')
 
     const h = createCockpitRuntimeHarness({
       initialTab: 'live',
@@ -1839,11 +1660,9 @@ describe('Cockpit Gauges C: Live 3D Cockpit, Quotas 3D Gauges, 2s In-Place Updat
       await Promise.resolve()
 
       const cockpit = h.appRoot.querySelector('[data-tp-cockpit="live"]')
-      const canvas = h.appRoot.querySelector('canvas[data-tp-cockpit-canvas="live"]')
       const provBtn = h.appRoot.querySelector('[data-tp-cockpit-provider-btn="1"]')
       const tokenBar = h.appRoot.querySelector('[data-tp-cockpit-token-bar="1"]')
       assert.ok(cockpit, 'Mounted Live DOM must contain [data-tp-cockpit="live"]')
-      assert.ok(canvas, 'Mounted Live DOM must contain <canvas data-tp-cockpit-canvas="live">')
       assert.ok(provBtn, 'Mounted Live DOM must contain [data-tp-cockpit-provider-btn="1"]')
       assert.ok(tokenBar, 'Mounted Live DOM must contain [data-tp-cockpit-token-bar="1"]')
 
@@ -1894,7 +1713,7 @@ describe('Cockpit Gauges C: Live 3D Cockpit, Quotas 3D Gauges, 2s In-Place Updat
     }
   })
 
-  test('C2: Repeated 2s dashboard.updated pushes preserve <canvas data-tp-cockpit-canvas="live"> identity (===), pin lock, and smooth non-zero needle progression', async () => {
+  test('C2: Repeated 2s dashboard.updated pushes preserve pin lock, update Live TPS/meters, and keep open provider menu alive', async () => {
     const t0 = Date.UTC(2026, 11, 28, 14, 22, 10)
     const snap0 = makeSnapshot({
       generatedAt: t0,
@@ -1917,19 +1736,11 @@ describe('Cockpit Gauges C: Live 3D Cockpit, Quotas 3D Gauges, 2s In-Place Updat
       await Promise.resolve()
       await Promise.resolve()
 
-      const liveCanvasBefore = h.appRoot.querySelector('canvas[data-tp-cockpit-canvas="live"]')
-      assert.ok(liveCanvasBefore, 'Initial <canvas data-tp-cockpit-canvas="live"> must exist')
-
       // Pin to claude
       const provBtn = h.appRoot.querySelector('[data-tp-cockpit-provider-btn="1"]')!
       await h.click(provBtn)
       const claudeOpt = h.appRoot.querySelector('[data-tp-cockpit-provider-opt="claude"]')!
       await h.click(claudeOpt)
-
-      // Settle at TPS = 54.0
-      h.drainRafFrames(320, 16.6667)
-      const settledTps0 = Number(liveCanvasBefore.getAttribute('data-tp-tps-value'))
-      assert.ok(Math.abs(settledTps0 - 54.0) < 0.2, `Expected settled TPS near 54.0, got ${settledTps0}`)
 
       // Push 2s update #1: TPS rises to 132.0 while antigravity pool spikes to 96%
       const snap1 = makeSnapshot({
@@ -1947,21 +1758,21 @@ describe('Cockpit Gauges C: Live 3D Cockpit, Quotas 3D Gauges, 2s In-Place Updat
       snap1.quotas!.providers[2].pools[0].session!.usedPercent = 96
 
       h.emitDashboardUpdated(snap1)
-      const liveCanvasAfter1 = h.appRoot.querySelector('canvas[data-tp-cockpit-canvas="live"]')
-      assert.equal(liveCanvasAfter1, liveCanvasBefore, '2s push #1 must preserve exact <canvas> DOM reference (===)')
       assert.equal(
         h.appRoot.querySelector('[data-tp-cockpit="live"]')?.getAttribute('data-tp-cockpit-source'),
         'claude',
         'Manual pin to claude must NOT jump to 96% antigravity competitor'
       )
+      assert.equal(
+        h.appRoot.querySelector('[data-tp-live-tps]')?.getAttribute('data-tp-live-tps'),
+        '132.0',
+        'Live TPS readout must reflect updated 132.0 tok/s'
+      )
 
-      // Step 1 frame: needle must advance smoothly from ~54 upward (NEVER reset to 0!)
-      h.stepRafFrame(16.6667)
-      const midTps1 = Number(liveCanvasBefore.getAttribute('data-tp-tps-value'))
-      assert.ok(midTps1 >= 52 && midTps1 < 132, `TPS must advance smoothly from 54 without resetting to 0, got ${midTps1}`)
-      h.drainRafFrames(320, 16.6667)
-
-      // Push 2s update #2: TPS eases to 98.0
+      // Open dropdown and push 2s update #2 -> menu must stay open!
+      const btnOpen = h.appRoot.querySelector('[data-tp-cockpit-provider-btn="1"]')!
+      await h.click(btnOpen)
+      assert.ok(h.appRoot.querySelector('[data-tp-cockpit-provider-menu="1"]'))
       const snap2 = makeSnapshot({
         generatedAt: t0 + 4000,
         live: {
@@ -1972,21 +1783,16 @@ describe('Cockpit Gauges C: Live 3D Cockpit, Quotas 3D Gauges, 2s In-Place Updat
         }
       })
       h.emitDashboardUpdated(snap2)
-      assert.equal(
-        h.appRoot.querySelector('canvas[data-tp-cockpit-canvas="live"]'),
-        liveCanvasBefore,
-        '2s push #2 must preserve exact <canvas> DOM reference (===)'
+      assert.ok(
+        h.appRoot.querySelector('[data-tp-cockpit-provider-menu="1"]'),
+        'Open provider dropdown must survive 2s dashboard.updated push'
       )
-      h.stepRafFrame(16.6667)
-      const midTps2 = Number(liveCanvasBefore.getAttribute('data-tp-tps-value'))
-      assert.ok(midTps2 > 98 && midTps2 <= 133, `TPS must ease smoothly from 132 toward 98 without resetting to 0, got ${midTps2}`)
-      assert.ok((liveCanvasBefore._ctx?.drawCount ?? 0) > 0, 'Live canvas must actively draw frames')
     } finally {
       h.cleanup()
     }
   })
 
-  test('C3: Quotas view renders 3D twin-barrel <canvas data-tp-quota-gauge-canvas="<sourceId>"> for all providers/pools, preserves countdowns & local stats, and shows Codex 5h as LOC (never fake 0%)', () => {
+  test('C3: Quotas view renders precision linear meters for all providers/pools, preserves countdowns & local stats, and shows Codex 5h as 5h·LOC (never fake 0%)', () => {
     const snap = makeSnapshot()
     const html = renderDashboardShellHtml({
       snap,
@@ -1997,28 +1803,19 @@ describe('Cockpit Gauges C: Live 3D Cockpit, Quotas 3D Gauges, 2s In-Place Updat
       nowMs: snap.generatedAt
     })
 
-    // Expected 3D canvas hooks for every provider & Antigravity pool
-    for (const sourceId of ['claude', 'codex', 'antigravity:claude-and-gpt-models', 'antigravity:gemini-models']) {
-      assert.ok(
-        html.includes(`data-tp-quota-gauge-canvas="${sourceId}"`),
-        `Quotas view must render <canvas data-tp-quota-gauge-canvas="${sourceId}">`
-      )
-    }
+    assert.equal(html.includes('data-tp-quota-gauge-canvas'), false, 'Quotas view must not render legacy 3D canvas')
+    assert.ok(html.includes('data-provider="claude"'))
+    assert.ok(html.includes('data-provider="codex"'))
+    assert.ok(html.includes('data-tp-quota-pool="antigravity:claude-and-gpt-models"'))
+    assert.ok(html.includes('data-tp-quota-pool="antigravity:gemini-models"'))
 
-    // Parse into DOM to inspect Codex weekly-only card accurately
-    const root = createMockNode('div', { id: 'app' })
-    root.innerHTML = html
-
-    const codexCanvas = root.querySelector('canvas[data-tp-quota-gauge-canvas="codex"]')
-    assert.ok(codexCanvas, 'Codex card must contain <canvas data-tp-quota-gauge-canvas="codex">')
-    assert.equal(codexCanvas.getAttribute('data-tp-quota-5h-mode'), 'local', 'Codex missing 5h must have 5h-mode="local"')
-    assert.equal(codexCanvas.getAttribute('data-tp-quota-7d-mode'), 'percent', 'Codex 7d must stay percent mode')
-    const codex5hLabel = codexCanvas.getAttribute('data-tp-quota-5h-label') ?? ''
-    assert.ok(codex5hLabel.includes('LOC') || codex5hLabel.includes('420K'), `Codex 5h label must reflect local usage/LOC, got "${codex5hLabel}"`)
-    assert.notEqual(codex5hLabel.trim(), '0%', 'Codex missing 5h window MUST NEVER display fake 0%')
-    assert.equal(/\b0%/.test(codex5hLabel), false, 'Codex missing 5h window MUST NEVER display fake 0%')
-    const codex7dLabel = codexCanvas.getAttribute('data-tp-quota-7d-label') ?? ''
-    assert.ok(codex7dLabel.includes('78%'), `Codex 7d label must preserve official 78%, got "${codex7dLabel}"`)
+    // Codex weekly-only shows 5h local est. dashed row (never fake 0%) + official 78% 7d bar
+    const codexSection = html.match(/<section[^>]*data-provider="codex"[\s\S]*?<\/section>/)?.[0] ?? ''
+    assert.ok(codexSection.includes('5h local est.'), 'Codex missing 5h must render 5h local est. dashed local row')
+    assert.ok(codexSection.includes('data-tp-quota-5h-mode="local"'), 'Codex missing 5h must mark data-tp-quota-5h-mode="local"')
+    assert.ok(codexSection.includes('tp-local-dash'), 'Codex 5h local est. must use dashed local separator')
+    assert.equal(codexSection.includes('aria-valuenow="0"'), false, 'Codex missing 5h MUST NEVER render fake 0% bar')
+    assert.ok(codexSection.includes('aria-valuenow="78"'), 'Codex 7d bar must preserve official 78%')
 
     // Existing Quotas metadata (reset countdowns + local 5h/7d token stats) must remain intact
     assert.ok(html.includes('2h 18m') || html.includes('in 2h 18m'), 'Must preserve Claude 5h reset countdown')
@@ -2027,7 +1824,7 @@ describe('Cockpit Gauges C: Live 3D Cockpit, Quotas 3D Gauges, 2s In-Place Updat
     assert.ok(html.includes('$2.10'), 'Must preserve Codex local 5h USD cost')
   })
 
-  test('C4: Quotas view preserves every <canvas data-tp-quota-gauge-canvas="..."> DOM reference (===) across repeated 2s dashboard.updated pushes', async () => {
+  test('C4: Quotas view updates meter values cleanly across repeated 2s dashboard.updated pushes with 0 rAF', async () => {
     const t0 = Date.UTC(2026, 11, 28, 14, 22, 10)
     const snap0 = makeSnapshot({ generatedAt: t0 })
 
@@ -2042,32 +1839,16 @@ describe('Cockpit Gauges C: Live 3D Cockpit, Quotas 3D Gauges, 2s In-Place Updat
       await Promise.resolve()
       await Promise.resolve()
 
-      const expectedIds = ['claude', 'codex', 'antigravity:claude-and-gpt-models', 'antigravity:gemini-models']
-      const beforeMap = new Map<string, MockDomNode>()
-      for (const id of expectedIds) {
-        const el = h.appRoot.querySelector(`canvas[data-tp-quota-gauge-canvas="${id}"]`)
-        assert.ok(el, `Initial Quotas canvas for "${id}" must be mounted`)
-        beforeMap.set(id, el)
-      }
-
-      // Push 2 consecutive 2s updates with changing quota percentages
       for (let i = 1; i <= 2; i++) {
         const nextSnap = makeSnapshot({ generatedAt: t0 + i * 2000 })
         nextSnap.quotas!.providers[0].session!.usedPercent = 62 + i * 4
         nextSnap.quotas!.providers[1].weekly!.usedPercent = 78 + i * 3
         nextSnap.quotas!.providers[2].pools[0].session!.usedPercent = 91 + i * 2
         h.emitDashboardUpdated(nextSnap)
-        h.drainRafFrames(240, 16.6667)
 
-        for (const id of expectedIds) {
-          const afterEl = h.appRoot.querySelector(`canvas[data-tp-quota-gauge-canvas="${id}"]`)
-          assert.equal(
-            afterEl,
-            beforeMap.get(id),
-            `Quotas 2s push #${i}: <canvas data-tp-quota-gauge-canvas="${id}"> must keep exact DOM identity (===)`
-          )
-          assert.ok((afterEl?._ctx?.drawCount ?? 0) > 0, `Quotas canvas "${id}" must draw on 2D context`)
-        }
+        const bars = h.appRoot.querySelectorAll('[role="progressbar"]')
+        assert.ok(bars.length >= 6, `Quotas push #${i} must keep all official progressbars mounted`)
+        assert.equal(h.rafCallCount(), 0, `Quotas push #${i} must stay 0-rAF`)
       }
     } finally {
       h.cleanup()
@@ -2108,6 +1889,104 @@ describe('Cockpit Gauges C: Live 3D Cockpit, Quotas 3D Gauges, 2s In-Place Updat
       '@container (min-width: 560px) must switch Quotas 3D cards into a 2-column grid'
     )
   })
+
+  test('C6: Open provider dropdown updates selection state in-place when option keys match, and swaps to fresh options when providers are added/removed', async () => {
+    const t0 = Date.UTC(2026, 11, 28, 14, 22, 10)
+    const snapLoading = makeSnapshot({
+      generatedAt: t0,
+      quotas: {
+        source: 'loading',
+        syncedAt: null,
+        refreshing: true,
+        lastError: null,
+        alertPercent: 85,
+        providers: []
+      }
+    })
+    const h = createCockpitRuntimeHarness({
+      initialTab: 'live',
+      initialTheme: 'orca',
+      initialSnapshot: snapLoading
+    })
+    try {
+      initBrowserPanel()
+      await Promise.resolve()
+      await Promise.resolve()
+
+      // Open provider menu while quotas are still loading (only Auto + Local)
+      const provBtn = h.appRoot.querySelector('[data-tp-cockpit-provider-btn="1"]')!
+      await h.click(provBtn)
+      const initialOpts = h.appRoot
+        .querySelectorAll('[data-tp-cockpit-provider-opt]')
+        .map((el) => el.getAttribute('data-tp-cockpit-provider-opt'))
+      assert.deepEqual(initialOpts, ['auto', 'local'])
+
+      // Push live quotas snapshot with Claude + Codex + Antigravity pools -> must NOT freeze stale [auto, local] list!
+      const snapLoaded = makeSnapshot({ generatedAt: t0 + 2000 })
+      h.emitDashboardUpdated(snapLoaded)
+      const updatedOpts = h.appRoot
+        .querySelectorAll('[data-tp-cockpit-provider-opt]')
+        .map((el) => el.getAttribute('data-tp-cockpit-provider-opt'))
+      assert.ok(updatedOpts.includes('claude'), 'Open menu must expose newly loaded Claude option instead of freezing stale DOM')
+      assert.ok(updatedOpts.includes('codex'), 'Open menu must expose newly loaded Codex option')
+      assert.equal(updatedOpts.includes('local'), false, 'Stale Local-only option must be replaced once official sources load')
+
+      // Push another poll with identical option keys but updated readout -> preserves menu & updates meta in place
+      const menuBefore = h.appRoot.querySelector('[data-tp-cockpit-provider-menu="1"]')
+      const snapTick2 = makeSnapshot({ generatedAt: t0 + 4000 })
+      snapTick2.quotas!.providers[0].session!.usedPercent = 77
+      h.emitDashboardUpdated(snapTick2)
+      const menuAfter = h.appRoot.querySelector('[data-tp-cockpit-provider-menu="1"]')
+      assert.ok(menuAfter, 'Open menu must remain open on matching-key poll')
+      assert.equal(menuAfter, menuBefore, 'Matching option keys must reuse preserved menu DOM node')
+      const claudeMeta = menuAfter.querySelector('[data-tp-cockpit-provider-opt="claude"] .tp-cockpit-opt-meta')
+      assert.ok(claudeMeta?.textContent?.includes('77%'), `Expected updated 77% readout, got "${claudeMeta?.textContent}"`)
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  test('C7: Opening the header Theme menu closes an open Live Provider dropdown (symmetric mutual exclusion)', async () => {
+    const snap = makeSnapshot()
+    const h = createCockpitRuntimeHarness({
+      initialTab: 'live',
+      initialTheme: 'orca',
+      initialSnapshot: snap
+    })
+    try {
+      initBrowserPanel()
+      await Promise.resolve()
+      await Promise.resolve()
+
+      // 1. Open Provider dropdown first
+      const provBtn = h.appRoot.querySelector('[data-tp-cockpit-provider-btn="1"]')!
+      await h.click(provBtn)
+      assert.ok(h.appRoot.querySelector('[data-tp-cockpit-provider-menu="1"]'), 'Provider menu must be open')
+      assert.equal(h.appRoot.querySelector('#tp-theme-menu'), null, 'Theme menu must start closed')
+
+      // 2. Click header Theme switcher -> must close Provider dropdown and open Theme menu
+      const themeTrigger = h.appRoot.querySelector('[data-theme-trigger]')!
+      await h.click(themeTrigger)
+      assert.ok(h.appRoot.querySelector('#tp-theme-menu'), 'Theme menu must open')
+      assert.equal(
+        h.appRoot.querySelector('[data-tp-cockpit-provider-menu="1"]'),
+        null,
+        'Opening Theme menu must close open Live Provider dropdown to prevent overlay overlap'
+      )
+
+      // 3. Select a theme -> Provider dropdown remains closed
+      const glassOpt = h.appRoot.querySelector('[data-theme-option="glass-light"]')!
+      await h.click(glassOpt)
+      assert.equal(h.appRoot.querySelector('#tp-theme-menu'), null, 'Selecting theme must close Theme menu')
+      assert.equal(
+        h.appRoot.querySelector('[data-tp-cockpit-provider-menu="1"]'),
+        null,
+        'Provider dropdown must remain closed after selecting a theme'
+      )
+    } finally {
+      h.cleanup()
+    }
+  })
 })
 
 // ============================================================================
@@ -2115,53 +1994,8 @@ describe('Cockpit Gauges C: Live 3D Cockpit, Quotas 3D Gauges, 2s In-Place Updat
 // ============================================================================
 
 describe('Cockpit Gauges D: 6-Theme Adaptation & Hard Static / Runtime Guardrails', () => {
-  test('D1: Adapts all 6 visual themes with strict AAA rules (no texture/glare/shadows, thicker needle, plain-text OK/WARN/CRIT/LOCAL tags) and theme CSS selectors', async () => {
+  test('D1: Adapts all 6 visual themes with strict AAA rules (plain-text OK/WARN/CRIT/LOCAL tags, 2px borders, 8px bars, 0 motion) and theme CSS selectors', async () => {
     const mod = await loadCockpitGauges()
-
-    const orcaDark = mod.resolveCockpitThemePalette('orca', false)
-    const orcaLight = mod.resolveCockpitThemePalette('orca', true)
-    const glassLight = mod.resolveCockpitThemePalette('glass-light')
-    const glassDark = mod.resolveCockpitThemePalette('glass-dark')
-    const terminal = mod.resolveCockpitThemePalette('terminal')
-    const aaa = mod.resolveCockpitThemePalette('aaa')
-
-    assert.equal(orcaDark.id, 'orca-dark')
-    assert.equal(orcaDark.isLight, false)
-    assert.equal(orcaDark.useFaceplateTexture, true)
-    assert.ok(orcaDark.glassGlare > 0)
-    assert.equal(orcaDark.useShadows, true)
-
-    assert.equal(orcaLight.id, 'orca-light')
-    assert.equal(orcaLight.isLight, true)
-    assert.equal(orcaLight.useFaceplateTexture, true)
-    assert.ok(orcaLight.glassGlare > 0)
-    assert.notEqual(orcaLight.bg, orcaDark.bg, 'Orca light and dark palettes must be visually distinct')
-
-    assert.equal(glassLight.id, 'glass-light')
-    assert.equal(glassLight.isLight, true)
-    assert.ok(glassLight.glassGlare > 0)
-
-    assert.equal(glassDark.id, 'glass-dark')
-    assert.equal(glassDark.isLight, false)
-    assert.ok(glassDark.glassGlare > 0)
-
-    assert.equal(terminal.id, 'terminal')
-    assert.equal(terminal.isTerminal, true)
-    assert.equal(terminal.glassGlare, 0)
-
-    // Strict AAA constraints
-    assert.equal(aaa.id, 'aaa')
-    assert.equal(aaa.isAAA, true)
-    assert.equal(aaa.useFaceplateTexture, false, 'AAA must disable faceplate texture')
-    assert.equal(aaa.glassGlare, 0, 'AAA must disable glass glare reflection')
-    assert.equal(aaa.useShadows, false, 'AAA must disable drop/contact shadows')
-    assert.equal(aaa.showTextStatusTags, true, 'AAA must display plain-text status tags')
-    assert.ok(
-      aaa.needleWidthScale > orcaDark.needleWidthScale,
-      'AAA must use a thicker high-contrast needle scale than standard themes'
-    )
-    assert.equal(aaa.bg.toLowerCase(), '#000000')
-    assert.equal(aaa.fg.toLowerCase(), '#ffffff')
 
     // Plain-text AAA tags
     assert.equal(mod.formatCockpitAaaStatusTag('percent', 'ok'), 'OK')
@@ -2169,13 +2003,19 @@ describe('Cockpit Gauges D: 6-Theme Adaptation & Hard Static / Runtime Guardrail
     assert.equal(mod.formatCockpitAaaStatusTag('percent', 'crit'), 'CRIT')
     assert.equal(mod.formatCockpitAaaStatusTag('local', 'ok'), 'LOCAL')
     assert.equal(mod.formatCockpitAaaStatusTag('local', 'crit'), 'LOCAL')
+    assert.equal(mod.formatCockpitAaaStatusTag('na', 'ok'), 'N/A')
 
-    // CSS theme adaptation hooks present in styles.css
+    // CSS theme adaptation hooks present in styles.css across all 6 surfaces
     const css = fs.readFileSync(CSS_PATH, 'utf8')
-    assert.ok(css.includes('[data-tp-cockpit') || css.includes('.tp-cockpit'), 'styles.css must style cockpit container/controls')
+    assert.ok(css.includes('.tp-live-hud'), 'styles.css must style flat Live HUD')
+    assert.ok(css.includes('--tp-hud-card: #ffffff;'), 'orca-light must define pure #ffffff --tp-hud-card')
     assert.ok(
-      /html\[data-tp-theme="aaa"\][^{]*(?:cockpit|quota-gauge)/i.test(css),
-      'styles.css must include AAA cockpit/gauge styling overrides'
+      /html\[data-tp-theme="aaa"\]\s+\.tp-live-hud/.test(css),
+      'styles.css must include AAA Live HUD high-contrast overrides'
+    )
+    assert.ok(
+      /html\[data-tp-theme="aaa"\]\s+\.tp-meter-fill\s*\{[^}]*transition:\s*none/.test(css),
+      'AAA must disable meter transitions'
     )
   })
 
