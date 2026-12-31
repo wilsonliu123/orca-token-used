@@ -2,6 +2,22 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.6.1] - 2026-12-31
+
+### Changed
+
+- **3D GT3 cockpit & Quotas gauge readability refinement (`src/panel/cockpit-gauges.ts`, `src/panel/app.ts`, `src/panel/styles.css`, #71)**:
+  - **Slimmer 3D bezel walls & frameless Terminal / Low-Vision 3A faces**: Trimmed 3D barrel bezel thickness to reclaim dial face area (`198px` Live canvas height), gave Terminal and Low-Vision 3A frameless flat-ring dials with crisp dial separation and tightened OLED/arc clearances, and preserved flat-ring side telemetry wings from the `530px` breakpoint.
+  - **Zero-squash `fitFontPx` typography engine**: Added `fitFontPx` to enlarge Live primary TPS and secondary readouts plus single-line Quotas percentages without horizontal glyph squashing, maintaining clear visual hierarchy across narrow (`340px–360px`) and wide (`530px+`) layouts.
+  - **Narrow-sidebar Live cost relocation**: Moved live USD spend out of the narrow dial into `.tp-cockpit-narrow-telemetry` (`.tp-cockpit-narrow-cost`) beside total tokens with tightened legend and telemetry strip spacing.
+  - **Quotas dial deduplication & `.is-dense` height fix**: Removed redundant reset countdown labels from inside Quotas dials (keeping reset metadata cleanly on the `11.5px` `tabular-nums` telemetry strip) and fixed `.is-dense` multi-pool canvas height overrides.
+  - **Daylight light-mode LCD & alert contrast calibration**: Strengthened light-theme silver-LCD and warning/critical alert contrast to `>= 5.78:1` WCAG AA while preserving strict non-light theme isolation.
+
+### Notes
+
+- **Permissions & compatibility**: Zero new capabilities (still 6), zero new settings (still 9), and zero new `backdrop-filter` layers — **zero re-consent required** (`needsReconsent: false`).
+- **Verification**: 327 / 327 tests pass across 24 test files (including locked acceptance suite `src/cockpit-readability.acceptance.test.ts` and `src/cockpit-light-theme.test.ts`).
+
 ## [0.6.0] - 2026-12-30
 
 ### Added
