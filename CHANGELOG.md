@@ -2,6 +2,23 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.7.0] - 2026-12-31
+
+### Changed
+
+- **Flat precision linear meters replacing 3D GT3 cockpit & Quotas gauges (`src/panel/app.ts`, `src/panel/cockpit-gauges.ts`, `src/panel/styles.css`, `src/panel/race.ts`, `src/panel/i18n.ts`, #73)**:
+  - **True subtraction & 0-rAF DOM precision HUD**: Removed ~2,280 lines of 3D Canvas cockpit / spring-needle rendering and legacy hidden `.tp-quota-gauge-svg` elements in favor of flat pure-DOM linear progress meters with dynamic `quotaAlertPercent` threshold lines (`0` hides marker), 100% end-cap highlight, 16-point inline SVG TPS sparkline (tracked in `computePanelRenderSignature`), and strict `0-rAF` idle rendering.
+  - **Unified `560px` `@container` breakpoint & first-screen density**: Eliminated the `528–559px` JS-vs-CSS duplication gap with a single `@container (min-width: 560px)` layout switch (plus `@container (max-width: 350px)` ultra-narrow adaptation and `@container (min-width: 900px)` 3-column `.has-3col-eligible` Quotas grid with `align-items: start; grid-auto-flow: row dense`). Reduced 360px Live HUD height from `262px` to `171px` (`130px` wide), lifting 360×600 first-screen visibility to **2 full Live Agent cards** (up from 0) and **4 full Quotas cards** (up from 1; **6 full cards** at `900×600`) with `0px` horizontal overflow across `320–900px` including `320px` Czech + Low-Vision 3A.
+  - **Unified Live counts, clearer 6-locale labels & decluttered Live Race**: Aligned the Live HUD `N RUN` pill strictly with `WORKING (N)`, removed duplicate `LIVE RACE · N` counts, leader banner, `25%/50%/75%` ruler labels, and outer `ACTIVE & RECENT AGENTS` header while preserving the 3/4 3D F1 cars, lead-car crown, and all 4 seasonal Winter GP hooks. Localized cache hit rates to hit semantics (`Hit %` / `命中 %` / `ヒット %` / `적중 %` / `Zásah %`), renamed `5h·LOC` to `5h local est.` (`5h 本機估算` etc.) and weekly-only hints to `Official: weekly only` (removing `No 5h limit` contradiction), prefixed active session cost with `Live`/`本次`, added 6-locale hover/focus tooltips on partial `*` estimates, and separated quota meters from the tricolor token bar with a 1px hairline + 8px gap.
+  - **Quotas risk summary, single account toggle & card cleanup**: Replaced the Quotas toolbar live status with a non-clickable top risk summary (`⚠ ...` + pinned `+N` overflow) whenever `warn`/`crit` quotas exist (preserving stale cache timestamps and disabling when `quotaAlertPercent === 0`), hid redundant `OK` pills on non-AAA cards, moved single-account emails to provider-name `title`, moved `N × 429` badges to card header right, and consolidated multi-account disclosure onto the sole `[👥 ×N ▸]` button (`aria-expanded` + `aria-controls` -> sibling panel, `>=24×24px` hit target).
+  - **Provider dropdown stability, consistency & accessibility**: Preserved open `[data-tp-cockpit-provider-wrap]` DOM and keyboard focus (`preventScroll: true`) across high-frequency polls while refreshing option lists/states cleanly, synchronized mutual exclusion with the theme menu, added severity dots, unified `5h / long` (`88% / 61%`, `— / 96%`) readouts, and an Auto-mode SVG icon, enforced 100% opaque solid dropdown surfaces on Liquid Glass (zero `backdrop-filter`), calibrated `orca-light` cards to `--tp-hud-card: #ffffff` (`>= 5.02:1` WARN contrast), added `@media (forced-colors: active)`, and anchored edge tooltips inside viewport bounds.
+- **Refreshed showcase screenshots & documentation**: Re-captured all Live and Quotas showcase screenshots (`assets/token-pulse-*.png`, `assets/user-*.png`) from the compiled `v0.7.0` UI using 100% synthetic demo data and updated `orca-plugin.json` and `README.md`.
+
+### Notes
+
+- **Permissions & compatibility**: Zero new capabilities (still 6), zero new settings (still 9), and zero new `backdrop-filter` layers — **zero re-consent required** (`needsReconsent: false`).
+- **Verification**: 341 / 341 tests pass across 25 test files (including locked acceptance suite `src/subtraction-ui.acceptance.test.ts`), `bun build`, `orca plugin validate .`, and `orca plugin check .` all pass.
+
 ## [0.6.1] - 2026-12-31
 
 ### Changed

@@ -4,8 +4,8 @@
   "execution": "trusted-worker",
   "id": "token-pulse",
   "name": "Token Pulse",
-  "version": "0.6.1",
-  "description": "Real-time 3D GT3 racing cockpit gauges, 3/4 3D F1 Live Race track, generation TPS, live model cost, SQLite WAL 100x fast loading, and 14-provider official quota gauges (including Grok) across Claude Code, Codex, Gemini, Antigravity, and Pi. Reads local agent transcripts and Orca metadata; sends only public pricing requests.",
+  "version": "0.7.0",
+  "description": "Real-time flat precision Live & Quotas meters, 3/4 3D F1 Live Race track, generation TPS, live model cost, SQLite WAL 100x fast loading, and 14-provider official quotas (including Grok) across Claude Code, Codex, Gemini, Antigravity, and Pi. Reads local agent transcripts and Orca metadata; sends only public pricing requests.",
   "author": {
     "name": "Wilson Liu",
     "url": "https://github.com/wilsonliu123"
@@ -16,25 +16,25 @@
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/token-pulse-cover.png",
-    "alt": "Token Pulse 3D GT3 racing cockpit gauges and 3/4 3D F1 live race dashboard"
+    "alt": "Token Pulse flat precision Live telemetry HUD and 3/4 3D F1 live race dashboard"
   },
   "screenshots": [
     {
       "path": "assets/token-pulse-live.png",
-      "alt": "Token Pulse 3D GT3 carbon cockpit and 3/4 3D F1 Live Race track in dark mode",
-      "caption": "3D GT3 triple-barrel carbon cockpit and 3/4 3D F1 Live Race",
+      "alt": "Token Pulse flat precision Live HUD and 3/4 3D F1 Live Race track in dark mode",
+      "caption": "Flat precision Live telemetry HUD and 3/4 3D F1 Live Race",
       "theme": "dark"
     },
     {
       "path": "assets/token-pulse-light.png",
-      "alt": "Token Pulse All-Light daylight brushed silver cockpit and bright F1 timing badges",
-      "caption": "All-Light daylight brushed silver cockpit with frosted wings and silver F1 timing badges",
+      "alt": "Token Pulse Orca Light pure-white precision HUD and bright daylight F1 Live Race",
+      "caption": "Orca Light pure-white precision HUD and daylight F1 Live Race",
       "theme": "light"
     },
     {
       "path": "assets/token-pulse-quotas.png",
-      "alt": "Token Pulse Quotas 3D twin-barrel gauges across Claude, Codex, and Antigravity pools",
-      "caption": "Quotas 3D twin-barrel gauges with honest Codex 5h·LOC and Antigravity multi-pool readouts",
+      "alt": "Token Pulse Quotas precision linear meters across Claude, Codex, Grok, OpenCode Go, and Antigravity pools",
+      "caption": "Quotas precision linear meters with risk summary, honest Codex 5h local est., and Antigravity multi-pool readouts",
       "theme": "dark"
     },
     {
