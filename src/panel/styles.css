@@ -6595,22 +6595,23 @@ html[data-tp-festive="1"] .tp-race-spark .tp-festive-spark-svg {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 3px 8px;
+  gap: 2px 6px;
   padding: 5px 10px 0;
 }
 
 .tp-cockpit-token-bar .tp-tri-legend {
   padding: 0;
   margin-top: 0;
-  gap: 3px 8px;
+  font-size: 10px;
+  gap: 2px 6px;
 }
 
 .tp-cockpit-cache-meta {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   font-family: var(--tp-font-mono);
-  font-size: 10.5px;
+  font-size: 10px;
   margin-left: auto;
   white-space: nowrap;
 }

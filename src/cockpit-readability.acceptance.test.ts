@@ -694,11 +694,11 @@ describe('Issue #70 — 3D Cockpit Gauge Readability Acceptance Suite', () => {
       `3D main gauge frame area ratio must be <= 23%, got ${(mainFrameAreaRatio * 100).toFixed(2)}% (dialR=${mainDialR.toFixed(2)})`
     )
 
-    // Sub-dial (cx = 170 - 100 = 70, r = 46)
-    const subBezelArc = rec.arcs.find((a) => Math.abs(a.x - 70) < 1 && Math.abs(a.r - 46) < 0.5)
-    assert.ok(subBezelArc, 'Narrow Live (340px) subR must be 46 at subOff = 100 (cx = 70)')
+    // Sub-dial (cx = 170 - 104 = 66, r = 46; 3D narrow subOff = mainR + subR - 8)
+    const subBezelArc = rec.arcs.find((a) => Math.abs(a.x - 66) < 1 && Math.abs(a.r - 46) < 0.5)
+    assert.ok(subBezelArc, 'Narrow Live (340px) subR must be 46 at subOff = 104 (cx = 66)')
     const subDialArcs = rec.arcs.filter(
-      (a) => Math.abs(a.x - 70) < 1 && Math.abs(a.y - subBezelArc.y) < 1 && a.r > 38 && a.r < 43
+      (a) => Math.abs(a.x - 66) < 1 && Math.abs(a.y - subBezelArc.y) < 1 && a.r > 38 && a.r < 43
     )
     assert.ok(subDialArcs.length > 0, 'Sub dial clip arc must reflect slimmer bezel+barrel (dialR ~40.85)')
     const subDialR = subDialArcs[0].r
@@ -715,7 +715,7 @@ describe('Issue #70 — 3D Cockpit Gauge Readability Acceptance Suite', () => {
     assert.ok(mainHubArc && Math.abs(mainHubArc.r - 7.5) < 0.1, `Narrow main hubR must be 7.5px, found ${mainHubArc?.r}`)
 
     const subHubArc = rec.arcs.find(
-      (a) => Math.abs(a.x - 70) < 0.5 && Math.abs(a.y - subBezelArc.y) < 0.5 && a.r >= 4.5 && a.r <= 5.5
+      (a) => Math.abs(a.x - 66) < 0.5 && Math.abs(a.y - subBezelArc.y) < 0.5 && a.r >= 4.5 && a.r <= 5.5
     )
     assert.ok(subHubArc && Math.abs(subHubArc.r - 5.0) < 0.1, `Sub hubR must be 5.0px, found ${subHubArc?.r}`)
 
@@ -730,18 +730,18 @@ describe('Issue #70 — 3D Cockpit Gauge Readability Acceptance Suite', () => {
       `Main OLED corner distance (${mainCornerDist.toFixed(2)}) must be <= 0.96 * dialR (${(0.96 * mainDialR).toFixed(2)})`
     )
 
-    // Sub OLED rect centered at x=70
-    const subOled = rec.roundRects.find((rr) => Math.abs(rr.x + rr.w / 2 - 70) < 1 && rr.w > 40 && rr.h > 15)
+    // Sub OLED rect centered at x=66
+    const subOled = rec.roundRects.find((rr) => Math.abs(rr.x + rr.w / 2 - 66) < 1 && rr.w > 40 && rr.h > 15)
     assert.ok(subOled, 'Sub OLED rounded rect must be rendered')
     const subHubGap = subOled.y - (subBezelArc.y + 5.0)
-    assert.ok(subHubGap >= 1.8, `Sub hub-to-OLED gap must be >= 1.8px, got ${subHubGap.toFixed(2)}px`)
+    assert.ok(subHubGap >= 2.8, `Sub hub-to-OLED gap must be >= 2.8px (counterweight tail clearance), got ${subHubGap.toFixed(2)}px`)
     const subCornerDist = Math.hypot(subOled.w / 2, subOled.y + subOled.h - subBezelArc.y)
     assert.ok(
       subCornerDist <= 0.96 * subDialR,
       `Sub OLED corner distance (${subCornerDist.toFixed(2)}) must be <= 0.96 * dialR (${(0.96 * subDialR).toFixed(2)})`
     )
 
-    // 2. Terminal & AAA thin frame (wide main r=82 -> terminal outerBezelW=3 <=8% area, aaa outerBezelW=3.5, barrelDepthW=0)
+    // 2. Terminal & AAA thin frame (wide main r=76 -> terminal outerBezelW=3 <=8% area, aaa outerBezelW=3.5, barrelDepthW=0)
     for (const [theme, expectedBezel] of [
       ['terminal', 3],
       ['aaa', 3.5]
@@ -760,15 +760,60 @@ describe('Issue #70 — 3D Cockpit Gauge Readability Acceptance Suite', () => {
       tCtrl.dispose()
 
       const tDialArc = tRec.arcs.find(
-        (a) => Math.abs(a.x - 320) < 1 && Math.abs(a.r - (82 - expectedBezel)) < 0.25
+        (a) => Math.abs(a.x - 320) < 1 && Math.abs(a.r - (76 - expectedBezel)) < 0.25
       )
       assert.ok(
         tDialArc,
-        `${theme} wide main (r=82) must use outerBezelW=${expectedBezel}, barrelDepthW=0 (expected dialR=${82 - expectedBezel})`
+        `${theme} wide main (r=76) must use outerBezelW=${expectedBezel}, barrelDepthW=0 (expected dialR=${76 - expectedBezel})`
       )
       if (theme === 'terminal') {
-        const areaRatio = 1 - Math.pow(tDialArc.r / 82, 2)
+        const areaRatio = 1 - Math.pow(tDialArc.r / 76, 2)
         assert.ok(areaRatio <= 0.08, `terminal frame area ratio must be <= 8%, got ${(areaRatio * 100).toFixed(2)}%`)
+      }
+    }
+  })
+
+  test('R7: Flat-ring themes (terminal & aaa) keep >= 3px separation between main & sub dials across narrow (316/340px) and wide (540/610px) viewports', () => {
+    const cases: Array<{ w: number; h: number }> = [
+      { w: 316, h: 198 },
+      { w: 340, h: 198 },
+      { w: 540, h: 216 },
+      { w: 610, h: 216 }
+    ]
+
+    for (const theme of ['terminal', 'aaa'] as const) {
+      for (const { w, h } of cases) {
+        const rec = createInspectingCanvas(w, h)
+        const ctrl = createCockpitGaugeController({
+          canvas: rec.canvas,
+          mode: 'live',
+          theme,
+          isLight: false,
+          prefersReducedMotion: true,
+          liveData: makeLiveData()
+        })
+        ctrl.setTargets({ tps: 124.8, q5: 68, q7: 88 })
+        ctrl.renderNow()
+        ctrl.dispose()
+
+        const cx = w / 2
+        // Outer rings are the largest arc drawn at main cx and at left sub cx (< cx)
+        const mainOuter = rec.arcs
+          .filter((a) => Math.abs(a.x - cx) < 0.5)
+          .reduce((best, cur) => (cur.r > best.r ? cur : best))
+        const leftSubOuter = rec.arcs
+          .filter((a) => a.x < cx - 30)
+          .reduce((best, cur) => (cur.r > best.r ? cur : best))
+        const subOff = cx - leftSubOuter.x
+        const gap = subOff - mainOuter.r - leftSubOuter.r
+        assert.ok(
+          gap >= 3,
+          `${theme} @ ${w}px must keep >= 3px gap between main & sub rings (subOff=${subOff}, mainR=${mainOuter.r}, subR=${leftSubOuter.r}, gap=${gap})`
+        )
+        assert.ok(
+          leftSubOuter.x - leftSubOuter.r >= 10,
+          `${theme} @ ${w}px left sub-dial must keep >= 10px canvas edge margin (got ${leftSubOuter.x - leftSubOuter.r}px)`
+        )
       }
     }
   })

@@ -208,6 +208,8 @@ interface InternalMaterialPalette extends CockpitThemePalette {
 
 const DEFAULT_START_DEG = 135
 const DEFAULT_END_DEG = 405
+const RENDER_START_DEG = 142
+const RENDER_END_DEG = 398
 const SETTLE_POS_EPS = 0.08
 const SETTLE_VEL_EPS = 0.15
 const MAX_SPRING_DT = 0.05
@@ -1587,8 +1589,9 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
   }
 
   // 6. Backlit 3D Physical Needle (layered BENEATH printed numerals & OLED for zero text occlusion!)
+  const hubR = isMain ? (r >= 72 ? 8.5 : 7.5) : 5.0
   const nLen = dialR * (isMain ? 0.77 : 0.74)
-  const nTail = dialR * 0.22
+  const nTail = isMain ? dialR * 0.22 : Math.min(dialR * 0.14, hubR + 1.5)
   const baseW = (isMain ? 3.0 : 2.1) * pal.needleWidthScale
   const tipW = (pal.isAAA ? 1.25 : 0.75) * pal.needleWidthScale
 
@@ -1710,7 +1713,6 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
   }
 
   // 8. 3-Tier CNC-Turned Machined Center Hub Cap (on top of needle pivot)
-  const hubR = isMain ? (r >= 72 ? 8.5 : 7.5) : 5.0
   if (pal.useShadows) {
     ctx.beginPath()
     ctx.arc(cx + 0.8, cy + 1.5, hubR + 0.8, 0, Math.PI * 2)
@@ -1800,16 +1802,16 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     ctx.textBaseline = 'middle'
     ctx.fillStyle = pal.oledFg ?? pal.fg
     fitFontPx(ctx, centerText, 700, MONO_FONT, idealValuePx ?? (r >= 72 ? 24 : 20.5), 14, ow - 8)
-    ctx.fillText(centerText, cx, oy + oh * 0.38)
+    ctx.fillText(centerText, cx, oy + oh * 0.36)
 
     ctx.fillStyle = pal.oledSubFg
     fitFontPx(ctx, subText, 600, SANS_FONT, r >= 72 ? 11 : 10.5, 8.5, ow - 8)
-    ctx.fillText(subText, cx, oy + oh * 0.77)
+    ctx.fillText(subText, cx, oy + oh * 0.74)
   } else {
-    const ow = dialR * 1.24
+    const ow = dialR * 1.16
     const oh = dialR * 0.46
     const ox = cx - ow / 2
-    const oy = Math.max(cy + dialR * 0.17, cy + hubR + 1.85)
+    const oy = Math.max(cy + dialR * 0.19, cy + hubR + 2.85)
     const og = ctx.createLinearGradient(ox, oy, ox, oy + oh)
     og.addColorStop(0, pal.oledTop)
     og.addColorStop(1, pal.oledBot)
@@ -2054,27 +2056,44 @@ function drawLiveCluster(
 
   const isWide = w >= 528
   const isCompactWide = isWide && w < 590
+  const isFlatRing = pal.isTerminal || pal.isAAA
   const cx = w / 2
-  const mainR = isWide
-    ? isCompactWide
-      ? 72
-      : 82
-    : clampNumber(Math.floor((w - 10) * 0.2), 54, 68)
-  const maxSafeSubR = Math.max(34, Math.floor((w / 2 - mainR + 6) / 2))
-  const subR = isWide
-    ? isCompactWide
-      ? 50
-      : 56
-    : w < 330
-      ? Math.min(46, maxSafeSubR)
-      : 46
+  const mainR = isFlatRing
+    ? isWide
+      ? isCompactWide
+        ? 68
+        : 76
+      : clampNumber(Math.round((w - 10) * 0.182), 50, 56)
+    : isWide
+      ? isCompactWide
+        ? 72
+        : 82
+      : clampNumber(Math.floor((w - 10) * 0.2), 54, 68)
+  const maxSafeSubR = isFlatRing
+    ? Math.max(32, Math.floor((w / 2 - mainR - 8) / 2))
+    : Math.max(34, Math.floor((w / 2 - mainR + 6) / 2))
+  const subR = isFlatRing
+    ? isWide
+      ? isCompactWide
+        ? 48
+        : 52
+      : Math.min(42, maxSafeSubR)
+    : isWide
+      ? isCompactWide
+        ? 50
+        : 56
+      : w < 330
+        ? Math.min(46, maxSafeSubR)
+        : 46
   const mainY = isWide ? Math.round(h * 0.52) : Math.round(h * 0.54)
   const subY = mainY + (isWide && !isCompactWide ? 14 : 12)
-  const subOff = isWide
-    ? isCompactWide
-      ? 112
-      : 128
-    : mainR + subR - 12
+  const subOff = isFlatRing
+    ? mainR + subR + 4
+    : isWide
+      ? isCompactWide
+        ? 112
+        : 128
+      : mainR + subR - 8
 
   const q5Mode = liveData?.q5Mode ?? 'percent'
   const q7Mode = liveData?.q7Mode ?? 'percent'
@@ -2128,7 +2147,7 @@ function drawLiveCluster(
   const tNorm = clampNumber(cur.tps / tpsCeiling, 0, 1)
   const subIdealPx = isWide && !isCompactWide ? 18.5 : 16
   const subBottomMaxW = isWide ? 118 : 96
-  const aaaNarrowBadgeDx = !isWide && pal.showTextStatusTags ? 4 : 0
+  const aaaNarrowBadgeDx = 0
   const aaaNarrowBadgeDy = !isWide && pal.showTextStatusTags ? -2 : 0
 
   // Left 5h sub-barrel
@@ -2137,8 +2156,8 @@ function drawLiveCluster(
     cy: subY,
     r: subR,
     valueNorm: q5Mode === 'na' ? 0 : cur.q5 / 100,
-    startDeg: DEFAULT_START_DEG,
-    endDeg: DEFAULT_END_DEG,
+    startDeg: RENDER_START_DEG,
+    endDeg: RENDER_END_DEG,
     pal,
     majorCount: 4,
     minorPerMajor: subR < 50 ? 2 : 3,
@@ -2172,8 +2191,8 @@ function drawLiveCluster(
     cy: subY,
     r: subR,
     valueNorm: q7Mode === 'na' ? 0 : cur.q7 / 100,
-    startDeg: DEFAULT_START_DEG,
-    endDeg: DEFAULT_END_DEG,
+    startDeg: RENDER_START_DEG,
+    endDeg: RENDER_END_DEG,
     pal,
     majorCount: 4,
     minorPerMajor: subR < 50 ? 2 : 3,
@@ -2206,8 +2225,8 @@ function drawLiveCluster(
     cy: mainY,
     r: mainR,
     valueNorm: tNorm,
-    startDeg: DEFAULT_START_DEG,
-    endDeg: DEFAULT_END_DEG,
+    startDeg: RENDER_START_DEG,
+    endDeg: RENDER_END_DEG,
     pal,
     majorCount: 6,
     minorPerMajor: 4,
@@ -2250,8 +2269,8 @@ function drawQuotaCluster(
     cy,
     r,
     valueNorm: q5Mode === 'na' ? 0 : cur.q5 / 100,
-    startDeg: DEFAULT_START_DEG,
-    endDeg: DEFAULT_END_DEG,
+    startDeg: RENDER_START_DEG,
+    endDeg: RENDER_END_DEG,
     pal,
     majorCount: 4,
     minorPerMajor: r < 50 ? 2 : 3,
@@ -2285,8 +2304,8 @@ function drawQuotaCluster(
     cy,
     r,
     valueNorm: q7Mode === 'na' ? 0 : cur.q7 / 100,
-    startDeg: DEFAULT_START_DEG,
-    endDeg: DEFAULT_END_DEG,
+    startDeg: RENDER_START_DEG,
+    endDeg: RENDER_END_DEG,
     pal,
     majorCount: 4,
     minorPerMajor: r < 50 ? 2 : 3,
