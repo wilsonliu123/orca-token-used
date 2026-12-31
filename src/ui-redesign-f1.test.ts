@@ -553,8 +553,8 @@ describe('UI Redesign v2: Sessions TODAY/EARLIER Grouping, Stats Layout, Quotas 
       locale: 'en',
       nowMs: now
     })
-    assert.equal((html.match(/<svg class="tp-quota-gauge-svg"/g) ?? []).length, 6, 'All 3 providers must use unified 240-deg arc gauges')
-    assert.equal((html.match(/class="tp-quota-gauge-info"/g) ?? []).length, 6, 'Every gauge must render horizontal side info stack')
+    assert.equal((html.match(/role="progressbar"/g) ?? []).length, 6, 'All 3 providers must use unified precision linear meters')
+    assert.equal((html.match(/class="tp-meter-head"/g) ?? []).length, 6, 'Every meter must render a header readout row')
     assert.ok(html.includes('tp-quota-val-normal'))
     assert.ok(html.includes('tp-quota-val-warn'))
     assert.ok(html.includes('tp-quota-val-crit'))

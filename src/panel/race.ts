@@ -1422,9 +1422,11 @@ export function renderSessionRaceTrackHtml(
 
   return `
     <div class="tp-race-card" data-lane-count="${layout.laneCount}">
-      <div class="tp-race-top">
-        ${filterStripHtml || `<span class="tp-race-label">${trackTitle}</span>`}
-        ${filterStripHtml ? `<span class="tp-race-label">${trackTitle}</span>` : ''}
+      <div class="tp-race-top${filterStripHtml ? ' tp-race-top-layered' : ''}">
+        <div class="tp-race-head-row">
+          <span class="tp-race-label">${trackTitle}</span>
+        </div>
+        ${filterStripHtml}
       </div>
       <div class="tp-race-leader-row">
         ${leaderHtml}

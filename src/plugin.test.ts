@@ -2529,19 +2529,16 @@ describe('Quotas & Limits Tab UI Rendering (renderDashboardShellHtml)', () => {
     assert.ok(activeTabMatch[0].includes('data-tab="quotas"'))
     assert.ok(activeTabMatch[1].includes(`<span class="tp-nav-label">${getMessages('en').navShort.quotas}</span>`))
 
-    // Exactly ONE 240-degree decorative SVG gauge for Codex (Weekly 41%), NOT a fake 5h gauge
-    const gaugeSvgs = html.match(/<svg class="tp-quota-gauge-svg"[\s\S]*?<\/svg>/g) ?? []
-    assert.equal(gaugeSvgs.length, 1)
-    assert.ok(gaugeSvgs[0].includes('aria-hidden="true"'))
-    assert.ok(!gaugeSvgs[0].includes('<text'))
-    assert.ok(gaugeSvgs[0].includes('M 17.09 71.00 A 38 38 0 1 1 82.91 71.00'))
-    assert.ok(gaugeSvgs[0].includes('tp-quota-arc-normal'))
-    assert.ok(html.includes('tp-quota-val-normal"><span>41%</span>'))
+    // Exactly ONE precision linear progressbar for Codex (Weekly 41%) + honest 5h·LOC dashed row
+    const progressBars = html.match(/<div class="tp-meter-track" role="progressbar"[\s\S]*?<\/div>\s*<\/div>/g) ?? []
+    assert.equal(progressBars.length, 1)
+    assert.ok(progressBars[0].includes('aria-valuenow="41"'))
+    assert.ok(progressBars[0].includes('tp-meter-fill-normal'))
+    assert.ok(html.includes('tp-quota-val-normal" data-sev="ok"><span>41%</span>'))
 
-    // 5h Window N/A tile + weekly-only hint + reset credits pill
-    assert.ok(html.includes('tp-quota-na-tile'))
-    assert.ok(html.includes('5h Window'))
-    assert.ok(html.includes('N/A'))
+    // 5h·LOC dashed local row + weekly-only hint + reset credits pill
+    assert.ok(html.includes('tp-local-dash'))
+    assert.ok(html.includes('5h·LOC'))
     assert.ok(html.includes('Weekly-only plan · No 5h limit'))
     assert.ok(html.includes('tp-quota-credits-pill'))
     assert.ok(html.includes('3 reset credits'))
@@ -2635,14 +2632,10 @@ describe('Quotas & Limits Tab UI Rendering (renderDashboardShellHtml)', () => {
     assert.ok(html.includes('Gemini Models'))
     assert.ok(html.includes('Claude and GPT models'))
 
-    // 2 pools * 2 windows (5h + Weekly) = 4 decorative SVG gauges + visible tile percentages
-    const gaugeSvgs = html.match(/<svg class="tp-quota-gauge-svg"[\s\S]*?<\/svg>/g) ?? []
-    assert.equal(gaugeSvgs.length, 4)
-    for (const svg of gaugeSvgs) {
-      assert.ok(svg.includes('aria-hidden="true"'))
-      assert.ok(!svg.includes('<text'))
-    }
-    const gaugePcts = [...html.matchAll(/class="tp-quota-gauge-pct [^"]+">[\s\S]*?<span>(\d+%)<\/span>/g)].map((m) => m[1])
+    // 2 pools * 2 windows (5h + Weekly) = 4 precision linear progressbars + visible percentages
+    const progressBars = html.match(/role="progressbar"/g) ?? []
+    assert.equal(progressBars.length, 4)
+    const gaugePcts = [...html.matchAll(/class="tp-meter-pct tp-quota-val-[a-z]+"[^>]*><span>(\d+%)<\/span>/g)].map((m) => m[1])
     assert.deepEqual(gaugePcts, ['15%', '5%', '80%', '95%'])
 
     // Multi-account list renders both accounts and active badge
@@ -2856,7 +2849,7 @@ describe('Quotas & Limits Tab UI Rendering (renderDashboardShellHtml)', () => {
       ]
     }, now)
     const officialHtml = renderDashboardShellHtml({ snap: officialSnap, tab: 'quotas', scope: 'all', locale: 'en', nowMs: now })
-    assert.equal((officialHtml.match(/<svg class="tp-quota-gauge-svg"/g) ?? []).length, 2)
+    assert.equal((officialHtml.match(/role="progressbar"/g) ?? []).length, 2)
     assert.ok(!officialHtml.includes('tp-quota-local-only-pill'))
     assert.ok(!officialHtml.includes('tp-quota-local-visual-grid'))
     assert.ok(!officialHtml.includes('Local only'))
@@ -2981,7 +2974,7 @@ describe('Quotas & Limits Tab UI Rendering (renderDashboardShellHtml)', () => {
         collapsedGroups: { 'quotas:accounts:antigravity': false },
         nowMs: now
       })
-      assert.equal((html.match(/<svg class="tp-quota-gauge-svg"/g) ?? []).length, 4)
+      assert.equal((html.match(/role="progressbar"/g) ?? []).length, 4)
       assert.ok(html.includes('tp-quota-local-strip'))
       assert.ok(!html.includes('tp-quota-local-only-pill'))
       assert.ok(!html.includes('tp-quota-local-visual-grid'))
@@ -3126,8 +3119,8 @@ describe('Quotas & Limits Tab UI Rendering (renderDashboardShellHtml)', () => {
       nowMs: now
     })
 
-    // No fake gauges when unavailable/error
-    assert.equal((html.match(/<svg class="tp-quota-gauge-svg"/g) ?? []).length, 0)
+    // No fake progressbars when unavailable/error
+    assert.equal((html.match(/role="progressbar"/g) ?? []).length, 0)
 
     // Unavailable reason banner (non-error style) + local 5h & 7d tiles
     assert.ok(html.includes('<div class="tp-quota-reason-banner">No subscription plan — API key billing</div>'))
@@ -3187,55 +3180,56 @@ describe('Quotas & Limits Tab UI Rendering (renderDashboardShellHtml)', () => {
     assert.ok(!html.includes('NaN'))
     assert.ok(!html.includes('Infinity'))
 
-    const gaugeSvgs = html.match(/<svg class="tp-quota-gauge-svg"[\s\S]*?<\/svg>/g) ?? []
-    assert.equal(gaugeSvgs.length, 10)
-    const gaugePcts = [...html.matchAll(/class="tp-quota-gauge-pct (tp-quota-val-[a-z]+)">([\s\S]*?)<\/div>/g)].map(
+    const meterFills = html.match(/<div class="tp-meter-fill [^"]+"[^>]*>/g) ?? []
+    assert.equal(meterFills.length, 10)
+    const gaugePcts = [...html.matchAll(/class="tp-meter-pct (tp-quota-val-[a-z]+)"[^>]*>([\s\S]*?)<\/span>\s*<span class="tp-aaa-status-tag/g)].map(
       (m) => ({ cls: m[1], inner: m[2] })
     )
     assert.equal(gaugePcts.length, 10)
 
     // 84.9% -> normal (below default 85% warn threshold)
-    assert.ok(gaugeSvgs[0].includes('tp-quota-arc-normal'))
+    assert.ok(meterFills[0].includes('tp-meter-fill-normal'))
     assert.equal(gaugePcts[0].cls, 'tp-quota-val-normal')
     assert.ok(gaugePcts[0].inner.includes('85%')) // rounded display while severity stays normal (< 85)
 
-    // 0% -> normal, no fill path
+    // 0% -> normal, 0.0% fill width
     assert.ok(gaugePcts[1].inner.includes('0%'))
     assert.equal(gaugePcts[1].cls, 'tp-quota-val-normal')
-    assert.ok(!gaugeSvgs[1].includes('tp-quota-arc-fill'))
+    assert.ok(meterFills[1].includes('width:0.0%'))
 
     // 85% and 94.9% -> warn (with non-color ⚠ symbol)
-    assert.ok(gaugeSvgs[2].includes('tp-quota-arc-warn'))
+    assert.ok(meterFills[2].includes('tp-meter-fill-warn'))
     assert.equal(gaugePcts[2].cls, 'tp-quota-val-warn')
     assert.ok(gaugePcts[2].inner.includes('⚠'))
-    assert.ok(gaugeSvgs[3].includes('tp-quota-arc-warn'))
+    assert.ok(meterFills[3].includes('tp-meter-fill-warn'))
     assert.equal(gaugePcts[3].cls, 'tp-quota-val-warn')
 
-    // 95% and 100% -> crit (with non-color ! symbol)
-    assert.ok(gaugeSvgs[4].includes('tp-quota-arc-crit'))
+    // 95% and 100% -> crit (with non-color [!] symbol and .is-limit on 100%)
+    assert.ok(meterFills[4].includes('tp-meter-fill-crit'))
     assert.equal(gaugePcts[4].cls, 'tp-quota-val-crit')
-    assert.ok(gaugePcts[4].inner.includes('!'))
+    assert.ok(gaugePcts[4].inner.includes('[!]'))
     assert.ok(gaugePcts[5].inner.includes('100%'))
-    assert.ok(gaugeSvgs[5].includes('tp-quota-arc-crit'))
-    assert.ok(gaugeSvgs[5].includes('stroke-dashoffset="0.00"'))
+    assert.ok(meterFills[5].includes('tp-meter-fill-crit'))
+    assert.ok(meterFills[5].includes('width:100.0%'))
+    assert.ok(meterFills[5].includes('is-limit'))
 
-    // -25% -> clamped to 0%, no fill path
+    // -25% -> clamped to 0%, 0.0% fill width
     assert.ok(gaugePcts[6].inner.includes('0%'))
     assert.equal(gaugePcts[6].cls, 'tp-quota-val-normal')
-    assert.ok(!gaugeSvgs[6].includes('tp-quota-arc-fill'))
+    assert.ok(meterFills[6].includes('width:0.0%'))
 
-    // 150% -> clamped to 100%, crit, dashoffset 0.00
+    // 150% -> clamped to 100%, crit, 100.0% width
     assert.ok(gaugePcts[7].inner.includes('100%'))
-    assert.ok(gaugeSvgs[7].includes('tp-quota-arc-crit'))
-    assert.ok(gaugeSvgs[7].includes('stroke-dashoffset="0.00"'))
+    assert.ok(meterFills[7].includes('tp-meter-fill-crit'))
+    assert.ok(meterFills[7].includes('width:100.0%'))
 
-    // NaN and Infinity -> clamped safely to 0% normal, no fill path
+    // NaN and Infinity -> clamped safely to 0% normal, 0.0% width
     assert.ok(gaugePcts[8].inner.includes('0%'))
     assert.equal(gaugePcts[8].cls, 'tp-quota-val-normal')
-    assert.ok(!gaugeSvgs[8].includes('tp-quota-arc-fill'))
+    assert.ok(meterFills[8].includes('width:0.0%'))
     assert.ok(gaugePcts[9].inner.includes('0%'))
     assert.equal(gaugePcts[9].cls, 'tp-quota-val-normal')
-    assert.ok(!gaugeSvgs[9].includes('tp-quota-arc-fill'))
+    assert.ok(meterFills[9].includes('width:0.0%'))
   })
 
   test('escapes XSS payloads in accountEmail, error, pool.label, and resetDescription', () => {
@@ -3330,7 +3324,8 @@ describe('Quotas & Limits Tab UI Rendering (renderDashboardShellHtml)', () => {
       assert.ok(html.includes(escapeHtml(msg.quotaRefreshAction)), `${locale}: missing quotaRefreshAction`)
       assert.ok(html.includes(escapeHtml(msg.quota5hLabel)), `${locale}: missing quota5hLabel`)
       assert.ok(html.includes(escapeHtml(msg.quotaWeeklyLabel)), `${locale}: missing quotaWeeklyLabel`)
-      assert.ok(html.includes(escapeHtml(msg.quotaNotApplicable)), `${locale}: missing quotaNotApplicable`)
+      assert.ok(html.includes('5h·LOC'), `${locale}: missing 5h·LOC local fallback for Codex`)
+      assert.ok(msg.quotaNotApplicable.length > 0, `${locale}: missing quotaNotApplicable`)
       assert.ok(html.includes(escapeHtml(msg.quotaWeeklyOnlyHint)), `${locale}: missing quotaWeeklyOnlyHint`)
       assert.ok(html.includes(escapeHtml(msg.quotaLocalUsage5h)), `${locale}: missing quotaLocalUsage5h`)
       assert.ok(html.includes(escapeHtml(msg.quotaLocalUsage7d)), `${locale}: missing quotaLocalUsage7d`)

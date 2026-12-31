@@ -791,11 +791,10 @@ describe('UX Polish Item 3: Status bar quota alert indicator & Quotas dashboard 
       locale: 'en',
       nowMs: now
     })
-    const svgs85 = html85.match(/<svg class="tp-quota-gauge-svg"[\s\S]*?<\/svg>/g) ?? []
-    assert.equal(svgs85.length, 2)
-    assert.ok(Array.isArray(html85.match(/<svg class="tp-quota-gauge-svg"[\s\S]*?<\/svg>/g)))
-    assert.ok(svgs85[0]?.includes('tp-quota-arc-normal'))
-    assert.ok(svgs85[1]?.includes('tp-quota-arc-warn'))
+    const fills85 = html85.match(/<div class="tp-meter-fill [^"]+"[^>]*>/g) ?? []
+    assert.equal(fills85.length, 2)
+    assert.ok(fills85[0]?.includes('tp-meter-fill-normal'))
+    assert.ok(fills85[1]?.includes('tp-meter-fill-warn'))
 
     // At alertPercent = 75: 78% is warn, 92% is crit
     const html75 = renderDashboardShellHtml({
@@ -805,9 +804,9 @@ describe('UX Polish Item 3: Status bar quota alert indicator & Quotas dashboard 
       locale: 'en',
       nowMs: now
     })
-    const svgs75 = html75.match(/<svg class="tp-quota-gauge-svg"[\s\S]*?<\/svg>/g) ?? []
-    assert.ok(svgs75[0]?.includes('tp-quota-arc-warn'))
-    assert.ok(svgs75[1]?.includes('tp-quota-arc-crit'))
+    const fills75 = html75.match(/<div class="tp-meter-fill [^"]+"[^>]*>/g) ?? []
+    assert.ok(fills75[0]?.includes('tp-meter-fill-warn'))
+    assert.ok(fills75[1]?.includes('tp-meter-fill-crit'))
 
     // At alertPercent = 0 (off): both 78% and 92% are normal
     const htmlOff = renderDashboardShellHtml({
@@ -817,9 +816,9 @@ describe('UX Polish Item 3: Status bar quota alert indicator & Quotas dashboard 
       locale: 'en',
       nowMs: now
     })
-    const svgsOff = htmlOff.match(/<svg class="tp-quota-gauge-svg"[\s\S]*?<\/svg>/g) ?? []
-    assert.ok(svgsOff[0]?.includes('tp-quota-arc-normal'))
-    assert.ok(svgsOff[1]?.includes('tp-quota-arc-normal'))
+    const fillsOff = htmlOff.match(/<div class="tp-meter-fill [^"]+"[^>]*>/g) ?? []
+    assert.ok(fillsOff[0]?.includes('tp-meter-fill-normal'))
+    assert.ok(fillsOff[1]?.includes('tp-meter-fill-normal'))
 
     // Signature changes when alertPercent changes
     const sig85 = computePanelRenderSignature({
@@ -1297,28 +1296,28 @@ describe('UX Polish Item 4: Stats Orcabot progressive disclosure, dynamic header
       alertPercent: number
       expectedSeverity: 'normal' | 'warn' | 'crit'
       expectedSuffix: string
-      expectedArcClass: string
+      expectedFillClass: string
     }> = [
       {
         usedPercent: 84.9,
         alertPercent: 85,
         expectedSeverity: 'normal',
         expectedSuffix: '',
-        expectedArcClass: 'tp-quota-arc-normal'
+        expectedFillClass: 'tp-meter-fill-normal'
       },
       {
         usedPercent: 94.6,
         alertPercent: 85,
         expectedSeverity: 'warn',
         expectedSuffix: ' · Codex 95%',
-        expectedArcClass: 'tp-quota-arc-warn'
+        expectedFillClass: 'tp-meter-fill-warn'
       },
       {
         usedPercent: 99.5,
         alertPercent: 100,
         expectedSeverity: 'normal',
         expectedSuffix: '',
-        expectedArcClass: 'tp-quota-arc-normal'
+        expectedFillClass: 'tp-meter-fill-normal'
       }
     ]
 
@@ -1347,10 +1346,10 @@ describe('UX Polish Item 4: Stats Orcabot progressive disclosure, dynamic header
         locale: 'en',
         nowMs: now
       })
-      const svgs = html.match(/<svg class="tp-quota-gauge-svg"[\s\S]*?<\/svg>/g) ?? []
+      const fills = html.match(/<div class="tp-meter-fill [^"]+"[^>]*>/g) ?? []
       assert.ok(
-        svgs[0]?.includes(tc.expectedArcClass),
-        `Expected Quotas gauge SVG class ${tc.expectedArcClass} for ${tc.usedPercent}% @ ${tc.alertPercent}`
+        fills[0]?.includes(tc.expectedFillClass),
+        `Expected Quotas meter fill class ${tc.expectedFillClass} for ${tc.usedPercent}% @ ${tc.alertPercent}`
       )
     }
   })

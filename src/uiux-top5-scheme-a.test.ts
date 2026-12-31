@@ -8,7 +8,6 @@ import {
   PANEL_THEMES,
   renderDashboardShellHtml,
   renderLiveAgentDetailHtml,
-  renderQuotaGaugeSvg,
   restoreFocusAnchor,
   THEME_STORAGE_KEY
 } from './panel/app'
@@ -579,12 +578,7 @@ describe('Top 5 UI/UX Item 4: A11y Structure (No Nested Buttons, Keyboard Nav, N
     assert.ok(periodControls.includes('aria-pressed="true"'))
     assert.ok(periodControls.includes('aria-pressed="false"'))
 
-    // Quota SVG is decorative aria-hidden="true" with no hidden <text>, and warn/crit show ⚠ / ! across all themes
-    const gauge = renderQuotaGaugeSvg(88, 'used', 85)
-    assert.ok(gauge.includes('aria-hidden="true"'))
-    assert.equal(gauge.includes('<text'), false)
-    assert.equal(gauge.includes('role="img"'), false)
-
+    // Precision linear meters use role="progressbar" with non-color warn/crit markers (⚠ / [!]) across all themes
     for (const theme of PANEL_THEMES) {
       const quotasHtml = renderDashboardShellHtml({
         snap,
@@ -594,8 +588,10 @@ describe('Top 5 UI/UX Item 4: A11y Structure (No Nested Buttons, Keyboard Nav, N
         theme,
         quotasError: 'Quota sync failed'
       })
+      assert.ok(quotasHtml.includes('role="progressbar"'), `${theme}: meters must use role="progressbar"`)
+      assert.equal(quotasHtml.includes('tp-quota-gauge-svg'), false, `${theme}: zombie SVG gauge must not render`)
       assert.ok(quotasHtml.includes('class="tp-quota-sev-mark tp-quota-sev-warn" aria-hidden="true">⚠</span>'), `${theme}: warn must show ⚠`)
-      assert.ok(quotasHtml.includes('class="tp-quota-sev-mark tp-quota-sev-crit" aria-hidden="true">!</span>'), `${theme}: crit must show !`)
+      assert.ok(quotasHtml.includes('class="tp-quota-sev-mark tp-quota-sev-crit" aria-hidden="true">[!]</span>'), `${theme}: crit must show [!]`)
       assert.ok(quotasHtml.includes('class="tp-quota-reason-banner tp-quota-reason-error" role="alert">Quota sync failed</div>'))
     }
 
