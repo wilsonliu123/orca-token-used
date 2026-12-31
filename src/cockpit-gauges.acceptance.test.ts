@@ -1888,6 +1888,104 @@ describe('Cockpit Gauges C: Flat Live HUD, Quotas Precision Meters, 2s In-Place 
       '@container (min-width: 560px) must switch Quotas 3D cards into a 2-column grid'
     )
   })
+
+  test('C6: Open provider dropdown updates selection state in-place when option keys match, and swaps to fresh options when providers are added/removed', async () => {
+    const t0 = Date.UTC(2026, 11, 28, 14, 22, 10)
+    const snapLoading = makeSnapshot({
+      generatedAt: t0,
+      quotas: {
+        source: 'loading',
+        syncedAt: null,
+        refreshing: true,
+        lastError: null,
+        alertPercent: 85,
+        providers: []
+      }
+    })
+    const h = createCockpitRuntimeHarness({
+      initialTab: 'live',
+      initialTheme: 'orca',
+      initialSnapshot: snapLoading
+    })
+    try {
+      initBrowserPanel()
+      await Promise.resolve()
+      await Promise.resolve()
+
+      // Open provider menu while quotas are still loading (only Auto + Local)
+      const provBtn = h.appRoot.querySelector('[data-tp-cockpit-provider-btn="1"]')!
+      await h.click(provBtn)
+      const initialOpts = h.appRoot
+        .querySelectorAll('[data-tp-cockpit-provider-opt]')
+        .map((el) => el.getAttribute('data-tp-cockpit-provider-opt'))
+      assert.deepEqual(initialOpts, ['auto', 'local'])
+
+      // Push live quotas snapshot with Claude + Codex + Antigravity pools -> must NOT freeze stale [auto, local] list!
+      const snapLoaded = makeSnapshot({ generatedAt: t0 + 2000 })
+      h.emitDashboardUpdated(snapLoaded)
+      const updatedOpts = h.appRoot
+        .querySelectorAll('[data-tp-cockpit-provider-opt]')
+        .map((el) => el.getAttribute('data-tp-cockpit-provider-opt'))
+      assert.ok(updatedOpts.includes('claude'), 'Open menu must expose newly loaded Claude option instead of freezing stale DOM')
+      assert.ok(updatedOpts.includes('codex'), 'Open menu must expose newly loaded Codex option')
+      assert.equal(updatedOpts.includes('local'), false, 'Stale Local-only option must be replaced once official sources load')
+
+      // Push another poll with identical option keys but updated readout -> preserves menu & updates meta in place
+      const menuBefore = h.appRoot.querySelector('[data-tp-cockpit-provider-menu="1"]')
+      const snapTick2 = makeSnapshot({ generatedAt: t0 + 4000 })
+      snapTick2.quotas!.providers[0].session!.usedPercent = 77
+      h.emitDashboardUpdated(snapTick2)
+      const menuAfter = h.appRoot.querySelector('[data-tp-cockpit-provider-menu="1"]')
+      assert.ok(menuAfter, 'Open menu must remain open on matching-key poll')
+      assert.equal(menuAfter, menuBefore, 'Matching option keys must reuse preserved menu DOM node')
+      const claudeMeta = menuAfter.querySelector('[data-tp-cockpit-provider-opt="claude"] .tp-cockpit-opt-meta')
+      assert.ok(claudeMeta?.textContent?.includes('77%'), `Expected updated 77% readout, got "${claudeMeta?.textContent}"`)
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  test('C7: Opening the header Theme menu closes an open Live Provider dropdown (symmetric mutual exclusion)', async () => {
+    const snap = makeSnapshot()
+    const h = createCockpitRuntimeHarness({
+      initialTab: 'live',
+      initialTheme: 'orca',
+      initialSnapshot: snap
+    })
+    try {
+      initBrowserPanel()
+      await Promise.resolve()
+      await Promise.resolve()
+
+      // 1. Open Provider dropdown first
+      const provBtn = h.appRoot.querySelector('[data-tp-cockpit-provider-btn="1"]')!
+      await h.click(provBtn)
+      assert.ok(h.appRoot.querySelector('[data-tp-cockpit-provider-menu="1"]'), 'Provider menu must be open')
+      assert.equal(h.appRoot.querySelector('#tp-theme-menu'), null, 'Theme menu must start closed')
+
+      // 2. Click header Theme switcher -> must close Provider dropdown and open Theme menu
+      const themeTrigger = h.appRoot.querySelector('[data-theme-trigger]')!
+      await h.click(themeTrigger)
+      assert.ok(h.appRoot.querySelector('#tp-theme-menu'), 'Theme menu must open')
+      assert.equal(
+        h.appRoot.querySelector('[data-tp-cockpit-provider-menu="1"]'),
+        null,
+        'Opening Theme menu must close open Live Provider dropdown to prevent overlay overlap'
+      )
+
+      // 3. Select a theme -> Provider dropdown remains closed
+      const glassOpt = h.appRoot.querySelector('[data-theme-option="glass-light"]')!
+      await h.click(glassOpt)
+      assert.equal(h.appRoot.querySelector('#tp-theme-menu'), null, 'Selecting theme must close Theme menu')
+      assert.equal(
+        h.appRoot.querySelector('[data-tp-cockpit-provider-menu="1"]'),
+        null,
+        'Provider dropdown must remain closed after selecting a theme'
+      )
+    } finally {
+      h.cleanup()
+    }
+  })
 })
 
 // ============================================================================

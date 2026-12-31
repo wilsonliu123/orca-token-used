@@ -4252,25 +4252,6 @@ export function patchMainBodyPreservingCanvases(mainEl: HTMLElement, nextHtml: s
         freshWrap.querySelector('[data-tp-cockpit-provider-menu="1"]')
     )
     if (freshWrap && freshHasOpenMenu && freshWrap !== preservedProviderWrap) {
-      // Sync button label/dot/title in place
-      const oldBtn =
-        typeof preservedProviderWrap.querySelector === 'function'
-          ? preservedProviderWrap.querySelector<HTMLElement>('[data-tp-cockpit-provider-btn="1"]')
-          : null
-      const freshBtn = freshWrap.querySelector<HTMLElement>('[data-tp-cockpit-provider-btn="1"]')
-      if (oldBtn && freshBtn) {
-        const oldLbl = oldBtn.querySelector?.('.tp-cockpit-prov-label')
-        const freshLbl = freshBtn.querySelector?.('.tp-cockpit-prov-label')
-        if (oldLbl && freshLbl) oldLbl.textContent = freshLbl.textContent
-        const oldDot = oldBtn.querySelector?.('.tp-cockpit-prov-dot')
-        const freshDot = freshBtn.querySelector?.('.tp-cockpit-prov-dot')
-        if (oldDot && freshDot) oldDot.className = freshDot.className
-        const freshTitle = freshBtn.getAttribute?.('title')
-        if (freshTitle != null && typeof oldBtn.setAttribute === 'function') {
-          oldBtn.setAttribute('title', freshTitle)
-        }
-      }
-      // Sync option readouts (.tp-cockpit-opt-meta) in place by option key
       const oldOpts =
         typeof preservedProviderWrap.querySelectorAll === 'function'
           ? Array.from(preservedProviderWrap.querySelectorAll<HTMLElement>('[data-tp-cockpit-provider-opt]'))
@@ -4279,39 +4260,72 @@ export function patchMainBodyPreservingCanvases(mainEl: HTMLElement, nextHtml: s
         typeof freshWrap.querySelectorAll === 'function'
           ? Array.from(freshWrap.querySelectorAll<HTMLElement>('[data-tp-cockpit-provider-opt]'))
           : []
-      const freshByKey = new Map<string, HTMLElement>()
-      for (const opt of freshOpts) {
-        const k = opt.getAttribute?.('data-tp-cockpit-provider-opt') ?? opt.dataset?.tpCockpitProviderOpt ?? ''
-        if (k) freshByKey.set(k, opt)
-      }
-      for (const oldOpt of oldOpts) {
-        const k = oldOpt.getAttribute?.('data-tp-cockpit-provider-opt') ?? oldOpt.dataset?.tpCockpitProviderOpt ?? ''
-        const freshOpt = k ? freshByKey.get(k) : undefined
-        if (!freshOpt) continue
-        const oldMeta = oldOpt.querySelector?.('.tp-cockpit-opt-meta')
-        const freshMeta = freshOpt.querySelector?.('.tp-cockpit-opt-meta')
-        if (oldMeta && freshMeta) oldMeta.textContent = freshMeta.textContent
-        const oldName = oldOpt.querySelector?.('.tp-cockpit-opt-name')
-        const freshName = freshOpt.querySelector?.('.tp-cockpit-opt-name')
-        if (oldName && freshName) oldName.textContent = freshName.textContent
-      }
+      const getOptKey = (opt: HTMLElement): string =>
+        opt.getAttribute?.('data-tp-cockpit-provider-opt') ?? opt.dataset?.tpCockpitProviderOpt ?? ''
+      const oldKeys = oldOpts.map(getOptKey)
+      const freshKeys = freshOpts.map(getOptKey)
+      const sameOptionOrder =
+        oldKeys.length === freshKeys.length && oldKeys.every((k, idx) => k === freshKeys[idx])
 
-      if (freshWrap.parentNode && typeof freshWrap.parentNode.replaceChild === 'function') {
-        freshWrap.parentNode.replaceChild(preservedProviderWrap, freshWrap)
-      } else if (typeof freshWrap.replaceWith === 'function') {
-        freshWrap.replaceWith(preservedProviderWrap)
-      }
+      // Only reuse preserved wrap when the ordered provider option list is unchanged;
+      // when providers appear/disappear, keep freshWrap so new/removed options are never frozen.
+      if (sameOptionOrder) {
+        const oldBtn =
+          typeof preservedProviderWrap.querySelector === 'function'
+            ? preservedProviderWrap.querySelector<HTMLElement>('[data-tp-cockpit-provider-btn="1"]')
+            : null
+        const freshBtn = freshWrap.querySelector<HTMLElement>('[data-tp-cockpit-provider-btn="1"]')
+        if (oldBtn && freshBtn) {
+          if (typeof freshBtn.className === 'string') oldBtn.className = freshBtn.className
+          const oldLbl = oldBtn.querySelector?.('.tp-cockpit-prov-label')
+          const freshLbl = freshBtn.querySelector?.('.tp-cockpit-prov-label')
+          if (oldLbl && freshLbl) oldLbl.textContent = freshLbl.textContent
+          const oldDot = oldBtn.querySelector?.('.tp-cockpit-prov-dot')
+          const freshDot = freshBtn.querySelector?.('.tp-cockpit-prov-dot')
+          if (oldDot && freshDot) oldDot.className = freshDot.className
+          const freshTitle = freshBtn.getAttribute?.('title')
+          if (freshTitle != null && typeof oldBtn.setAttribute === 'function') {
+            oldBtn.setAttribute('title', freshTitle)
+          }
+        }
 
-      if (
-        savedProviderFocusEl &&
-        typeof preservedProviderWrap.contains === 'function' &&
-        preservedProviderWrap.contains(savedProviderFocusEl) &&
-        typeof savedProviderFocusEl.focus === 'function'
-      ) {
-        try {
-          savedProviderFocusEl.focus({ preventScroll: true })
-        } catch {
-          savedProviderFocusEl.focus()
+        for (let i = 0; i < oldOpts.length; i++) {
+          const oldOpt = oldOpts[i]
+          const freshOpt = freshOpts[i]
+          if (!freshOpt) continue
+          if (typeof freshOpt.className === 'string') oldOpt.className = freshOpt.className
+          const freshSelected = freshOpt.getAttribute?.('aria-selected')
+          if (freshSelected != null && typeof oldOpt.setAttribute === 'function') {
+            oldOpt.setAttribute('aria-selected', freshSelected)
+          }
+          const oldCheck = oldOpt.querySelector?.('.tp-cockpit-opt-check')
+          const freshCheck = freshOpt.querySelector?.('.tp-cockpit-opt-check')
+          if (oldCheck && freshCheck) oldCheck.textContent = freshCheck.textContent
+          const oldMeta = oldOpt.querySelector?.('.tp-cockpit-opt-meta')
+          const freshMeta = freshOpt.querySelector?.('.tp-cockpit-opt-meta')
+          if (oldMeta && freshMeta) oldMeta.textContent = freshMeta.textContent
+          const oldName = oldOpt.querySelector?.('.tp-cockpit-opt-name')
+          const freshName = freshOpt.querySelector?.('.tp-cockpit-opt-name')
+          if (oldName && freshName) oldName.textContent = freshName.textContent
+        }
+
+        if (freshWrap.parentNode && typeof freshWrap.parentNode.replaceChild === 'function') {
+          freshWrap.parentNode.replaceChild(preservedProviderWrap, freshWrap)
+        } else if (typeof freshWrap.replaceWith === 'function') {
+          freshWrap.replaceWith(preservedProviderWrap)
+        }
+
+        if (
+          savedProviderFocusEl &&
+          typeof preservedProviderWrap.contains === 'function' &&
+          preservedProviderWrap.contains(savedProviderFocusEl) &&
+          typeof savedProviderFocusEl.focus === 'function'
+        ) {
+          try {
+            savedProviderFocusEl.focus({ preventScroll: true })
+          } catch {
+            savedProviderFocusEl.focus()
+          }
         }
       }
     }
@@ -5902,7 +5916,9 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
   }
 
   function openThemeMenu(focusTarget: 'selected' | 'first' | 'last' | 'none' = 'none'): void {
-    if (!themeMenuOpen) {
+    const hadProviderMenu = cockpitProviderMenuOpen
+    if (cockpitProviderMenuOpen) cockpitProviderMenuOpen = false
+    if (!themeMenuOpen || hadProviderMenu) {
       themeMenuOpen = true
       renderApp()
     }
@@ -5979,6 +5995,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
     userOverrodeTheme = true
     currentTheme = normalized
     themeMenuOpen = false
+    cockpitProviderMenuOpen = false
     lastNavThumbRect = null
     lastNavPrimaryKey = null
     applyPanelThemeToDocument(currentTheme)
