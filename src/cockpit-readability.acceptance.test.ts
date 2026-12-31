@@ -773,10 +773,11 @@ describe('Issue #70 — 3D Cockpit Gauge Readability Acceptance Suite', () => {
     }
   })
 
-  test('R7: Flat-ring themes (terminal & aaa) keep >= 3px separation between main & sub dials across narrow (316/340px) and wide (540/610px) viewports', () => {
+  test('R7: Flat-ring themes (terminal & aaa) keep >= 3px separation and render telemetry wings continuously from 530px+', () => {
     const cases: Array<{ w: number; h: number }> = [
       { w: 316, h: 198 },
       { w: 340, h: 198 },
+      { w: 530, h: 216 },
       { w: 540, h: 216 },
       { w: 610, h: 216 }
     ]
@@ -814,6 +815,13 @@ describe('Issue #70 — 3D Cockpit Gauge Readability Acceptance Suite', () => {
           leftSubOuter.x - leftSubOuter.r >= 10,
           `${theme} @ ${w}px left sub-dial must keep >= 10px canvas edge margin (got ${leftSubOuter.x - leftSubOuter.r}px)`
         )
+        if (w >= 530) {
+          const wingRects = rec.roundRects.filter((rr) => rr.h === 118)
+          assert.ok(
+            wingRects.length >= 2,
+            `${theme} @ ${w}px must draw both TELEMETRY & SESSION wings once @container (min-width: 560px) hides narrow telemetry (found ${wingRects.length})`
+          )
+        }
       }
     }
   })

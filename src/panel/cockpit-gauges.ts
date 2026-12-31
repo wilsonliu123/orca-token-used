@@ -2061,7 +2061,7 @@ function drawLiveCluster(
   const mainR = isFlatRing
     ? isWide
       ? isCompactWide
-        ? 68
+        ? 64
         : 76
       : clampNumber(Math.round((w - 10) * 0.182), 50, 56)
     : isWide
@@ -2075,7 +2075,7 @@ function drawLiveCluster(
   const subR = isFlatRing
     ? isWide
       ? isCompactWide
-        ? 48
+        ? 46
         : 52
       : Math.min(42, maxSafeSubR)
     : isWide
