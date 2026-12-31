@@ -6656,6 +6656,24 @@ html[data-tp-festive="1"] .tp-race-spark .tp-festive-spark-svg {
   pointer-events: none;
 }
 
+.tp-token-active-cost .tp-cost-has-tip[data-tooltip]:hover::after,
+.tp-token-active-cost .tp-cost-has-tip[data-tooltip]:focus-visible::after,
+.tp-quota-local-strip .tp-cost-has-tip[data-tooltip]:hover::after,
+.tp-quota-local-strip .tp-cost-has-tip[data-tooltip]:focus-visible::after,
+.tp-quota-local-meta .tp-cost-has-tip[data-tooltip]:hover::after,
+.tp-quota-local-meta .tp-cost-has-tip[data-tooltip]:focus-visible::after {
+  left: 0;
+  right: auto;
+}
+
+.tp-quota-hdr-right .tp-quota-acct-scope-pill[data-tooltip]:hover::after,
+.tp-quota-hdr-right .tp-quota-acct-scope-pill[data-tooltip]:focus-visible::after {
+  left: auto;
+  right: 0;
+  top: calc(100% + 6px);
+  bottom: auto;
+}
+
 .tp-cockpit-dot-ok { background: var(--tp-quota-ok); }
 .tp-cockpit-dot-warn { background: var(--tp-quota-warn); }
 .tp-cockpit-dot-crit { background: var(--tp-quota-crit); }

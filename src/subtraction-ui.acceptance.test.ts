@@ -1125,5 +1125,17 @@ describe('Axis 9 | Round 2 User-Perspective P1 + P2 Refinements', () => {
     const wideGridBlock = CSS_SRC.match(/@container\s*\(min-width:\s*560px\)\s*\{[\s\S]*?\.tp-quota-cards-grid\s*\{([^}]+)\}/)?.[1] ?? ''
     assert.match(wideGridBlock, /align-items:\s*start/, 'Wide .tp-quota-cards-grid must use align-items: start')
     assert.match(wideGridBlock, /grid-auto-flow:\s*row\s+dense/, 'Wide .tp-quota-cards-grid must use grid-auto-flow: row dense')
+
+    // Edge-aware tooltip anchoring: left-edge cost containers anchor left:0, header-right [xN] pill anchors right:0
+    assert.match(
+      CSS_SRC,
+      /\.tp-token-active-cost\s+\.tp-cost-has-tip\[data-tooltip\]:hover::after[\s\S]*?\.tp-quota-local-strip\s+\.tp-cost-has-tip\[data-tooltip\]:focus-visible::after[\s\S]*?\.tp-quota-local-meta\s+\.tp-cost-has-tip\[data-tooltip\]:focus-visible::after\s*\{[^}]*left:\s*0;[^}]*right:\s*auto;/,
+      'Left-edge cost tooltips must anchor left: 0; right: auto to prevent left-viewport clipping'
+    )
+    assert.match(
+      CSS_SRC,
+      /\.tp-quota-hdr-right\s+\.tp-quota-acct-scope-pill\[data-tooltip\]:hover::after,\s*\.tp-quota-hdr-right\s+\.tp-quota-acct-scope-pill\[data-tooltip\]:focus-visible::after\s*\{[^}]*left:\s*auto;[^}]*right:\s*0;[^}]*top:\s*calc\(100%\s*\+\s*6px\);[^}]*bottom:\s*auto;/,
+      'Header-right [xN] tooltip must anchor right: 0; left: auto below trigger to prevent right-viewport clipping'
+    )
   })
 })
