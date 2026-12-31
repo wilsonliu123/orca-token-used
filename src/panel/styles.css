@@ -6580,7 +6580,7 @@ html[data-tp-festive="1"] .tp-race-spark .tp-festive-spark-svg {
 .tp-cockpit-canvas {
   display: block;
   width: 100%;
-  height: 192px;
+  height: 198px;
 }
 
 .tp-cockpit-token-bar {
@@ -6595,22 +6595,23 @@ html[data-tp-festive="1"] .tp-race-spark .tp-festive-spark-svg {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 3px 8px;
+  gap: 2px 6px;
   padding: 5px 10px 0;
 }
 
 .tp-cockpit-token-bar .tp-tri-legend {
   padding: 0;
   margin-top: 0;
-  gap: 3px 8px;
+  font-size: 10px;
+  gap: 2px 6px;
 }
 
 .tp-cockpit-cache-meta {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   font-family: var(--tp-font-mono);
-  font-size: 10.5px;
+  font-size: 10px;
   margin-left: auto;
   white-space: nowrap;
 }
@@ -6619,12 +6620,18 @@ html[data-tp-festive="1"] .tp-race-spark .tp-festive-spark-svg {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 2px 8px;
   padding: 3px 10px 0;
   font-family: var(--tp-font-mono);
   font-size: 10.5px;
   color: var(--tp-muted);
   font-variant-numeric: tabular-nums;
+}
+
+.tp-cockpit-narrow-cost {
+  color: var(--tp-cost);
+  font-weight: 700;
 }
 
 .tp-quota-pools-grid {
@@ -6712,12 +6719,14 @@ html[data-tp-festive="1"] .tp-race-spark .tp-festive-spark-svg {
 
 .tp-quota-telemetry-strip .tp-quota-gauge-pct {
   position: relative;
-  font-size: 11px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
   line-height: 1.25;
 }
 
 .tp-quota-telemetry-strip .tp-quota-reset-meta {
-  font-size: 10.5px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
   min-width: 0;
 }
 
@@ -6753,7 +6762,8 @@ html[data-tp-festive="1"] .tp-race-spark .tp-festive-spark-svg {
 .tp-quota-telemetry-strip .tp-quota-na-short {
   display: inline;
   font-family: var(--tp-font-mono);
-  font-size: 10.5px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
   color: var(--tp-muted);
   min-width: 0;
   overflow: hidden;

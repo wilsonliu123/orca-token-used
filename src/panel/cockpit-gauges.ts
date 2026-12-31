@@ -208,6 +208,8 @@ interface InternalMaterialPalette extends CockpitThemePalette {
 
 const DEFAULT_START_DEG = 135
 const DEFAULT_END_DEG = 405
+const RENDER_START_DEG = 142
+const RENDER_END_DEG = 398
 const SETTLE_POS_EPS = 0.08
 const SETTLE_VEL_EPS = 0.15
 const MAX_SPRING_DT = 0.05
@@ -674,8 +676,8 @@ const MATERIAL_PALETTES: Record<CockpitVisualThemeId, InternalMaterialPalette> =
     dashBot: '#d3dce9',
     dialCenter: '#ffffff',
     dialEdge: '#dde5f0',
-    oledTop: '#dde5ee',
-    oledBot: '#eef3f8',
+    oledTop: '#f1f5f9',
+    oledBot: '#ffffff',
     oledBorder: '#94a3b8',
     oledFg: '#0f172a',
     oledSubFg: '#334155',
@@ -710,8 +712,8 @@ const MATERIAL_PALETTES: Record<CockpitVisualThemeId, InternalMaterialPalette> =
     tickMaj: '#1e293b',
     tickMin: '#7f8ea3',
     ok: '#046c4e',
-    warn: '#a14907',
-    crit: '#b91c1c',
+    warn: '#9a3412',
+    crit: '#991b1b',
     accent: '#0284c7',
     local: '#475569',
     needleColor: '#ef4444',
@@ -802,8 +804,8 @@ const MATERIAL_PALETTES: Record<CockpitVisualThemeId, InternalMaterialPalette> =
     dashBot: '#d9e4f2',
     dialCenter: '#fcfdff',
     dialEdge: '#d9e4f3',
-    oledTop: '#d9e3ef',
-    oledBot: '#edf3fa',
+    oledTop: '#eef4fb',
+    oledBot: '#ffffff',
     oledBorder: '#94a3b8',
     oledFg: '#0f172a',
     oledSubFg: '#334155',
@@ -838,8 +840,8 @@ const MATERIAL_PALETTES: Record<CockpitVisualThemeId, InternalMaterialPalette> =
     tickMaj: '#1e293b',
     tickMin: '#788ca8',
     ok: '#046c4e',
-    warn: '#a14907',
-    crit: '#b91c1c',
+    warn: '#9a3412',
+    crit: '#991b1b',
     accent: '#025c8f',
     local: '#475569',
     needleColor: '#ef4444',
@@ -1142,6 +1144,32 @@ function drawDashboardFaceplate(
   }
 }
 
+const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, monospace'
+const SANS_FONT = 'Inter, system-ui, sans-serif'
+
+export function fitFontPx(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  weight: number | string,
+  family: string,
+  idealPx: number,
+  minPx: number,
+  maxWidth: number
+): number {
+  const safeIdeal = Math.max(minPx, idealPx)
+  const safeMax = Math.max(1, maxWidth)
+  let px = safeIdeal
+  while (px > minPx) {
+    ctx.font = `${weight} ${px}px ${family}`
+    if (ctx.measureText(text).width <= safeMax) {
+      return px
+    }
+    px = Math.max(minPx, Math.round((px - 0.5) * 2) / 2)
+  }
+  ctx.font = `${weight} ${minPx}px ${family}`
+  return minPx
+}
+
 interface DrawGaugeParams {
   cx: number
   cy: number
@@ -1159,6 +1187,11 @@ interface DrawGaugeParams {
   centerText: string
   subText: string
   topSub: string | null
+  bottomSub?: string | null
+  bottomSubMaxW?: number
+  capBadgeOffsetX?: number
+  capBadgeOffsetY?: number
+  idealValuePx?: number
   isMain: boolean
   isLocal: boolean
   isNa?: boolean
@@ -1180,10 +1213,10 @@ function drawBarrelCapBadge(
 
   if (pal.showTextStatusTags && aaaBadge) {
     const text = label.endsWith(aaaBadge) ? label : `${label} · ${aaaBadge}`
-    ctx.font = '700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace'
+    ctx.font = `700 10.5px ${MONO_FONT}`
     const textW = Math.ceil(ctx.measureText(text).width)
-    const pw = Math.max(54, textW + 12)
-    const ph = 15
+    const pw = Math.max(56, textW + 12)
+    const ph = 16
     drawRoundedRectPath(ctx, cx - pw / 2, y - ph / 2, pw, ph, 3)
     ctx.fillStyle = '#000000'
     ctx.fill()
@@ -1197,11 +1230,11 @@ function drawBarrelCapBadge(
     return
   }
 
-  ctx.font = '700 9.5px Inter, system-ui, sans-serif'
+  ctx.font = `700 10px ${SANS_FONT}`
   const textW = Math.ceil(ctx.measureText(label).width)
   const pw = Math.max(30, textW + 12)
-  const ph = 14
-  drawRoundedRectPath(ctx, cx - pw / 2, y - ph / 2, pw, ph, 7)
+  const ph = 15
+  drawRoundedRectPath(ctx, cx - pw / 2, y - ph / 2, pw, ph, 7.5)
   ctx.fillStyle = pal.isTerminal
     ? '#030604'
     : pal.isLight
@@ -1238,7 +1271,11 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     accentColor,
     centerText,
     subText,
-    topSub,
+    bottomSub = null,
+    bottomSubMaxW,
+    capBadgeOffsetX = 0,
+    capBadgeOffsetY = 0,
+    idealValuePx,
     isMain,
     isLocal,
     isNa = false,
@@ -1273,8 +1310,15 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
   }
 
   // 2. Multi-Ring Lathe-Turned Brushed Titanium Bezel + Deep Inner Barrel Wall
-  const outerBezelW = isMain ? r * 0.115 : r * 0.115
-  const barrelDepthW = isMain ? r * 0.08 : r * 0.075
+  const outerBezelW = pal.isTerminal
+    ? 3
+    : pal.isAAA
+      ? 3.5
+      : isMain
+        ? Math.max(4.5, r * 0.072)
+        : Math.max(3, r * 0.068)
+  const barrelDepthW =
+    pal.isTerminal || pal.isAAA ? 0 : isMain ? r * 0.048 : r * 0.044
   const dialR = r - outerBezelW - barrelDepthW
 
   if (pal.isAAA) {
@@ -1282,7 +1326,7 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     ctx.arc(cx, cy, r, 0, Math.PI * 2)
     ctx.fillStyle = '#000000'
     ctx.fill()
-    ctx.lineWidth = 2.2
+    ctx.lineWidth = 2.0
     ctx.strokeStyle = '#ffffff'
     ctx.stroke()
   } else if (pal.isTerminal) {
@@ -1309,16 +1353,16 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     ctx.fillStyle = conic
     ctx.fill()
 
-    // Ultra-fine concentric lathe-turned metallic grooves on bezel
+    // Ultra-fine concentric lathe-turned metallic grooves on bezel (1.4px pitch)
     ctx.save()
     ctx.beginPath()
     ctx.arc(cx, cy, r, 0, Math.PI * 2)
     ctx.arc(cx, cy, r - outerBezelW, 0, Math.PI * 2, true)
     ctx.clip()
-    for (let rad = r - outerBezelW + 1.2; rad < r; rad += 1.6) {
+    for (let rad = r - outerBezelW + 1.0, idx = 0; rad < r; rad += 1.4, idx++) {
       ctx.beginPath()
       ctx.arc(cx, cy, rad, 0, Math.PI * 2)
-      ctx.strokeStyle = rad % 3.2 < 1.6 ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.18)'
+      ctx.strokeStyle = idx % 2 === 0 ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.18)'
       ctx.lineWidth = 0.6
       ctx.stroke()
     }
@@ -1334,7 +1378,7 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     ctx.beginPath()
     ctx.arc(cx, cy, crownR, 0, Math.PI * 2)
     ctx.strokeStyle = crownGrad
-    ctx.lineWidth = 1.1
+    ctx.lineWidth = 1
     ctx.stroke()
 
     // Ring C: Deep Sloping Inner Barrel Wall
@@ -1383,7 +1427,7 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
   ctx.fillRect(cx - dialR, cy - dialR, dialR * 2, dialR * 2)
 
   if (pal.useFaceplateTexture) {
-    ctx.globalAlpha = pal.isLight ? 0.45 : 0.65
+    ctx.globalAlpha = pal.isLight ? 0.16 : 0.22
     ctx.fillStyle = getFaceplatePattern(ctx, pal.isLight)
     ctx.fillRect(cx - dialR, cy - dialR, dialR * 2, dialR * 2)
     ctx.globalAlpha = 1
@@ -1397,22 +1441,23 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
       dialR * 1.05
     )
     overhang.addColorStop(0, 'rgba(0,0,0,0)')
-    overhang.addColorStop(0.75, pal.isLight ? 'rgba(15,23,42,0.08)' : 'rgba(0,0,0,0.38)')
-    overhang.addColorStop(1, pal.isLight ? 'rgba(15,23,42,0.32)' : 'rgba(0,0,0,0.88)')
+    overhang.addColorStop(0.75, pal.isLight ? 'rgba(15,23,42,0.06)' : 'rgba(0,0,0,0.20)')
+    overhang.addColorStop(1, pal.isLight ? 'rgba(15,23,42,0.16)' : 'rgba(0,0,0,0.45)')
     ctx.fillStyle = overhang
     ctx.fillRect(cx - dialR, cy - dialR, dialR * 2, dialR * 2)
   }
 
   // 4. Edge-Lit Optical Light-Guide Arc (drawn beneath ticks & numerals)
   const trackR = dialR * 0.87
+  const arcThickness = isMain ? 5.6 : 4.6
   ctx.beginPath()
   ctx.arc(cx, cy, trackR, startRad, endRad)
   ctx.strokeStyle = pal.isAAA
     ? '#374151'
     : pal.isLight
-      ? 'rgba(15,23,42,0.12)'
-      : 'rgba(255,255,255,0.07)'
-  ctx.lineWidth = isMain ? 5.0 : 3.8
+      ? 'rgba(15,23,42,0.20)'
+      : 'rgba(255,255,255,0.15)'
+  ctx.lineWidth = arcThickness
   ctx.lineCap = 'round'
   ctx.stroke()
 
@@ -1423,16 +1468,16 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
       ctx.beginPath()
       ctx.arc(cx, cy, trackR, wR, rR)
       ctx.strokeStyle = pal.warn
-      ctx.globalAlpha = v >= warnStart ? 0.95 : 0.38
-      ctx.lineWidth = isMain ? 4.8 : 3.6
+      ctx.globalAlpha = v >= warnStart ? 1.0 : 0.45
+      ctx.lineWidth = arcThickness
       ctx.stroke()
     }
 
     ctx.beginPath()
     ctx.arc(cx, cy, trackR, rR, endRad)
     ctx.strokeStyle = pal.crit
-    ctx.globalAlpha = v >= redStart ? 1 : 0.48
-    ctx.lineWidth = isMain ? 5.2 : 4.0
+    ctx.globalAlpha = v >= redStart ? 1.0 : 0.58
+    ctx.lineWidth = arcThickness
     ctx.stroke()
     ctx.globalAlpha = 1
   }
@@ -1444,7 +1489,7 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
       ctx.arc(cx, cy, trackR, startRad, needleRad)
       ctx.strokeStyle = accentColor
       ctx.globalAlpha = pal.isTerminal ? 0.14 : pal.isLight ? 0.2 : 0.3
-      ctx.lineWidth = isMain ? 9.5 : 7.5
+      ctx.lineWidth = isMain ? 10.5 : 8.5
       ctx.lineCap = 'round'
       ctx.stroke()
       ctx.restore()
@@ -1452,7 +1497,7 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     ctx.beginPath()
     ctx.arc(cx, cy, trackR, startRad, needleRad)
     ctx.strokeStyle = accentColor
-    ctx.lineWidth = isMain ? 4.2 : 3.2
+    ctx.lineWidth = arcThickness
     ctx.lineCap = 'round'
     ctx.stroke()
 
@@ -1467,13 +1512,15 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
   }
 
   // 5. Raised 3D Metallic Ticks (layered ABOVE optical arc so redline ticks stay crisp)
-  const totalTicks = majorCount * minorPerMajor
+  const effectiveMinor = !isMain && r < 50 ? 2 : minorPerMajor
+  const totalTicks = majorCount * effectiveMinor
   const tickOuter = dialR * 0.81
+  const majorTickLen = isMain ? 7.5 : 5.6
   for (let i = 0; i <= totalTicks; i++) {
     const f = i / totalTicks
     const a = startRad + sweepRad * f
-    const isMaj = i % minorPerMajor === 0
-    const len = isMaj ? (isMain ? 7.5 : 5.6) : isMain ? 3.8 : 2.8
+    const isMaj = i % effectiveMinor === 0
+    const len = isMaj ? majorTickLen : isMain ? 3.8 : 2.8
     const x1 = cx + Math.cos(a) * (tickOuter - len)
     const y1 = cy + Math.sin(a) * (tickOuter - len)
     const x2 = cx + Math.cos(a) * tickOuter
@@ -1495,6 +1542,26 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     ctx.strokeStyle = inRed ? pal.crit : isMaj ? pal.tickMaj : pal.tickMin
     ctx.lineWidth = isMaj ? (isMain ? 2.1 : 1.6) : 1.0
     ctx.stroke()
+  }
+
+  // Extended +2px radial threshold markers at warnStart & redStart for 150ms glance readability
+  if (!isLocal && !isNa) {
+    const thresholdMarkers: Array<[number | null, string]> = [
+      [warnStart, pal.warn],
+      [redStart, pal.crit]
+    ]
+    const markerLen = majorTickLen + 2
+    for (const [frac, col] of thresholdMarkers) {
+      if (frac === null || frac <= 0 || frac >= 1) continue
+      const a = startRad + sweepRad * clampNumber(frac, 0, 1)
+      ctx.beginPath()
+      ctx.moveTo(cx + Math.cos(a) * (tickOuter - markerLen), cy + Math.sin(a) * (tickOuter - markerLen))
+      ctx.lineTo(cx + Math.cos(a) * tickOuter, cy + Math.sin(a) * tickOuter)
+      ctx.strokeStyle = col
+      ctx.lineWidth = isMain ? 2.4 : 1.9
+      ctx.lineCap = 'round'
+      ctx.stroke()
+    }
   }
 
   // Embedded 7-LED Shift-Light arc inside main dial upper crown (clear of 120 numeral)
@@ -1522,8 +1589,9 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
   }
 
   // 6. Backlit 3D Physical Needle (layered BENEATH printed numerals & OLED for zero text occlusion!)
+  const hubR = isMain ? (r >= 72 ? 8.5 : 7.5) : 5.0
   const nLen = dialR * (isMain ? 0.77 : 0.74)
-  const nTail = dialR * 0.22
+  const nTail = isMain ? dialR * 0.22 : Math.min(dialR * 0.14, hubR + 1.5)
   const baseW = (isMain ? 3.0 : 2.1) * pal.needleWidthScale
   const tipW = (pal.isAAA ? 1.25 : 0.75) * pal.needleWidthScale
 
@@ -1594,12 +1662,25 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     ctx.fill()
     ctx.globalAlpha = 1
     if (!pal.isAAA) {
-      ctx.beginPath()
-      ctx.moveTo(4, 0)
-      ctx.lineTo(nLen * 0.94, 0)
-      ctx.strokeStyle = isMain ? pal.needleCore : 'rgba(255,255,255,0.72)'
-      ctx.lineWidth = isMain ? 1.1 : 0.8
-      ctx.stroke()
+      if (!isMain && pal.isLight) {
+        ctx.beginPath()
+        ctx.moveTo(-nTail, -baseW)
+        ctx.lineTo(nLen, -tipW)
+        ctx.lineTo(nLen, tipW)
+        ctx.lineTo(-nTail, baseW)
+        ctx.closePath()
+        ctx.strokeStyle = 'rgba(15, 23, 42, 0.55)'
+        ctx.lineWidth = 0.7
+        ctx.lineJoin = 'round'
+        ctx.stroke()
+      } else {
+        ctx.beginPath()
+        ctx.moveTo(4, 0)
+        ctx.lineTo(nLen * 0.94, 0)
+        ctx.strokeStyle = isMain ? pal.needleCore : 'rgba(255,255,255,0.72)'
+        ctx.lineWidth = isMain ? 1.1 : 0.8
+        ctx.stroke()
+      }
     }
     ctx.restore()
   }
@@ -1607,7 +1688,7 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
   // 7. Crisp Motorsport Numerals (layered ABOVE needle with halo stroke so needle NEVER obscures "80"!)
   if (isMain && maxNum !== null) {
     for (let i = 1; i < totalTicks; i++) {
-      if (i % minorPerMajor !== 0) continue
+      if (i % effectiveMinor !== 0) continue
       const f = i / totalTicks
       const a = startRad + sweepRad * f
       const inRed = !isLocal && !isNa && redStart !== null && f >= redStart
@@ -1619,7 +1700,7 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
       const ny = cy + Math.sin(a) * numR
       const numVal = Math.round(f * maxNum)
 
-      ctx.font = `700 ${r >= 70 ? 9.5 : 8.2}px Inter, system-ui, sans-serif`
+      ctx.font = `700 ${r >= 70 ? 9.5 : 8.2}px ${SANS_FONT}`
       ctx.textAlign = 'center'
       ctx.textBaseline = 'middle'
       ctx.lineJoin = 'round'
@@ -1632,7 +1713,6 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
   }
 
   // 8. 3-Tier CNC-Turned Machined Center Hub Cap (on top of needle pivot)
-  const hubR = isMain ? 9.0 : 5.8
   if (pal.useShadows) {
     ctx.beginPath()
     ctx.arc(cx + 0.8, cy + 1.5, hubR + 0.8, 0, Math.PI * 2)
@@ -1677,10 +1757,10 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
 
   // 9. Recessed Smoked-Glass OLED (dark) / Reflective Silver-LCD (light) Readout Window
   if (isMain) {
-    const ow = dialR * 1.24
-    const oh = dialR * 0.56
+    const ow = dialR * 1.28
+    const oh = dialR * 0.535
     const ox = cx - ow / 2
-    const oy = cy + dialR * 0.21
+    const oy = Math.max(cy + dialR * 0.18, cy + hubR + 1.85)
     const og = ctx.createLinearGradient(ox, oy, ox, oy + oh)
     og.addColorStop(0, pal.oledTop)
     og.addColorStop(1, pal.oledBot)
@@ -1692,11 +1772,11 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
       ctx.save()
       drawRoundedRectPath(ctx, ox, oy, ow, oh, 6)
       ctx.clip()
-      const innerShadow = ctx.createLinearGradient(ox, oy, ox, oy + 5)
-      innerShadow.addColorStop(0, 'rgba(15, 23, 42, 0.14)')
+      const innerShadow = ctx.createLinearGradient(ox, oy, ox, oy + 2)
+      innerShadow.addColorStop(0, 'rgba(15, 23, 42, 0.07)')
       innerShadow.addColorStop(1, 'rgba(15, 23, 42, 0)')
       ctx.fillStyle = innerShadow
-      ctx.fillRect(ox, oy, ow, 5)
+      ctx.fillRect(ox, oy, ow, 2)
       ctx.beginPath()
       ctx.moveTo(ox + 4, oy + oh - 1)
       ctx.lineTo(ox + ow - 4, oy + oh - 1)
@@ -1721,17 +1801,17 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
     ctx.fillStyle = pal.oledFg ?? pal.fg
-    ctx.font = `700 ${r >= 72 ? 19.5 : 15.5}px ui-monospace, SFMono-Regular, Menlo, monospace`
-    ctx.fillText(centerText, cx, oy + oh * 0.37, ow - 10)
+    fitFontPx(ctx, centerText, 700, MONO_FONT, idealValuePx ?? (r >= 72 ? 24 : 20.5), 14, ow - 8)
+    ctx.fillText(centerText, cx, oy + oh * 0.36)
 
     ctx.fillStyle = pal.oledSubFg
-    ctx.font = `600 ${r >= 72 ? 10 : 9.2}px Inter, system-ui, sans-serif`
-    ctx.fillText(subText, cx, oy + oh * 0.75, ow - 10)
+    fitFontPx(ctx, subText, 600, SANS_FONT, r >= 72 ? 11 : 10.5, 8.5, ow - 8)
+    ctx.fillText(subText, cx, oy + oh * 0.74)
   } else {
-    const ow = dialR * 1.18
-    const oh = dialR * 0.56
+    const ow = dialR * 1.16
+    const oh = dialR * 0.46
     const ox = cx - ow / 2
-    const oy = cy + dialR * 0.14
+    const oy = Math.max(cy + dialR * 0.19, cy + hubR + 2.85)
     const og = ctx.createLinearGradient(ox, oy, ox, oy + oh)
     og.addColorStop(0, pal.oledTop)
     og.addColorStop(1, pal.oledBot)
@@ -1743,11 +1823,11 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
       ctx.save()
       drawRoundedRectPath(ctx, ox, oy, ow, oh, 5)
       ctx.clip()
-      const innerShadow = ctx.createLinearGradient(ox, oy, ox, oy + 4)
-      innerShadow.addColorStop(0, 'rgba(15, 23, 42, 0.14)')
+      const innerShadow = ctx.createLinearGradient(ox, oy, ox, oy + 2)
+      innerShadow.addColorStop(0, 'rgba(15, 23, 42, 0.07)')
       innerShadow.addColorStop(1, 'rgba(15, 23, 42, 0)')
       ctx.fillStyle = innerShadow
-      ctx.fillRect(ox, oy, ow, 4)
+      ctx.fillRect(ox, oy, ow, 2)
       ctx.beginPath()
       ctx.moveTo(ox + 3, oy + oh - 0.8)
       ctx.lineTo(ox + ow - 3, oy + oh - 0.8)
@@ -1762,9 +1842,6 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     ctx.strokeStyle = pal.oledBorder
     ctx.stroke()
 
-    const valLen = centerText.length
-    const baseValPx = dialR >= 38 ? 12.5 : 10.8
-    const valPx = valLen >= 6 ? Math.max(9.2, baseValPx * 0.84) : baseValPx
     const oledValueColor =
       !isLocal && !pal.isAAA && warnStart !== null && v >= warnStart
         ? accentColor
@@ -1773,44 +1850,43 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
     ctx.fillStyle = oledValueColor
-    ctx.font = `700 ${valPx.toFixed(1)}px ui-monospace, SFMono-Regular, Menlo, monospace`
-    ctx.fillText(centerText, cx, oy + oh * (topSub ? 0.33 : 0.5), ow - 8)
-
-    if (topSub) {
-      ctx.fillStyle = pal.oledSubFg
-      ctx.font = `600 ${dialR >= 38 ? 9.2 : 8.8}px ui-monospace, SFMono-Regular, Menlo, monospace`
-      ctx.fillText(topSub, cx, oy + oh * 0.76, ow - 8)
-    }
+    fitFontPx(ctx, centerText, 700, MONO_FONT, idealValuePx ?? (r >= 52 ? 18.5 : 16), 11, ow - 8)
+    ctx.fillText(centerText, cx, oy + oh * 0.52)
   }
 
-  // 10. Subtle Feathered Domed Sapphire Crystal Reflection (glare alpha <= 0.08 over numeral ring)
+  // 10. Subtle Feathered Domed Sapphire Crystal Reflection (strictly upper crescent y < cy - 0.15*dialR, softAlpha <= 0.055)
   if (pal.glassGlare > 0) {
-    const softAlpha = Math.min(0.08, pal.glassGlare * 0.28)
+    const softAlpha = Math.min(0.055, pal.glassGlare * 0.18)
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(cx - dialR, cy - dialR, dialR * 2, dialR * 0.85)
+    ctx.clip()
     const dome = ctx.createLinearGradient(
-      cx - dialR * 0.7,
+      cx - dialR * 0.65,
       cy - dialR,
-      cx + dialR * 0.25,
-      cy - dialR * 0.05
+      cx + dialR * 0.2,
+      cy - dialR * 0.18
     )
-    dome.addColorStop(0, `rgba(255, 255, 255, ${(softAlpha * 1.4).toFixed(3)})`)
-    dome.addColorStop(0.32, `rgba(255, 255, 255, ${softAlpha.toFixed(3)})`)
-    dome.addColorStop(0.55, 'rgba(255, 255, 255, 0)')
+    dome.addColorStop(0, `rgba(255, 255, 255, ${(softAlpha * 1.25).toFixed(3)})`)
+    dome.addColorStop(0.45, `rgba(255, 255, 255, ${softAlpha.toFixed(3)})`)
+    dome.addColorStop(0.92, 'rgba(255, 255, 255, 0)')
     ctx.beginPath()
     ctx.ellipse(
       cx - dialR * 0.06,
-      cy - dialR * 0.62,
-      dialR * 0.92,
-      dialR * 0.42,
-      -0.22,
+      cy - dialR * 0.68,
+      dialR * 0.88,
+      dialR * 0.34,
+      -0.18,
       0,
       Math.PI * 2
     )
     ctx.fillStyle = dome
     ctx.fill()
+    ctx.restore()
 
     ctx.beginPath()
     ctx.arc(cx, cy, dialR - 1.5, toRad(202), toRad(292))
-    ctx.strokeStyle = `rgba(255, 255, 255, ${Math.min(0.32, pal.glassGlare * 0.95).toFixed(3)})`
+    ctx.strokeStyle = `rgba(255, 255, 255, ${Math.min(0.28, pal.glassGlare * 0.85).toFixed(3)})`
     ctx.lineWidth = 1.3
     ctx.lineCap = 'round'
     ctx.stroke()
@@ -1818,7 +1894,7 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
     ctx.beginPath()
     ctx.arc(cx, cy, dialR - 2.2, toRad(22), toRad(88))
     ctx.strokeStyle = pal.arColor
-    ctx.lineWidth = 2.2
+    ctx.lineWidth = 2.0
     ctx.lineCap = 'round'
     ctx.stroke()
   }
@@ -1827,7 +1903,27 @@ function drawPhotorealGauge(ctx: CanvasRenderingContext2D, opts: DrawGaugeParams
 
   // 11. Engraved Faceplate Barrel Title / AAA Status Pill anchored cleanly ABOVE bezel (zero needle collision!)
   if (!isMain && subText) {
-    drawBarrelCapBadge(ctx, cx, cy - r - 10, subText, pal, accentColor, aaaBadge)
+    drawBarrelCapBadge(
+      ctx,
+      cx + capBadgeOffsetX,
+      cy - r - 10 + capBadgeOffsetY,
+      subText,
+      pal,
+      accentColor,
+      aaaBadge
+    )
+  }
+
+  // 12. Engraved Faceplate Sub-Dial Bottom Slot (Live countdown / local cost, strictly outside OLED!)
+  if (!isMain && bottomSub) {
+    ctx.save()
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillStyle = pal.oledSubFg
+    const maxBottomW = bottomSubMaxW ?? Math.max(92, r * 2.1)
+    fitFontPx(ctx, bottomSub, 600, MONO_FONT, r >= 52 ? 11 : 10.5, 9.5, maxBottomW)
+    ctx.fillText(bottomSub, cx, cy + r + 11)
+    ctx.restore()
   }
 }
 
@@ -1960,25 +2056,44 @@ function drawLiveCluster(
 
   const isWide = w >= 528
   const isCompactWide = isWide && w < 590
+  const isFlatRing = pal.isTerminal || pal.isAAA
   const cx = w / 2
-  const maxMainR = isWide
-    ? isCompactWide
-      ? 68
-      : 80
-    : Math.min(64, Math.floor((w - 20) * 0.195))
-  const mainR = Math.max(48, maxMainR)
-  const subR = isWide
-    ? isCompactWide
-      ? 47
-      : 55
-    : Math.max(36, Math.round(mainR * 0.7))
-  const mainY = isWide ? Math.round(h * 0.54) : Math.round(h * 0.57)
-  const subY = mainY + (isWide ? 14 : 12)
-  const subOff = isWide
-    ? isCompactWide
-      ? 106
-      : 125
-    : mainR + subR - 8
+  const mainR = isFlatRing
+    ? isWide
+      ? isCompactWide
+        ? 64
+        : 76
+      : clampNumber(Math.round((w - 10) * 0.182), 50, 56)
+    : isWide
+      ? isCompactWide
+        ? 72
+        : 82
+      : clampNumber(Math.floor((w - 10) * 0.2), 54, 68)
+  const maxSafeSubR = isFlatRing
+    ? Math.max(32, Math.floor((w / 2 - mainR - 8) / 2))
+    : Math.max(34, Math.floor((w / 2 - mainR + 6) / 2))
+  const subR = isFlatRing
+    ? isWide
+      ? isCompactWide
+        ? 46
+        : 52
+      : Math.min(42, maxSafeSubR)
+    : isWide
+      ? isCompactWide
+        ? 50
+        : 56
+      : w < 330
+        ? Math.min(46, maxSafeSubR)
+        : 46
+  const mainY = isWide ? Math.round(h * 0.52) : Math.round(h * 0.54)
+  const subY = mainY + (isWide && !isCompactWide ? 14 : 12)
+  const subOff = isFlatRing
+    ? mainR + subR + 4
+    : isWide
+      ? isCompactWide
+        ? 112
+        : 128
+      : mainR + subR - 8
 
   const q5Mode = liveData?.q5Mode ?? 'percent'
   const q7Mode = liveData?.q7Mode ?? 'percent'
@@ -1986,12 +2101,14 @@ function drawLiveCluster(
   const { warnStart, redStart } = resolveThresholdFractions(alertPct)
 
   if (isWide && liveData) {
-    const rawWingW = Math.floor((w - (subOff + subR) * 2 - 36) / 2)
+    const wingPad = w >= 610 ? 10 : 9
+    const wingGap = w >= 610 ? 8 : 7
+    const rawWingW = Math.floor((w - (subOff + subR) * 2 - (wingPad + wingGap) * 2) / 2)
     const wingW = Math.min(128, rawWingW)
     if (wingW >= 88) {
       drawTelemetryWing(
         ctx,
-        14,
+        wingPad,
         Math.max(42, mainY - 56),
         wingW,
         118,
@@ -2006,7 +2123,7 @@ function drawLiveCluster(
       )
       drawTelemetryWing(
         ctx,
-        w - wingW - 14,
+        w - wingW - wingPad,
         Math.max(42, mainY - 56),
         wingW,
         118,
@@ -2028,6 +2145,10 @@ function drawLiveCluster(
 
   const tpsCeiling = Math.max(240, Math.ceil(cur.tps / 60) * 60)
   const tNorm = clampNumber(cur.tps / tpsCeiling, 0, 1)
+  const subIdealPx = isWide && !isCompactWide ? 18.5 : 16
+  const subBottomMaxW = isWide ? 118 : 96
+  const aaaNarrowBadgeDx = 0
+  const aaaNarrowBadgeDy = !isWide && pal.showTextStatusTags ? -2 : 0
 
   // Left 5h sub-barrel
   drawPhotorealGauge(ctx, {
@@ -2035,11 +2156,11 @@ function drawLiveCluster(
     cy: subY,
     r: subR,
     valueNorm: q5Mode === 'na' ? 0 : cur.q5 / 100,
-    startDeg: DEFAULT_START_DEG,
-    endDeg: DEFAULT_END_DEG,
+    startDeg: RENDER_START_DEG,
+    endDeg: RENDER_END_DEG,
     pal,
     majorCount: 4,
-    minorPerMajor: 3,
+    minorPerMajor: subR < 50 ? 2 : 3,
     maxNum: q5Mode === 'percent' ? 100 : null,
     warnStart: q5Mode === 'percent' ? warnStart : null,
     redStart: q5Mode === 'percent' ? redStart : null,
@@ -2051,7 +2172,12 @@ function drawLiveCluster(
           ? liveData?.q5LocalText || 'LOC'
           : `${Math.round(cur.q5)}%`,
     subText: q5Mode === 'na' ? '5h · N/A' : q5Mode === 'local' ? '5h·LOC' : '5h',
-    topSub: q5Mode === 'na' ? null : liveData?.q5SubText || null,
+    topSub: null,
+    bottomSub: q5Mode === 'na' ? null : liveData?.q5SubText || null,
+    bottomSubMaxW: subBottomMaxW,
+    capBadgeOffsetX: -aaaNarrowBadgeDx,
+    capBadgeOffsetY: aaaNarrowBadgeDy,
+    idealValuePx: subIdealPx,
     isMain: false,
     isLocal: q5Mode === 'local',
     isNa: q5Mode === 'na',
@@ -2065,11 +2191,11 @@ function drawLiveCluster(
     cy: subY,
     r: subR,
     valueNorm: q7Mode === 'na' ? 0 : cur.q7 / 100,
-    startDeg: DEFAULT_START_DEG,
-    endDeg: DEFAULT_END_DEG,
+    startDeg: RENDER_START_DEG,
+    endDeg: RENDER_END_DEG,
     pal,
     majorCount: 4,
-    minorPerMajor: 3,
+    minorPerMajor: subR < 50 ? 2 : 3,
     maxNum: q7Mode === 'percent' ? 100 : null,
     warnStart: q7Mode === 'percent' ? warnStart : null,
     redStart: q7Mode === 'percent' ? redStart : null,
@@ -2081,7 +2207,12 @@ function drawLiveCluster(
           ? liveData?.q7LocalText || 'LOC'
           : `${Math.round(cur.q7)}%`,
     subText: q7Mode === 'na' ? `${q7Title} · N/A` : q7Mode === 'local' ? `${q7Title}·LOC` : q7Title,
-    topSub: q7Mode === 'na' ? null : liveData?.q7SubText || null,
+    topSub: null,
+    bottomSub: q7Mode === 'na' ? null : liveData?.q7SubText || null,
+    bottomSubMaxW: subBottomMaxW,
+    capBadgeOffsetX: aaaNarrowBadgeDx,
+    capBadgeOffsetY: aaaNarrowBadgeDy,
+    idealValuePx: subIdealPx,
     isMain: false,
     isLocal: q7Mode === 'local',
     isNa: q7Mode === 'na',
@@ -2089,15 +2220,13 @@ function drawLiveCluster(
   })
 
   // Center Hero TPS Tachometer Barrel (Z-Index highest)
-  const liveCostSuffix =
-    !isWide && liveData?.liveCostText ? `tok/s · ${liveData.liveCostText}` : 'tok/s'
   drawPhotorealGauge(ctx, {
     cx,
     cy: mainY,
     r: mainR,
     valueNorm: tNorm,
-    startDeg: DEFAULT_START_DEG,
-    endDeg: DEFAULT_END_DEG,
+    startDeg: RENDER_START_DEG,
+    endDeg: RENDER_END_DEG,
     pal,
     majorCount: 6,
     minorPerMajor: 4,
@@ -2106,8 +2235,9 @@ function drawLiveCluster(
     redStart: 0.84,
     accentColor: tNorm >= 0.84 ? pal.crit : tNorm >= 0.72 ? pal.warn : pal.accent,
     centerText: cur.tps.toFixed(1),
-    subText: liveCostSuffix,
+    subText: 'tok/s',
     topSub: null,
+    idealValuePx: isWide && !isCompactWide ? 24 : isWide ? 22 : 20.5,
     isMain: true,
     isLocal: false
   })
@@ -2130,19 +2260,20 @@ function drawQuotaCluster(
   const q5Sev = classifyCockpitGaugeSeverity(cur.q5, q5Mode, alertPct)
   const q7Sev = classifyCockpitGaugeSeverity(cur.q7, q7Mode, alertPct)
 
-  const r = Math.max(30, Math.min(52, Math.floor(Math.min(w * 0.195, (h - 24) * 0.42))))
+  const r = Math.max(30, Math.min(58, Math.floor(Math.min(w * 0.215, (h - 28) * 0.44))))
   const cy = Math.round(h * 0.58)
+  const idealPx = h < 145 ? 16 : 18
 
   drawPhotorealGauge(ctx, {
-    cx: Math.round(w * 0.28),
+    cx: Math.round(w * 0.27),
     cy,
     r,
     valueNorm: q5Mode === 'na' ? 0 : cur.q5 / 100,
-    startDeg: DEFAULT_START_DEG,
-    endDeg: DEFAULT_END_DEG,
+    startDeg: RENDER_START_DEG,
+    endDeg: RENDER_END_DEG,
     pal,
     majorCount: 4,
-    minorPerMajor: 3,
+    minorPerMajor: r < 50 ? 2 : 3,
     maxNum: q5Mode === 'percent' ? 100 : null,
     warnStart: q5Mode === 'percent' ? warnStart : null,
     redStart: q5Mode === 'percent' ? redStart : null,
@@ -2159,7 +2290,9 @@ function drawQuotaCluster(
         : q5Mode === 'local'
           ? '5h·LOC'
           : quotaData?.q5Title || '5h',
-    topSub: q5Mode === 'na' ? null : quotaData?.q5SubText || null,
+    topSub: null,
+    bottomSub: null,
+    idealValuePx: idealPx,
     isMain: false,
     isLocal: q5Mode === 'local',
     isNa: q5Mode === 'na',
@@ -2167,15 +2300,15 @@ function drawQuotaCluster(
   })
 
   drawPhotorealGauge(ctx, {
-    cx: Math.round(w * 0.72),
+    cx: Math.round(w * 0.73),
     cy,
     r,
     valueNorm: q7Mode === 'na' ? 0 : cur.q7 / 100,
-    startDeg: DEFAULT_START_DEG,
-    endDeg: DEFAULT_END_DEG,
+    startDeg: RENDER_START_DEG,
+    endDeg: RENDER_END_DEG,
     pal,
     majorCount: 4,
-    minorPerMajor: 3,
+    minorPerMajor: r < 50 ? 2 : 3,
     maxNum: q7Mode === 'percent' ? 100 : null,
     warnStart: q7Mode === 'percent' ? warnStart : null,
     redStart: q7Mode === 'percent' ? redStart : null,
@@ -2192,7 +2325,9 @@ function drawQuotaCluster(
         : q7Mode === 'local'
           ? '7d·LOC'
           : quotaData?.q7Title || '7d',
-    topSub: q7Mode === 'na' ? null : quotaData?.q7SubText || null,
+    topSub: null,
+    bottomSub: null,
+    idealValuePx: idealPx,
     isMain: false,
     isLocal: q7Mode === 'local',
     isNa: q7Mode === 'na',
@@ -2270,7 +2405,17 @@ export function createCockpitGaugeController(
       (mode === 'live' ? 340 : 320)
 
     const logicalW = Math.max(240, Math.round(hostWidth))
-    const logicalH = mode === 'live' ? (logicalW >= 528 ? 216 : 192) : 154
+    let logicalH: number
+    if (mode === 'live') {
+      logicalH = logicalW >= 528 ? 216 : 198
+    } else {
+      const rectH =
+        typeof canvas.getBoundingClientRect === 'function'
+          ? canvas.getBoundingClientRect().height
+          : 0
+      const measuredH = rectH > 0 ? rectH : canvas.clientHeight > 0 ? canvas.clientHeight : 0
+      logicalH = measuredH >= 96 ? Math.round(measuredH) : 154
+    }
     const pixelW = Math.round(logicalW * dpr)
     const pixelH = Math.round(logicalH * dpr)
 
@@ -2278,9 +2423,11 @@ export function createCockpitGaugeController(
       canvas.width = pixelW
       canvas.height = pixelH
     }
-    const nextStyleH = `${logicalH}px`
-    if (canvas.style && canvas.style.height !== nextStyleH) {
-      canvas.style.height = nextStyleH
+    if (mode === 'live') {
+      const nextStyleH = `${logicalH}px`
+      if (canvas.style && canvas.style.height !== nextStyleH) {
+        canvas.style.height = nextStyleH
+      }
     }
 
     const pal = getInternalPalette(theme, isLight)

@@ -382,9 +382,14 @@ describe('Cockpit Light-Mode Surface Polish (Scheme A: All-Light Zero Black Slab
           )
         }
       }
-      const quotaLocalSub = quotaRec.textDraws.find((d) => d.text === '$2.10')
-      assert.ok(quotaLocalSub, `${cfg.label} Quotas 5h·LOC must draw local cost sub-label`)
-      assert.equal(String(quotaLocalSub.fillStyle).toLowerCase(), '#334155')
+      const quotaLocalVal = quotaRec.textDraws.find((d) => d.text === '420K')
+      assert.ok(quotaLocalVal, `${cfg.label} Quotas 5h·LOC must draw single-line local token readout`)
+      assert.equal(String(quotaLocalVal.fillStyle).toLowerCase(), '#0f172a')
+      assert.equal(
+        quotaRec.textDraws.some((d) => d.text === '2d 14h' || d.text === '$2.10'),
+        false,
+        `${cfg.label} Quotas twin-barrels must omit inside-dial topSub duplication`
+      )
     }
   })
 
