@@ -1607,7 +1607,7 @@ function renderLiveView(
             </div>
             <div class="tp-cockpit-narrow-telemetry">
               <span>${escapeHtml(msg.peakLabel)} ${tps.peakTps.toFixed(1)}/s · ${escapeHtml(msg.avgLabel)} ${tps.avgTps.toFixed(1)}/s</span>
-              <span>${formatTokens(tokens.total)} tok</span>
+              <span><span class="tp-cockpit-narrow-cost" title="${escapeHtml(msg.liveCostLabel)}">${renderCostInlineHtml(tokens, msg)}</span> · ${formatTokens(tokens.total)} tok</span>
             </div>
           </div>
         </div>
