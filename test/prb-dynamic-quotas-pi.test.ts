@@ -828,16 +828,16 @@ describe('PR-B Block 1 | 14-provider dynamic quotas consumption, zero-fake-zero,
       'Grok weekly-only card must render exactly 1 progressbar (7d only, no empty 5h bar)'
     )
     assert.equal(
-      /5h[\s·-]*LOC/i.test(grokCard.html),
+      /5h[\s·-]*LOC|5h local est\./i.test(grokCard.html),
       false,
-      'Grok weekly-only card must never mislabel 5h as 5h-LOC / 5h·LOC'
+      'Grok weekly-only card must never mislabel 5h as 5h-LOC / 5h local est.'
     )
     assert.equal(
       grokCard.html.includes('data-tp-meter-window="5h"'),
       false,
       'Grok weekly-only card must not render an empty 5h window bar'
     )
-    assert.match(grokCard.html, /Weekly-only/i, 'Grok weekly-only card must show Weekly-only')
+    assert.match(grokCard.html, /Official:\s*weekly only/i, 'Grok weekly-only card must show Official: weekly only')
 
     // Contrast: Codex still keeps local tracking strip and 5h-LOC fallback
     const codexSnap = quotasSnap.providers.find((p) => p.provider === 'codex')!

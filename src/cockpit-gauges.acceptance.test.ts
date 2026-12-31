@@ -1809,10 +1809,11 @@ describe('Cockpit Gauges C: Flat Live HUD, Quotas Precision Meters, 2s In-Place 
     assert.ok(html.includes('data-tp-quota-pool="antigravity:claude-and-gpt-models"'))
     assert.ok(html.includes('data-tp-quota-pool="antigravity:gemini-models"'))
 
-    // Codex weekly-only shows 5h·LOC dashed row (never fake 0%) + official 78% 7d bar
+    // Codex weekly-only shows 5h local est. dashed row (never fake 0%) + official 78% 7d bar
     const codexSection = html.match(/<section[^>]*data-provider="codex"[\s\S]*?<\/section>/)?.[0] ?? ''
-    assert.ok(codexSection.includes('5h·LOC'), 'Codex missing 5h must render 5h·LOC dashed local row')
-    assert.ok(codexSection.includes('tp-local-dash'), 'Codex 5h·LOC must use dashed local separator')
+    assert.ok(codexSection.includes('5h local est.'), 'Codex missing 5h must render 5h local est. dashed local row')
+    assert.ok(codexSection.includes('data-tp-quota-5h-mode="local"'), 'Codex missing 5h must mark data-tp-quota-5h-mode="local"')
+    assert.ok(codexSection.includes('tp-local-dash'), 'Codex 5h local est. must use dashed local separator')
     assert.equal(codexSection.includes('aria-valuenow="0"'), false, 'Codex missing 5h MUST NEVER render fake 0% bar')
     assert.ok(codexSection.includes('aria-valuenow="78"'), 'Codex 7d bar must preserve official 78%')
 

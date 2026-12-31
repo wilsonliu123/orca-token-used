@@ -409,7 +409,7 @@ describe('Axis 3 | Complete Live Upper HUD, Compact Rates, Sparkline Signature &
     assert.equal(htmlNoAlert.includes('tp-meter-threshold'), false, 'Threshold marker must be hidden when alertPercent === 0')
   })
 
-  test('Single-window Grok/OpenCode Go renders exactly 1 bar (no empty 5h N/A bar); Codex renders 5h·LOC dashed + 7d bar; Local fallback renders dual dashed rows', () => {
+  test('Single-window Grok/OpenCode Go renders exactly 1 bar (no empty 5h N/A bar); Codex renders 5h local est. dashed + 7d bar; Local fallback renders dual dashed rows', () => {
     const now = Date.UTC(2026, 11, 28, 14, 22, 10)
     const snap = makeSnapshot({ generatedAt: now })
     const renderLiveForPin = (pin: string | null, customSnap = snap) =>
@@ -439,6 +439,7 @@ describe('Axis 3 | Complete Live Upper HUD, Compact Rates, Sparkline Signature &
     const grokHtml = renderLiveForPin('grok')
     assert.equal((grokHtml.match(/role="progressbar"/g) ?? []).length, 1, 'Grok single-window in Live HUD must render exactly 1 meter bar')
     assert.equal(grokHtml.includes('5h·LOC'), false, 'Grok without local tracking must never show 5h·LOC')
+    assert.equal(grokHtml.includes('5h local est.'), false, 'Grok without local tracking must never show 5h local est.')
     assert.equal(/5h\s*·\s*N\/A/.test(grokHtml), false, 'Grok single-window must not render empty 5h N/A bar')
 
     const opencodeHtml = renderLiveForPin('opencode-go')
@@ -446,7 +447,9 @@ describe('Axis 3 | Complete Live Upper HUD, Compact Rates, Sparkline Signature &
     assert.ok(opencodeHtml.includes('30d'), 'OpenCode Go monthly-only must display 30d label')
 
     const codexHtml = renderLiveForPin('codex')
-    assert.ok(codexHtml.includes('5h·LOC'), 'Codex weekly-only must display 5h·LOC dashed local row')
+    assert.ok(codexHtml.includes('5h local est.'), 'Codex weekly-only must display 5h local est. dashed local row')
+    assert.ok(codexHtml.includes('data-tp-quota-5h-mode="local"'), 'Codex 5h local row must keep data-tp-quota-5h-mode="local"')
+    assert.equal(codexHtml.includes('5h·LOC'), false, 'Legacy 5h·LOC label must not appear')
     assert.equal((codexHtml.match(/tp-local-dash/g) ?? []).length, 1, 'Codex weekly-only must render 1 dashed local row')
     assert.equal((codexHtml.match(/role="progressbar"/g) ?? []).length, 1, 'Codex weekly-only must render 1 official 7d bar')
 
@@ -630,7 +633,7 @@ describe('Axis 4 | Provider Dropdown High-Frequency Preservation, Focus A11y & G
 })
 
 describe('Axis 5 | Quotas 14 Providers, 6 Shapes, 10 States, Zero-Fake-Zero & Tooltips', () => {
-  test('Zero-Fake-Zero across 14 providers: Grok single-window renders 1 bar + Weekly-only without 5h/5h·LOC; 30d 100% has .is-limit; Local-Only keeps charts; multi-account pill & details are siblings', () => {
+  test('Zero-Fake-Zero across 14 providers: Grok single-window renders 1 bar + Official: weekly only without 5h/5h local est.; 30d 100% has .is-limit; Local-Only keeps charts; multi-account pill is sole toggle', () => {
     const now = Date.UTC(2026, 11, 28, 14, 22, 10)
     const msg = getMessages('en')
     const all14: QuotaProviderSnapshot[] = [
@@ -693,8 +696,10 @@ describe('Axis 5 | Quotas 14 Providers, 6 Shapes, 10 States, Zero-Fake-Zero & To
     const grokCard = findCard('Grok')
     assert.equal((grokCard.match(/role="progressbar"/g) ?? []).length, 1, 'Grok card must render exactly 1 7d progressbar')
     assert.equal(grokCard.includes('5h·LOC'), false, 'Grok card must never show 5h·LOC')
+    assert.equal(grokCard.includes('5h local est.'), false, 'Grok card must never show 5h local est.')
     assert.equal(grokCard.includes('tp-quota-local-strip'), false, 'Grok card must not show local strip')
-    assert.ok(grokCard.includes('Weekly-only'), 'Grok card must show Weekly-only hint')
+    assert.ok(grokCard.includes('Official: weekly only'), 'Grok card must show Official: weekly only hint')
+    assert.equal(grokCard.includes('No 5h limit'), false, 'Grok card must not show contradictory No 5h limit wording')
 
     const opencodeCard = findCard('OpenCode Go')
     assert.ok(opencodeCard.includes('30d'), 'OpenCode Go must display 30d')
@@ -706,12 +711,14 @@ describe('Axis 5 | Quotas 14 Providers, 6 Shapes, 10 States, Zero-Fake-Zero & To
       assert.ok(c.length > 0, `Card for ${noLocalName} must exist`)
       assert.equal(c.includes('tp-quota-local-strip'), false, `${noLocalName} must not render .tp-quota-local-strip`)
       assert.equal(c.includes('5h·LOC'), false, `${noLocalName} must not render 5h·LOC`)
+      assert.equal(c.includes('5h local est.'), false, `${noLocalName} must not render 5h local est.`)
     }
 
     const claudeCard = findCard('Claude')
     assert.ok(claudeCard.includes('tp-quota-acct-scope-pill'), 'Multi-account Claude must render [xN] pill')
-    assert.ok(claudeCard.includes('<details'), 'Multi-account Claude must render <details>')
-    assert.equal(/<details[\s\S]*tp-quota-acct-scope-pill[\s\S]*<\/details>/.test(claudeCard), false, '[xN] pill and <details> must be siblings, never nested')
+    assert.ok(claudeCard.includes('aria-controls="tp-quota-accounts-claude"'), '[xN] pill must bind aria-controls to accounts panel')
+    assert.ok(claudeCard.includes('data-quota-acct-panel="quotas:accounts:claude"'), 'Multi-account Claude must render sibling accounts panel')
+    assert.equal(claudeCard.includes('<details'), false, 'Duplicate <details> Accounts summary row must be removed')
 
     const agCard = findCard('Antigravity')
     assert.ok(agCard.includes('tp-quota-card-multi-pool'), 'Multi-pool Antigravity must carry .tp-quota-card-multi-pool')
@@ -859,5 +866,264 @@ describe('Axis 8 | Manifest & IPC Red Lines (needsReconsent=false)', () => {
     const liveViewMatch = APP_SRC.match(/function renderLiveView\([\s\S]*?^function /m)
     assert.ok(liveViewMatch, 'renderLiveView must exist')
     assert.equal(/activity5h|daily7d|modelMix7d/.test(liveViewMatch[0]), false, 'Live view must never read fields stripped by sliceDashboardSnapshotForView')
+  })
+})
+
+describe('Axis 9 | Round 2 User-Perspective P1 + P2 Refinements', () => {
+  test('P1 #1 & #4: RUN count equals WORKING count, LIVE RACE omits duplicate count, leader banner & 25/50/75 ruler marks & outer agents header are removed while crown & festive hooks stay', () => {
+    const now = Date.UTC(2026, 11, 28, 14, 22, 10)
+    const snap = makeSnapshot({ generatedAt: now })
+    const html = renderDashboardShellHtml({
+      snap,
+      tab: 'live',
+      scope: 'all',
+      locale: 'en',
+      theme: 'orca',
+      lastPeriodTab: 'day',
+      statsBreakdown: 'agent',
+      sourceFilter: 'all',
+      selectedLiveAgentKey: null,
+      liveDetailAgent: null,
+      liveBotFilter: { kind: 'all' },
+      pinnedTipSessionKey: null,
+      isRefreshing: false,
+      isRefreshingQuotas: false,
+      isSyncingPricing: false,
+      quotasError: null,
+      collapsedGroups: {},
+      cockpitPinnedSourceId: null,
+      cockpitProviderMenuOpen: false,
+      nowMs: now
+    })
+
+    // Snapshot has 2 working + 1 waiting root agents -> RUN must be 2, matching WORKING (2)
+    assert.ok(html.includes('data-tp-run-count="2"'), 'HUD RUN pill must count working agents only (2)')
+    assert.ok(html.includes('2 RUN'), 'HUD RUN pill text must display 2 RUN')
+    assert.equal(html.includes('3 RUN'), false, 'HUD RUN pill must not include waiting agents')
+    assert.match(html, /WORKING\s*\(2\)/i, 'Collapsible WORKING group must show (2)')
+    assert.equal(/LIVE RACE\s*·\s*\d+/.test(html), false, 'LIVE RACE header must omit duplicate count')
+    assert.equal(html.includes('tp-race-leader-row'), false, 'Duplicate leader banner must be removed')
+    assert.equal(html.includes('tp-race-ruler-mark'), false, '25%/50%/75% ruler percentage marks must be removed')
+    assert.ok(html.includes('tp-race-ruler-start') && html.includes('tp-race-ruler-finish'), 'START and FINISH ruler labels must remain')
+    assert.ok(html.includes('tp-race-crown'), 'Lead car crown on track must remain')
+    assert.equal(html.includes('ACTIVE &amp; RECENT AGENTS'), false, 'Duplicate outer ACTIVE & RECENT AGENTS header must be removed')
+  })
+
+  test('P1 #2 & #3: 6-locale Hit %, Live cost label, partial cost * hover/focus tooltip, hairline divider, and 6-locale 5h local est. + Official weekly only', () => {
+    const now = Date.UTC(2026, 11, 28, 14, 22, 10)
+    const snap = makeSnapshot({
+      generatedAt: now,
+      periods: {
+        all: {
+          day: {
+            ...makePeriod(14.86, 4_920_000),
+            tokens: { ...makePeriod(14.86, 4_920_000).tokens, hasUnpricedCost: true }
+          },
+          week: makePeriod(),
+          month: makePeriod()
+        },
+        worktree: { day: makePeriod(), week: makePeriod(), month: makePeriod() }
+      }
+    })
+
+    const expectedHit: Record<string, string> = {
+      'zh-TW': '命中 79%',
+      'zh-CN': '命中 79%',
+      en: 'Hit 79%',
+      ja: 'ヒット 79%',
+      ko: '적중 79%',
+      cs: 'Zásah 79%'
+    }
+    const expected5hLocal: Record<string, string> = {
+      'zh-TW': '5h 本機估算',
+      'zh-CN': '5h 本机估算',
+      en: '5h local est.',
+      ja: '5h ローカル推定',
+      ko: '5h 로컬 추정',
+      cs: '5h lokální odhad'
+    }
+    const expectedLivePrefix: Record<string, string> = {
+      'zh-TW': '本次',
+      'zh-CN': '本次',
+      en: 'Live',
+      ja: '今回',
+      ko: '현재',
+      cs: 'Živě'
+    }
+
+    for (const loc of ['zh-TW', 'zh-CN', 'en', 'ja', 'ko', 'cs'] as const) {
+      const msg = getMessages(loc)
+      const html = renderDashboardShellHtml({
+        snap,
+        tab: 'live',
+        scope: 'all',
+        locale: loc,
+        theme: 'orca',
+        lastPeriodTab: 'day',
+        statsBreakdown: 'agent',
+        sourceFilter: 'all',
+        selectedLiveAgentKey: null,
+        liveDetailAgent: null,
+        liveBotFilter: { kind: 'all' },
+        pinnedTipSessionKey: null,
+        isRefreshing: false,
+        isRefreshingQuotas: false,
+        isSyncingPricing: false,
+        quotasError: null,
+        collapsedGroups: {},
+        cockpitPinnedSourceId: 'codex',
+        cockpitProviderMenuOpen: false,
+        nowMs: now
+      })
+      assert.ok(html.includes(expectedHit[loc]), `${loc}: Live HUD must display "${expectedHit[loc]}"`)
+      assert.ok(html.includes(`${msg.cacheShort} 506.4K`), `${loc}: Legend must preserve Cache volume label`)
+      assert.ok(html.includes(`class="tp-live-active-lbl">${expectedLivePrefix[loc]}</span>`), `${loc}: Active cost must show short label prefix`)
+      assert.ok(html.includes('$14.86*'), `${loc}: Partial cost asterisk must render`)
+      assert.ok(
+        html.includes(`data-tooltip="${msg.costPartialTooltip}"`) && html.includes('tabindex="0"'),
+        `${loc}: Partial cost * must expose hover/focus tooltip & tabindex=0`
+      )
+      assert.ok(html.includes(expected5hLocal[loc]), `${loc}: Codex 5h local est. must localize as "${expected5hLocal[loc]}"`)
+      assert.equal(html.includes('5h·LOC'), false, `${loc}: Legacy 5h·LOC must not appear`)
+      assert.equal(/No 5h limit|無 5 小時上限|无 5 小时上限|5時間枠なし|5시간 한도 없음|bez 5h limitu/i.test(html), false, `${loc}: Contradictory No 5h limit wording must be removed`)
+    }
+
+    // Hairline + >=8px separation between meters and tricolor token bar
+    const tokenBarCss = CSS_SRC.match(/\.tp-cockpit-token-bar\s*\{([^}]+)\}/)?.[1] ?? ''
+    assert.match(tokenBarCss, /border-top:\s*1px\s+solid\s+var\(--tp-border\)/, '.tp-cockpit-token-bar must have 1px hairline divider')
+    assert.match(tokenBarCss, /padding:\s*8px\s+0\s+0/, '.tp-cockpit-token-bar must have >=8px top padding separation')
+  })
+
+  test('P1 #5: Quotas top status bar replaces live status with max-2 +N risk summary when warn/crit exist, respects alertPercent=0, and keeps stale cache time', () => {
+    const now = Date.UTC(2026, 11, 28, 14, 22, 10)
+    const msg = getMessages('en')
+    const snap = makeSnapshot({ generatedAt: now })
+
+    // OpenCode Go 30d 100% (crit), Codex 7d 96% (crit), Claude 5h 88% (warn) => top 2 + non-shrinking "+1"
+    const liveHtml = renderQuotasView(snap, msg, now, {}, false, null)
+    assert.ok(liveHtml.includes('data-tp-quota-risk-summary="1"'), 'Toolbar must render risk summary when warn/crit exist')
+    assert.ok(liveHtml.includes('⚠ OpenCode Go 30d 100% · Codex 7d 96%'), 'Risk summary must list top 2 by severity/pct')
+    assert.ok(liveHtml.includes('class="tp-quota-risk-more">+1</span>'), 'Risk summary must preserve +N overflow in non-shrinking span')
+
+    // alertPercent === 0 disables risk summary
+    const disabledAlertSnap = makeSnapshot({
+      generatedAt: now,
+      quotas: { ...snap.quotas!, alertPercent: 0 }
+    })
+    const noAlertHtml = renderQuotasView(disabledAlertSnap, msg, now, {}, false, null)
+    assert.equal(noAlertHtml.includes('data-tp-quota-risk-summary="1"'), false, 'alertPercent=0 must suppress risk summary')
+    assert.ok(noAlertHtml.includes(msg.quotaSourceLive), 'alertPercent=0 must keep normal live status')
+
+    // Stale cache must still display cache label & relative time
+    const cacheSnap = makeSnapshot({
+      generatedAt: now,
+      quotas: { ...snap.quotas!, source: 'cache', syncedAt: now - 5 * 60_000 }
+    })
+    const cacheHtml = renderQuotasView(cacheSnap, msg, now, {}, false, null)
+    assert.equal(cacheHtml.includes('data-tp-quota-risk-summary="1"'), false, 'Cache source must not hide stale timestamp behind risk summary')
+    assert.ok(cacheHtml.includes(msg.quotaSourceCache) && cacheHtml.includes('5m ago'), 'Stale cache must keep showing cache label and age')
+  })
+
+  test('P2 #6, #7, #8: Quotas card cleanup (email title, sole [xN] toggle, 429 in header), dropdown dots/unified 5h/long/Auto icon, and 900px dense start grid', () => {
+    const now = Date.UTC(2026, 11, 28, 14, 22, 10)
+    const msg = getMessages('en')
+    const snap = makeSnapshot({
+      generatedAt: now,
+      quotas: {
+        ...makeSnapshot({ generatedAt: now }).quotas!,
+        providers: [
+          makeProvider('claude', {
+            accountEmail: 'solo@example.test',
+            session: { usedPercent: 88, windowMinutes: 300, resetsAt: now + 3_600_000, resetDescription: 'in 1h' },
+            weekly: { usedPercent: 61, windowMinutes: 10080, resetsAt: now + 86_400_000, resetDescription: 'in 1d' },
+            local: { window5h: makeLocalWin(640_000, 2.34, 2), window7d: makeLocalWin(4_820_000, 18.6, 0) }
+          }),
+          makeProvider('codex', {
+            session: null,
+            weekly: { usedPercent: 96, windowMinutes: 10080, resetsAt: now + 86_400_000, resetDescription: 'in 1d' }
+          }),
+          makeProvider('grok', {
+            session: null,
+            weekly: { usedPercent: 54, windowMinutes: 10080, resetsAt: now + 86_400_000, resetDescription: 'in 1d' },
+            hasLocalTracking: false
+          }),
+          makeProvider('opencode-go', {
+            session: null,
+            weekly: null,
+            monthly: { usedPercent: 100, windowMinutes: 43200, resetsAt: now + 1_200_000, resetDescription: 'soon' },
+            hasLocalTracking: false
+          })
+        ]
+      }
+    })
+
+    // P2 #6: Single-account email hidden from card body, placed on provider name title; 429 badge inside header
+    const qHtml = renderQuotasView(snap, msg, now, {}, false, null)
+    const claudeCard = qHtml.match(/<section class="tp-quota-card[^"]*" data-provider="claude"[\s\S]*?<\/section>/)?.[0] ?? ''
+    assert.equal(claudeCard.includes('tp-quota-email'), false, 'Single-account card must not render .tp-quota-email row')
+    assert.ok(claudeCard.includes('title="Claude · solo@example.test"'), 'Single-account email must move to provider name title')
+    const claudeHdr = claudeCard.match(/<div class="tp-quota-card-hdr">[\s\S]*?<\/div>\s*(?=<div class="tp-meters")/)?.[0] ?? ''
+    assert.ok(claudeHdr.includes('tp-quota-429-badge'), 'N x 429 badge must render inside card header right')
+    const claudeStrip = claudeCard.match(/<div class="tp-quota-local-strip">[\s\S]*?<\/div>/)?.[0] ?? ''
+    assert.equal(claudeStrip.includes('tp-quota-429-badge'), false, 'N x 429 badge must not remain in bottom local strip')
+
+    // P2 #7: Provider dropdown severity dots, unified "5h / long" readouts, and Auto SVG icon (omitted when pinned)
+    const liveAutoHtml = renderDashboardShellHtml({
+      snap,
+      tab: 'live',
+      scope: 'all',
+      locale: 'en',
+      theme: 'orca',
+      lastPeriodTab: 'day',
+      statsBreakdown: 'agent',
+      sourceFilter: 'all',
+      selectedLiveAgentKey: null,
+      liveDetailAgent: null,
+      liveBotFilter: { kind: 'all' },
+      pinnedTipSessionKey: null,
+      isRefreshing: false,
+      isRefreshingQuotas: false,
+      isSyncingPricing: false,
+      quotasError: null,
+      collapsedGroups: {},
+      cockpitPinnedSourceId: null,
+      cockpitProviderMenuOpen: true,
+      nowMs: now
+    })
+    assert.ok(liveAutoHtml.includes('tp-cockpit-auto-ico'), 'Auto mode button must render inline Auto SVG icon')
+    assert.ok(liveAutoHtml.includes('Auto-selected quota source:'), 'Auto mode button must include localized auto-source tooltip/aria-label')
+    assert.match(liveAutoHtml, /data-tp-cockpit-provider-opt="claude"[\s\S]*?tp-cockpit-dot-warn[\s\S]*?88% \/ 61%/)
+    assert.match(liveAutoHtml, /data-tp-cockpit-provider-opt="codex"[\s\S]*?tp-cockpit-dot-crit[\s\S]*?— \/ 96%/)
+    assert.match(liveAutoHtml, /data-tp-cockpit-provider-opt="grok"[\s\S]*?tp-cockpit-dot-ok[\s\S]*?— \/ 54%/)
+    assert.match(liveAutoHtml, /data-tp-cockpit-provider-opt="opencode-go"[\s\S]*?tp-cockpit-dot-crit[\s\S]*?— \/ 100%/)
+
+    const livePinnedHtml = renderDashboardShellHtml({
+      snap,
+      tab: 'live',
+      scope: 'all',
+      locale: 'en',
+      theme: 'orca',
+      lastPeriodTab: 'day',
+      statsBreakdown: 'agent',
+      sourceFilter: 'all',
+      selectedLiveAgentKey: null,
+      liveDetailAgent: null,
+      liveBotFilter: { kind: 'all' },
+      pinnedTipSessionKey: null,
+      isRefreshing: false,
+      isRefreshingQuotas: false,
+      isSyncingPricing: false,
+      quotasError: null,
+      collapsedGroups: {},
+      cockpitPinnedSourceId: 'claude',
+      cockpitProviderMenuOpen: false,
+      nowMs: now
+    })
+    assert.equal(livePinnedHtml.includes('tp-cockpit-auto-ico'), false, 'Manually pinned mode must omit Auto SVG icon')
+
+    // P2 #8: Quotas wide grid uses align-items: start + grid-auto-flow: row dense
+    const wideGridBlock = CSS_SRC.match(/@container\s*\(min-width:\s*560px\)\s*\{[\s\S]*?\.tp-quota-cards-grid\s*\{([^}]+)\}/)?.[1] ?? ''
+    assert.match(wideGridBlock, /align-items:\s*start/, 'Wide .tp-quota-cards-grid must use align-items: start')
+    assert.match(wideGridBlock, /grid-auto-flow:\s*row\s+dense/, 'Wide .tp-quota-cards-grid must use grid-auto-flow: row dense')
   })
 })

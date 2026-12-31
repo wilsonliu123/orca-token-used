@@ -334,25 +334,43 @@ function renderCostPillHtml(
 ): string {
   const text = formatCostDisplay(cost)
   const tip = getCostDisplayTooltip(cost, msg)
-  const cls = cost.costUnavailable ? 'tp-cost-pill tp-cost-unavailable' : 'tp-cost-pill'
-  const titleAttr = tip ? ` title="${escapeHtml(tip)}"` : ''
-  return `<span class="${cls}"${extraAttrs}${titleAttr}>${text}</span>`
+  const cls = [
+    'tp-cost-pill',
+    cost.costUnavailable ? 'tp-cost-unavailable' : '',
+    tip ? 'tp-cost-has-tip' : ''
+  ]
+    .filter(Boolean)
+    .join(' ')
+  const tipAttrs = tip
+    ? ` tabindex="0" title="${escapeHtml(tip)}" aria-label="${escapeHtml(`${text} (${tip})`)}" data-tooltip="${escapeHtml(tip)}"`
+    : ''
+  return `<span class="${cls}"${extraAttrs}${tipAttrs}>${text}</span>`
 }
 
 function renderCostKpiHtml(cost: CostDisplayInput, msg: UiMessages): string {
   const text = formatCostDisplay(cost)
   const tip = getCostDisplayTooltip(cost, msg)
-  const cls = cost.costUnavailable ? 'tp-kpi-value tp-kpi-cost tp-cost-unavailable' : 'tp-kpi-value tp-kpi-cost'
-  const titleAttr = tip ? ` title="${escapeHtml(tip)}"` : ''
-  return `<div class="${cls}"${titleAttr}>${text}</div>`
+  const cls = [
+    'tp-kpi-value tp-kpi-cost',
+    cost.costUnavailable ? 'tp-cost-unavailable' : '',
+    tip ? 'tp-cost-has-tip' : ''
+  ]
+    .filter(Boolean)
+    .join(' ')
+  const tipAttrs = tip
+    ? ` tabindex="0" title="${escapeHtml(tip)}" aria-label="${escapeHtml(`${text} (${tip})`)}" data-tooltip="${escapeHtml(tip)}"`
+    : ''
+  return `<div class="${cls}"${tipAttrs}>${text}</div>`
 }
 
 function renderCostInlineHtml(cost: CostDisplayInput, msg: UiMessages): string {
   const text = formatCostDisplay(cost)
   const tip = getCostDisplayTooltip(cost, msg)
   if (!tip) return text
-  const clsAttr = cost.costUnavailable ? ' class="tp-cost-unavailable"' : ''
-  return `<span${clsAttr} title="${escapeHtml(tip)}">${text}</span>`
+  const cls = [cost.costUnavailable ? 'tp-cost-unavailable' : '', 'tp-cost-has-tip']
+    .filter(Boolean)
+    .join(' ')
+  return `<span class="${cls}" tabindex="0" title="${escapeHtml(tip)}" aria-label="${escapeHtml(`${text} (${tip})`)}" data-tooltip="${escapeHtml(tip)}">${text}</span>`
 }
 
 function providerLogoHtml(providerLabel: string, agent?: AgentKind): string {
@@ -1167,7 +1185,7 @@ export function renderLiveAgentDetailHtml(
   const cacheHitPct = computeCacheHitPercent(agent.tokens)
   const cacheHitHtml =
     cacheHitPct !== null
-      ? `<span class="tp-cache-hit-group"><span class="tp-cache-hit${cacheHitPct < 50 ? ' tp-cache-hit-low' : ''}" data-io-text="cache-hit">${escapeHtml(msg.cacheShort)} ${cacheHitPct}%</span><span class="tp-aaa-status-tag tp-aaa-status-cache-low" data-io-cache-low="1" data-aaa-cache-low="1"${cacheHitPct < 50 ? '' : ' hidden'}>${escapeHtml(msg.aaaStatusTags.cacheLow)}</span></span>`
+      ? `<span class="tp-cache-hit-group"><span class="tp-cache-hit${cacheHitPct < 50 ? ' tp-cache-hit-low' : ''}" data-io-text="cache-hit">${escapeHtml(msg.cacheHitShort)} ${cacheHitPct}%</span><span class="tp-aaa-status-tag tp-aaa-status-cache-low" data-io-cache-low="1" data-aaa-cache-low="1"${cacheHitPct < 50 ? '' : ' hidden'}>${escapeHtml(msg.aaaStatusTags.cacheLow)}</span></span>`
       : ''
 
   const outWave = renderIoWaveformSvg(agent.outSeries, 'out')
@@ -1460,15 +1478,76 @@ function renderPrecisionMeterBarHtml(params: {
   `
 }
 
+const AUTO_SOURCE_ICON_SVG =
+  '<svg class="tp-cockpit-auto-ico" viewBox="0 0 12 12" width="11" height="11" fill="currentColor" aria-hidden="true"><path d="M6 1l1.15 3.45L10.6 5.6 7.15 6.75 6 10.2 4.85 6.75 1.4 5.6l3.45-1.15L6 1z"/></svg>'
+
+function resolveSourceDotSeverity(src: {
+  mode?: 'official' | 'local'
+  hasOfficialQuota?: boolean
+  window5h: CockpitGaugeWindowReading
+  window7d: CockpitGaugeWindowReading
+}): 'ok' | 'warn' | 'crit' | 'local' {
+  const hasOfficial =
+    src.mode === 'local'
+      ? false
+      : src.hasOfficialQuota === false
+        ? false
+        : src.window5h.mode === 'percent' || src.window7d.mode === 'percent'
+  if (!hasOfficial) return 'local'
+  if (src.window5h.severity === 'crit' || src.window7d.severity === 'crit') return 'crit'
+  if (src.window5h.severity === 'warn' || src.window7d.severity === 'warn') return 'warn'
+  return 'ok'
+}
+
+function formatDropdownOptionReadout(
+  w5: CockpitGaugeWindowReading,
+  w7: CockpitGaugeWindowReading
+): string {
+  const left = w5.mode === 'percent' && w5.percent !== null ? `${Math.round(w5.percent)}%` : '—'
+  const right = w7.mode === 'percent' && w7.percent !== null ? `${Math.round(w7.percent)}%` : '—'
+  return `${left} / ${right}`
+}
+
+function formatDropdownOptionTitle(
+  label: string,
+  w5: CockpitGaugeWindowReading,
+  w7: CockpitGaugeWindowReading,
+  q7Title: string | undefined,
+  msg: UiMessages
+): string {
+  const parts: string[] = [label]
+  if (w5.mode === 'percent' && w5.percent !== null) {
+    parts.push(`5h ${Math.round(w5.percent)}%`)
+  } else if (w5.mode === 'local') {
+    parts.push(`${msg.quota5hLocalEstLabel} ${formatLocalReadingInline(w5)}`)
+  }
+  const longLbl = q7Title ?? '7d'
+  if (w7.mode === 'percent' && w7.percent !== null) {
+    parts.push(`${longLbl} ${Math.round(w7.percent)}%`)
+  } else if (w7.mode === 'local') {
+    parts.push(`${msg.quota7dLocalEstLabel} ${formatLocalReadingInline(w7)}`)
+  }
+  return parts.join(' · ')
+}
+
+function formatDropdownAaaTag(sev: 'ok' | 'warn' | 'crit' | 'local', msg: UiMessages): string {
+  if (sev === 'crit') return msg.aaaStatusTags.quotaCrit
+  if (sev === 'warn') return msg.aaaStatusTags.quotaWarn
+  if (sev === 'local') return 'LOC'
+  return msg.aaaStatusTags.quotaNormal
+}
+
 function renderPrecisionLocalRowHtml(
   winLabel: string,
   valueText: string,
   rightText = '',
-  fullWindowLabel?: string
+  fullWindowLabel?: string,
+  is5hLocal = false
 ): string {
   const titleAttr = fullWindowLabel ? ` title="${escapeHtml(fullWindowLabel)}"` : ''
+  const modeAttr = is5hLocal ? ' data-tp-quota-5h-mode="local"' : ''
   return `
-    <div class="tp-meter-row tp-meter-row-local" data-tp-meter-window="${escapeHtml(winLabel)}">
+    <div class="tp-meter-row tp-meter-row-local" data-tp-meter-window="${escapeHtml(winLabel)}"${modeAttr}>
       <div class="tp-meter-head">
         <span class="tp-meter-lhs">
           <span class="tp-meter-win"${titleAttr}>${escapeHtml(winLabel)}</span>
@@ -1499,7 +1578,6 @@ function renderLiveSourceMetersHtml(
   const isMonthlyOnly = rightLabel === '30d'
   const rightFullLabel = isMonthlyOnly ? msg.quotaMonthlyLabel : msg.quotaWeeklyLabel
   const singleHint = isMonthlyOnly ? msg.quotaMonthlyOnlyHint : msg.quotaWeeklyOnlyHint
-  const shortPlanBadge = singleHint.split('·')[0].trim().replace(/\s+plan$/i, '') || singleHint
 
   if (w5.mode === 'percent' && w7.mode === 'percent') {
     return (
@@ -1524,7 +1602,7 @@ function renderLiveSourceMetersHtml(
 
   if (w5.mode === 'local' && w7.mode === 'percent') {
     return (
-      renderPrecisionLocalRowHtml('5h·LOC', formatLocalReadingInline(w5), shortPlanBadge, msg.quotaLocalUsage5h) +
+      renderPrecisionLocalRowHtml(msg.quota5hLocalEstLabel, formatLocalReadingInline(w5), singleHint, msg.quotaLocalUsage5h, true) +
       renderPrecisionMeterBarHtml({
         winLabel: rightLabel,
         fullWindowLabel: rightFullLabel,
@@ -1570,14 +1648,14 @@ function renderLiveSourceMetersHtml(
         resetText: formatCockpitSubResetText(w5, nowMs, msg),
         alertPercent,
         msg
-      }) + renderPrecisionLocalRowHtml(`${rightLabel}·LOC`, formatLocalReadingInline(w7))
+      }) + renderPrecisionLocalRowHtml(msg.quota7dLocalEstLabel, formatLocalReadingInline(w7), '', msg.quotaLocalUsage7d)
     )
   }
 
   // Pure Local fallback (0 official sources)
   return (
-    renderPrecisionLocalRowHtml('5h·LOC', formatLocalReadingInline(w5)) +
-    renderPrecisionLocalRowHtml('7d·LOC', formatLocalReadingInline(w7))
+    renderPrecisionLocalRowHtml(msg.quota5hLocalEstLabel, formatLocalReadingInline(w5), '', msg.quotaLocalUsage5h, true) +
+    renderPrecisionLocalRowHtml(msg.quota7dLocalEstLabel, formatLocalReadingInline(w7), '', msg.quotaLocalUsage7d)
   )
 }
 
@@ -1597,8 +1675,31 @@ function renderLiveView(
   const { tokens, tps, agents, subagents = [] } = snap.live
   const todayTokens = snap.periods.all.day.tokens
   const alertPercent = snap.quotas?.alertPercent ?? null
-  const activeRunCount = [...agents, ...subagents].filter((a) => a.state !== 'done').length
   const liveSparkSeries = aggregateLiveOutSparkline([...agents, ...subagents])
+
+  const allSessionKeys = new Set([...agents, ...subagents].map((agent) => agent.sessionKey))
+  const parentByChild = new Map<string, string>()
+  const childrenByParent = new Map<string, LiveAgentCard[]>()
+  const orphanSubagents: LiveAgentCard[] = []
+  for (const child of subagents) {
+    const parent = child.parentSessionKey
+    // Drop the edge that would close a malformed parent cycle.
+    let ancestor = parent
+    while (ancestor && ancestor !== child.sessionKey) ancestor = parentByChild.get(ancestor)
+    if (!parent || !allSessionKeys.has(parent) || ancestor === child.sessionKey) {
+      orphanSubagents.push(child)
+      continue
+    }
+    parentByChild.set(child.sessionKey, parent)
+    const children = childrenByParent.get(parent) ?? []
+    children.push(child)
+    childrenByParent.set(parent, children)
+  }
+
+  // Count strictly state === 'working' root & orphan agents so HUD `N RUN` matches `WORKING (N)` identically
+  const activeRunCount =
+    agents.filter((a) => a.state === 'working').length +
+    orphanSubagents.filter((a) => a.state === 'working').length
 
   const finishingLeadKeys = finishingEntries.map((entry) => entry.squad.lead.sessionKey)
   const { squads, mascotByKey, slotByKey } = buildActiveRaceSquads(
@@ -1635,15 +1736,19 @@ function renderLiveView(
 
   const resolvedQuota = resolveLiveQuotaGaugeSource(snap, cockpitPinnedSourceId)
   const autoResolved = resolveLiveQuotaGaugeSource(snap, null)
-  const dotSev =
-    resolvedQuota.mode === 'local'
-      ? 'local'
-      : resolvedQuota.window5h.severity === 'crit' || resolvedQuota.window7d.severity === 'crit'
-        ? 'crit'
-        : resolvedQuota.window5h.severity === 'warn' || resolvedQuota.window7d.severity === 'warn'
-          ? 'warn'
-          : 'ok'
+  const dotSev = resolveSourceDotSeverity(resolvedQuota)
+  const autoDotSev = resolveSourceDotSeverity(autoResolved)
   const shoulderLabel = formatCockpitShoulderLabel(resolvedQuota)
+  const providerBtnTitle = !resolvedQuota.pinned
+    ? msg.quotaAutoSourceTooltip(resolvedQuota.label)
+    : resolvedQuota.label
+  const autoOptTitle = formatDropdownOptionTitle(
+    `Auto (${autoResolved.label})`,
+    autoResolved.window5h,
+    autoResolved.window7d,
+    autoResolved.q7Title,
+    msg
+  )
   const providerMenuHtml = cockpitProviderMenuOpen
     ? `
       <div class="tp-cockpit-prov-menu" id="tp-cockpit-provider-menu" data-tp-cockpit-provider-menu="1" role="listbox" tabindex="-1">
@@ -1653,17 +1758,17 @@ function renderLiveView(
           class="tp-cockpit-prov-opt${!resolvedQuota.pinned ? ' is-selected' : ''}"
           data-tp-cockpit-provider-opt="auto"
           aria-selected="${!resolvedQuota.pinned ? 'true' : 'false'}"
+          title="${escapeHtml(autoOptTitle)}"
         >
-          <span class="tp-cockpit-opt-left"><span class="tp-cockpit-opt-check" aria-hidden="true">${!resolvedQuota.pinned ? '✓' : ''}</span><span class="tp-cockpit-opt-name">Auto</span></span>
-          <span class="tp-cockpit-opt-meta">${escapeHtml(formatCockpitShoulderLabel(autoResolved))}</span>
+          <span class="tp-cockpit-opt-left"><span class="tp-cockpit-opt-check" aria-hidden="true">${!resolvedQuota.pinned ? '✓' : ''}</span><span class="tp-cockpit-prov-dot tp-cockpit-dot-${autoDotSev}" aria-hidden="true"></span><span class="tp-cockpit-opt-name">Auto</span><span class="tp-aaa-status-tag tp-cockpit-opt-aaa">${escapeHtml(formatDropdownAaaTag(autoDotSev, msg))}</span></span>
+          <span class="tp-cockpit-opt-meta">${escapeHtml(formatDropdownOptionReadout(autoResolved.window5h, autoResolved.window7d))}</span>
         </button>
         ${resolvedQuota.availableSources
           .map((opt) => {
             const isSel = resolvedQuota.pinned && resolvedQuota.sourceId === opt.id
-            const summary =
-              opt.window5h.mode === 'na' && opt.window7d.mode === 'percent'
-                ? `${opt.q7Title ?? '7d'} ${formatCockpitWindowBadge(opt.window7d)}`
-                : `${formatCockpitWindowBadge(opt.window5h)} / ${formatCockpitWindowBadge(opt.window7d)}`
+            const optSev = resolveSourceDotSeverity(opt)
+            const summary = formatDropdownOptionReadout(opt.window5h, opt.window7d)
+            const optTitle = formatDropdownOptionTitle(opt.label, opt.window5h, opt.window7d, opt.q7Title, msg)
             return `
               <button
                 type="button"
@@ -1671,8 +1776,9 @@ function renderLiveView(
                 class="tp-cockpit-prov-opt${isSel ? ' is-selected' : ''}"
                 data-tp-cockpit-provider-opt="${escapeHtml(opt.id)}"
                 aria-selected="${isSel ? 'true' : 'false'}"
+                title="${escapeHtml(optTitle)}"
               >
-                <span class="tp-cockpit-opt-left"><span class="tp-cockpit-opt-check" aria-hidden="true">${isSel ? '✓' : ''}</span><span class="tp-cockpit-opt-name">${escapeHtml(opt.label)}</span></span>
+                <span class="tp-cockpit-opt-left"><span class="tp-cockpit-opt-check" aria-hidden="true">${isSel ? '✓' : ''}</span><span class="tp-cockpit-prov-dot tp-cockpit-dot-${optSev}" aria-hidden="true"></span><span class="tp-cockpit-opt-name">${escapeHtml(opt.label)}</span><span class="tp-aaa-status-tag tp-cockpit-opt-aaa">${escapeHtml(formatDropdownAaaTag(optSev, msg))}</span></span>
                 <span class="tp-cockpit-opt-meta">${escapeHtml(summary)}</span>
               </button>
             `
@@ -1687,9 +1793,10 @@ function renderLiveView(
                 class="tp-cockpit-prov-opt${resolvedQuota.pinned && resolvedQuota.sourceId === 'local' ? ' is-selected' : ''}"
                 data-tp-cockpit-provider-opt="local"
                 aria-selected="${resolvedQuota.pinned && resolvedQuota.sourceId === 'local' ? 'true' : 'false'}"
+                title="${escapeHtml(formatDropdownOptionTitle('Local', resolvedQuota.window5h, resolvedQuota.window7d, undefined, msg))}"
               >
-                <span class="tp-cockpit-opt-left"><span class="tp-cockpit-opt-check" aria-hidden="true">${resolvedQuota.pinned && resolvedQuota.sourceId === 'local' ? '✓' : ''}</span><span class="tp-cockpit-opt-name">Local</span></span>
-                <span class="tp-cockpit-opt-meta">${escapeHtml(`${formatCockpitWindowBadge(resolvedQuota.window5h)} / ${formatCockpitWindowBadge(resolvedQuota.window7d)}`)}</span>
+                <span class="tp-cockpit-opt-left"><span class="tp-cockpit-opt-check" aria-hidden="true">${resolvedQuota.pinned && resolvedQuota.sourceId === 'local' ? '✓' : ''}</span><span class="tp-cockpit-prov-dot tp-cockpit-dot-local" aria-hidden="true"></span><span class="tp-cockpit-opt-name">Local</span><span class="tp-aaa-status-tag tp-cockpit-opt-aaa">LOC</span></span>
+                <span class="tp-cockpit-opt-meta">${escapeHtml(formatDropdownOptionReadout(resolvedQuota.window5h, resolvedQuota.window7d))}</span>
               </button>
             `
             : ''
@@ -1701,7 +1808,7 @@ function renderLiveView(
   const liveCacheHit = computeCacheHitPercent(tokens)
   const liveCacheMetaHtml =
     liveCacheHit !== null
-      ? `<span class="tp-cockpit-cache-meta"><span class="tp-cache-hit${liveCacheHit < 50 ? ' tp-cache-hit-low' : ''}">${escapeHtml(msg.cacheShort)} ${liveCacheHit}%</span>${liveCacheHit < 50 ? `<span class="tp-aaa-status-tag tp-aaa-status-cache-low" data-aaa-cache-low="1">${escapeHtml(msg.aaaStatusTags.cacheLow)}</span>` : ''}</span>`
+      ? `<span class="tp-cockpit-cache-meta"><span class="tp-cache-hit${liveCacheHit < 50 ? ' tp-cache-hit-low' : ''}">${escapeHtml(msg.cacheHitShort)} ${liveCacheHit}%</span>${liveCacheHit < 50 ? `<span class="tp-aaa-status-tag tp-aaa-status-cache-low" data-aaa-cache-low="1">${escapeHtml(msg.aaaStatusTags.cacheLow)}</span>` : ''}</span>`
       : ''
 
   const runPillClass = activeRunCount === 0 ? 'tp-run-pill is-idle' : 'tp-run-pill'
@@ -1729,9 +1836,11 @@ function renderLiveView(
                 aria-haspopup="listbox"
                 aria-expanded="${cockpitProviderMenuOpen ? 'true' : 'false'}"
                 aria-controls="tp-cockpit-provider-menu"
-                title="${escapeHtml(resolvedQuota.label)}"
+                aria-label="${escapeHtml(providerBtnTitle)}"
+                title="${escapeHtml(providerBtnTitle)}"
               >
                 <span class="tp-cockpit-prov-dot tp-cockpit-dot-${dotSev}" aria-hidden="true"></span>
+                ${!resolvedQuota.pinned ? AUTO_SOURCE_ICON_SVG : ''}
                 <span class="tp-cockpit-prov-label">${escapeHtml(shoulderLabel)}</span>
                 <span class="tp-cockpit-prov-caret" aria-hidden="true">▾</span>
               </button>
@@ -1769,7 +1878,7 @@ function renderLiveView(
                 <span><i class="tp-dot" style="background:var(--tp-out)"></i>${escapeHtml(msg.outputShort)} ${formatTokens(tokens.output + tokens.reasoning)}</span>
               </div>
               <div class="tp-token-active">
-                <span class="tp-token-active-cost"><span class="${runPillClass} tp-run-inline-narrow">${escapeHtml(runPillText)}</span><span class="tp-live-active-cost" title="${escapeHtml(msg.liveCostLabel)}">${renderCostInlineHtml(tokens, msg)}</span> · <span title="${escapeHtml(msg.activeTokensLabel)}">${formatTokens(tokens.total)} tok</span></span>
+                <span class="tp-token-active-cost"><span class="${runPillClass} tp-run-inline-narrow">${escapeHtml(runPillText)}</span><span class="tp-live-active-lbl">${escapeHtml(msg.liveCostShort)}</span><span class="tp-live-active-cost" title="${escapeHtml(msg.liveCostLabel)}">${renderCostInlineHtml(tokens, msg)}</span> · <span title="${escapeHtml(msg.activeTokensLabel)}">${formatTokens(tokens.total)} tok</span></span>
                 ${liveCacheMetaHtml}
               </div>
             </div>
@@ -1844,7 +1953,7 @@ function renderLiveView(
     const cacheHit = computeCacheHitPercent(a.tokens)
     const cacheHtml =
       cacheHit !== null && a.tokens.total >= 5000
-        ? `<span class="tp-cache-hit-group"><span class="tp-cache-hit${cacheHit < 50 ? ' tp-cache-hit-low' : ''}">${escapeHtml(msg.cacheShort)} ${cacheHit}%</span>${cacheHit < 50 ? `<span class="tp-aaa-status-tag tp-aaa-status-cache-low" data-aaa-cache-low="1">${escapeHtml(msg.aaaStatusTags.cacheLow)}</span>` : ''}</span>`
+        ? `<span class="tp-cache-hit-group"><span class="tp-cache-hit${cacheHit < 50 ? ' tp-cache-hit-low' : ''}">${escapeHtml(msg.cacheHitShort)} ${cacheHit}%</span>${cacheHit < 50 ? `<span class="tp-aaa-status-tag tp-aaa-status-cache-low" data-aaa-cache-low="1">${escapeHtml(msg.aaaStatusTags.cacheLow)}</span>` : ''}</span>`
         : ''
     const aaaLiveStateKey = isThinking ? 'thinking' : a.state
     const aaaLiveStateHtml = `<span class="tp-aaa-status-tag tp-aaa-status-live-${aaaLiveStateKey}" data-aaa-live-state="${aaaLiveStateKey}">${escapeHtml(msg.aaaStatusTags[aaaLiveStateKey])}</span>`
@@ -1914,25 +2023,6 @@ function renderLiveView(
         ${renderBgTaskStripHtml(a.backgroundTasks, nowMs)}
       </div>
     `
-  }
-
-  const allSessionKeys = new Set([...agents, ...subagents].map((agent) => agent.sessionKey))
-  const parentByChild = new Map<string, string>()
-  const childrenByParent = new Map<string, LiveAgentCard[]>()
-  const orphanSubagents: LiveAgentCard[] = []
-  for (const child of subagents) {
-    const parent = child.parentSessionKey
-    // Drop the edge that would close a malformed parent cycle.
-    let ancestor = parent
-    while (ancestor && ancestor !== child.sessionKey) ancestor = parentByChild.get(ancestor)
-    if (!parent || !allSessionKeys.has(parent) || ancestor === child.sessionKey) {
-      orphanSubagents.push(child)
-      continue
-    }
-    parentByChild.set(child.sessionKey, parent)
-    const children = childrenByParent.get(parent) ?? []
-    children.push(child)
-    childrenByParent.set(parent, children)
   }
 
   const renderAgentCards = (items: LiveAgentCard[], nested = false): string => {
@@ -2052,9 +2142,6 @@ function renderLiveView(
 
   return `
     ${kpiHtml}
-    <div class="tp-section-hdr">
-      <span>${escapeHtml(msg.runningAgentsHeader)} (${rootCount})</span>
-    </div>
     ${cardsHtml}
   `
 }
@@ -2172,7 +2259,7 @@ function renderSessionsView(
     const cacheHit = computeCacheHitPercent(s.tokens)
     const cacheHtml =
       cacheHit !== null && s.tokens.total >= 5000
-        ? `<span class="tp-cache-hit-group"><span class="tp-cache-hit${cacheHit < 50 ? ' tp-cache-hit-low' : ''}">${escapeHtml(msg.cacheShort)} ${cacheHit}%</span>${cacheHit < 50 ? `<span class="tp-aaa-status-tag tp-aaa-status-cache-low" data-aaa-cache-low="1">${escapeHtml(msg.aaaStatusTags.cacheLow)}</span>` : ''}</span>`
+        ? `<span class="tp-cache-hit-group"><span class="tp-cache-hit${cacheHit < 50 ? ' tp-cache-hit-low' : ''}">${escapeHtml(msg.cacheHitShort)} ${cacheHit}%</span>${cacheHit < 50 ? `<span class="tp-aaa-status-tag tp-aaa-status-cache-low" data-aaa-cache-low="1">${escapeHtml(msg.aaaStatusTags.cacheLow)}</span>` : ''}</span>`
         : ''
     const metaParts = [
       `<span class="tp-agent-inline tp-agent-txt-${s.agent}">${escapeHtml(msg.agentNames[s.agent])}</span>`,
@@ -2673,7 +2760,7 @@ function renderQuotaWindowMetersHtml(params: {
       const cost5h = formatCostDisplay(params.local5h)
       const localVal = params.local5h.totalTokens > 0 ? `${tok5h} · ${cost5h}` : '0'
       const combinedTitle = `${params.msg.quota5hLabel} · ${params.msg.quotaLocalUsage5h}`
-      rows.push(renderPrecisionLocalRowHtml('5h·LOC', localVal, '', combinedTitle))
+      rows.push(renderPrecisionLocalRowHtml(params.msg.quota5hLocalEstLabel, localVal, '', combinedTitle, true))
       rendered5hLoc = true
     }
     planHintHtml = `<div class="tp-plan-hint">${escapeHtml(params.leftNaHint)}</div>`
@@ -2705,15 +2792,10 @@ function renderLocalUsageTiles(
     <div class="tp-quota-local-grid">
       ${entries
         .map(({ label, data }) => {
-          const hitsHtml =
-            data.rateLimitHits !== null && data.rateLimitHits > 0
-              ? `<span class="tp-quota-429-badge">${escapeHtml(msg.quotaRateLimitsShort(data.rateLimitHits))}</span>`
-              : ''
           return `
             <div class="tp-quota-local-tile">
               <div class="tp-quota-local-head">
                 <span>${escapeHtml(label)}</span>
-                ${hitsHtml}
               </div>
               <div class="tp-quota-local-val">${formatTokens(data.totalTokens)} tok</div>
               <div class="tp-quota-local-meta">
@@ -2728,21 +2810,24 @@ function renderLocalUsageTiles(
   `
 }
 
+function renderQuotaAcctScopePillHtml(
+  scopePill: { provider: QuotaProviderKind; accountCount: number; expanded: boolean },
+  msg: UiMessages
+): string {
+  const tooltip = msg.quotaAcctScopeTooltip(scopePill.accountCount)
+  const aaaLabel = msg.quotaAcctScopeAaaLabel(scopePill.accountCount)
+  const panelId = `tp-quota-accounts-${scopePill.provider}`
+  return `<button type="button" class="tp-quota-acct-scope-pill" data-quota-acct-toggle="quotas:accounts:${escapeHtml(scopePill.provider)}" aria-expanded="${scopePill.expanded ? 'true' : 'false'}" aria-controls="${escapeHtml(panelId)}" data-tooltip="${escapeHtml(tooltip)}" aria-label="${escapeHtml(tooltip)}">${MULTI_ACCOUNT_USERS_SVG}<span class="tp-quota-acct-scope-count">×${scopePill.accountCount}</span><span class="tp-aaa-status-tag tp-quota-acct-scope-aaa">${escapeHtml(aaaLabel)}</span><span class="tp-quota-acct-scope-caret" aria-hidden="true">▸</span></button>`
+}
+
 function renderLocalUsageCompactStrip(
   local: { window5h: LocalQuotaUsageWindow; window7d: LocalQuotaUsageWindow },
   msg: UiMessages,
   scopePill?: { provider: QuotaProviderKind; accountCount: number; expanded: boolean },
   omit5h = false
 ): string {
-  const hits5h = local.window5h.rateLimitHits ?? 0
-  const hits7d = local.window7d.rateLimitHits ?? 0
-  const totalHits = hits5h + hits7d
-  let scopePillHtml = ''
-  if (scopePill && scopePill.accountCount > 1) {
-    const tooltip = msg.quotaAcctScopeTooltip(scopePill.accountCount)
-    const aaaLabel = msg.quotaAcctScopeAaaLabel(scopePill.accountCount)
-    scopePillHtml = `<button type="button" class="tp-quota-acct-scope-pill" data-quota-acct-toggle="quotas:accounts:${escapeHtml(scopePill.provider)}" aria-expanded="${scopePill.expanded ? 'true' : 'false'}" data-tooltip="${escapeHtml(tooltip)}" aria-label="${escapeHtml(tooltip)}">${MULTI_ACCOUNT_USERS_SVG}<span class="tp-quota-acct-scope-count">×${scopePill.accountCount}</span><span class="tp-aaa-status-tag tp-quota-acct-scope-aaa">${escapeHtml(aaaLabel)}</span></button>`
-  }
+  const scopePillHtml =
+    scopePill && scopePill.accountCount > 1 ? renderQuotaAcctScopePillHtml(scopePill, msg) : ''
   const win5hHtml = omit5h
     ? ''
     : `<span>${escapeHtml(msg.quotaLocalUsage5h)}: <strong style="color:var(--tp-fg)">${formatTokens(local.window5h.totalTokens)}</strong> · ${renderCostPillHtml(local.window5h, msg)}</span>`
@@ -2751,7 +2836,6 @@ function renderLocalUsageCompactStrip(
       ${scopePillHtml}
       ${win5hHtml}
       <span>${escapeHtml(msg.quotaLocalUsage7d)}: <strong style="color:var(--tp-fg)">${formatTokens(local.window7d.totalTokens)}</strong> · ${renderCostPillHtml(local.window7d, msg)}</span>
-      ${totalHits > 0 ? `<span class="tp-quota-429-badge">${escapeHtml(msg.quotaRateLimitsShort(totalHits))}</span>` : ''}
     </div>
   `
 }
@@ -2866,11 +2950,6 @@ function renderLocalOnlyVisuals(
 
   const activityTotal = safeNonNegative(local.window5h.totalTokens)
   const dailyTotal = safeNonNegative(local.window7d.totalTokens)
-  const hits5h = safeNonNegative(local.window5h.rateLimitHits)
-  const hits5hHtml =
-    hits5h > 0
-      ? `<span class="tp-quota-429-badge">${escapeHtml(msg.quotaRateLimitsShort(Math.round(hits5h)))}</span>`
-      : ''
 
   const formatAxisDay = (dayKey: string | undefined): string =>
     dayKey && dayKey.length >= 10 ? dayKey.slice(5, 10).replace('-', '/') : ''
@@ -2931,7 +3010,7 @@ function renderLocalOnlyVisuals(
         </div>
         <div class="tp-quota-local-meta">
           ${renderCostPillHtml({ costUsd: safeNonNegative(local.window5h.costUsd), costUnavailable: local.window5h.costUnavailable, hasUnpricedCost: local.window5h.hasUnpricedCost }, msg)}
-          <span class="tp-quota-local-turns">${escapeHtml(msg.quotaTurnsShort(Math.round(safeNonNegative(local.window5h.turnCount))))}${hits5hHtml}</span>
+          <span class="tp-quota-local-turns">${escapeHtml(msg.quotaTurnsShort(Math.round(safeNonNegative(local.window5h.turnCount))))}</span>
         </div>
       </div>
       <div class="tp-quota-local-visual-tile">
@@ -3038,9 +3117,17 @@ function renderQuotaProviderCard(
   const authChip = p.authKind
     ? `<span class="tp-quota-auth-chip">${escapeHtml(p.authKind)}</span>`
     : ''
-  const emailRow = p.accountEmail
-    ? `<div class="tp-quota-email" title="${escapeHtml(p.accountEmail)}">${escapeHtml(p.accountEmail)}</div>`
-    : ''
+  const providerNameTitle =
+    p.accounts.length <= 1 && p.accountEmail ? `${p.label} · ${p.accountEmail}` : p.label
+
+  const totalRateLimitHits = hasLocal
+    ? Math.round(safeNonNegative(p.local.window5h.rateLimitHits) + safeNonNegative(p.local.window7d.rateLimitHits))
+    : 0
+  const rateLimitBadgeHtml =
+    totalRateLimitHits > 0
+      ? `<span class="tp-quota-429-badge">${escapeHtml(msg.quotaRateLimitsShort(totalRateLimitHits))}</span>`
+      : ''
+  let renderedScopePillInBody = false
 
   let bodyHtml = ''
   let cardMaxSeverity: QuotaSeverity = p.status === 'error' ? 'crit' : 'normal'
@@ -3055,6 +3142,7 @@ function renderQuotaProviderCard(
   } else if (p.pools.length > 0) {
     const renderedPools = p.pools.map((pool) => renderQuotaPoolSection(p, pool, msg, nowMs, alertPercent))
     for (const rp of renderedPools) bumpCardSev(rp.maxSeverity)
+    if (hasLocal && scopePill) renderedScopePillInBody = true
     bodyHtml = `
       <div class="tp-quota-pools-grid">
         ${renderedPools.map((rp) => rp.html).join('')}
@@ -3081,6 +3169,7 @@ function renderQuotaProviderCard(
       alertPercent
     })
     bumpCardSev(meters.maxSeverity)
+    if (hasLocal && scopePill) renderedScopePillInBody = true
     bodyHtml = `
       ${meters.html}
       ${hasLocal ? renderLocalUsageCompactStrip(p.local, msg, scopePill, meters.rendered5hLoc) : ''}
@@ -3100,9 +3189,12 @@ function renderQuotaProviderCard(
   }
   const cardHasCrit = cardMaxSeverity === 'crit'
 
+  const hdrScopePillHtml =
+    scopePill && !renderedScopePillInBody ? renderQuotaAcctScopePillHtml(scopePill, msg) : ''
+
   let accountsHtml = ''
   if (p.accounts.length > 1) {
-    const groupKey = accountsGroupKey
+    const panelId = `tp-quota-accounts-${p.provider}`
     const rows = p.accounts
       .map((acc) => {
         const name = acc.email || acc.label || acc.id || acc.authKind || 'account'
@@ -3118,13 +3210,17 @@ function renderQuotaProviderCard(
         `
       })
       .join('')
-    accountsHtml = renderCollapseGroup(
-      groupKey,
-      msg.quotaOtherAccounts,
-      p.accounts.length,
-      `<div class="tp-list" style="gap:4px">${rows}</div>`,
-      collapsedGroups[groupKey] ?? true
-    )
+    accountsHtml = `
+      <div
+        id="${escapeHtml(panelId)}"
+        class="tp-quota-accounts-panel"
+        data-quota-acct-panel="${escapeHtml(accountsGroupKey)}"
+        role="region"
+        aria-label="${escapeHtml(msg.quotaOtherAccounts)}"${accountsExpanded ? '' : ' hidden'}
+      >
+        <div class="tp-list" style="gap:4px">${rows}</div>
+      </div>
+    `
   }
 
   const aaaOkCardLabel =
@@ -3146,18 +3242,69 @@ function renderQuotaProviderCard(
           ${quotaProviderLogoHtml(p.provider)}
           <div class="tp-quota-provider-meta">
             <div class="tp-quota-provider-name-row">
-              <span class="tp-quota-provider-name">${escapeHtml(p.label)}</span>
+              <span class="tp-quota-provider-name" title="${escapeHtml(providerNameTitle)}">${escapeHtml(p.label)}</span>
               ${authChip}
             </div>
-            ${emailRow}
           </div>
         </div>
-        ${statusPillHtml}
+        <div class="tp-quota-hdr-right">${hdrScopePillHtml}${rateLimitBadgeHtml}${statusPillHtml}</div>
       </div>
       ${bodyHtml}
       ${accountsHtml}
     </section>
   `
+}
+
+function formatRiskPoolShortLabel(provider: QuotaProviderSnapshot, pool: QuotaPool): string {
+  const shortProv = provider.provider === 'antigravity' ? 'AG' : provider.label
+  const firstToken = pool.label.trim().split(/[\s&/·-]+/)[0] || pool.label.trim()
+  return `${shortProv} ${firstToken}`
+}
+
+function buildQuotasRiskSummary(
+  providers: readonly QuotaProviderSnapshot[],
+  alertPercent: number | null | undefined
+): { text: string; overflowCount: number; fullTitle: string; topSeverity: 'crit' | 'warn' } | null {
+  if (typeof alertPercent === 'number' && Number.isFinite(alertPercent) && alertPercent <= 0) {
+    return null
+  }
+  const items: Array<{ label: string; winLabel: string; usedPercent: number; severity: 'crit' | 'warn'; order: number }> = []
+  let order = 0
+  const pushWindow = (label: string, winLabel: string, win: QuotaWindow | null | undefined) => {
+    if (!win) return
+    const sev = getQuotaSeverity(win.usedPercent, alertPercent)
+    if (sev === 'crit' || sev === 'warn') {
+      items.push({ label, winLabel, usedPercent: win.usedPercent, severity: sev, order: order++ })
+    }
+  }
+  for (const p of providers) {
+    if (p.status !== 'ok' || isLocalOnlyQuotaProvider(p)) continue
+    if (p.pools.length > 0) {
+      for (const pool of p.pools) {
+        const shortLbl = formatRiskPoolShortLabel(p, pool)
+        pushWindow(shortLbl, '5h', pool.session)
+        pushWindow(shortLbl, '7d', pool.weekly)
+      }
+    } else {
+      pushWindow(p.label, '5h', p.session)
+      if (p.weekly) pushWindow(p.label, '7d', p.weekly)
+      else if (p.monthly) pushWindow(p.label, '30d', p.monthly)
+    }
+  }
+  if (items.length === 0) return null
+  items.sort((a, b) => {
+    const rankA = a.severity === 'crit' ? 2 : 1
+    const rankB = b.severity === 'crit' ? 2 : 1
+    return rankB - rankA || b.usedPercent - a.usedPercent || a.order - b.order
+  })
+  const formatItem = (it: (typeof items)[number]) => `${it.label} ${it.winLabel} ${Math.round(it.usedPercent)}%`
+  const top2 = items.slice(0, 2).map(formatItem).join(' · ')
+  return {
+    text: `⚠ ${top2}`,
+    overflowCount: Math.max(0, items.length - 2),
+    fullTitle: items.map(formatItem).join(' · '),
+    topSeverity: items[0].severity
+  }
 }
 
 export function renderQuotasView(
@@ -3172,6 +3319,10 @@ export function renderQuotasView(
   const quotasOff = quotas?.source === 'disabled'
   const syncing = !quotasOff && (isRefreshingQuotas || Boolean(quotas?.refreshing) || quotas?.source === 'loading')
 
+  const visibleProviders = quotas
+    ? sortQuotaProvidersForDisplay(quotas.providers.filter((p) => isQuotaProviderVisible(p)))
+    : []
+
   const sourceLabel = quotasOff
     ? msg.quotaSourceOff
     : syncing
@@ -3185,19 +3336,37 @@ export function renderQuotasView(
           : msg.quotaNoDataLabel
 
   const syncRel = quotas?.syncedAt ? formatRelativeTime(quotas.syncedAt, nowMs, msg) : ''
-  const dotColor = syncing
-    ? 'var(--tp-quota-warn)'
-    : quotas?.source === 'live'
-      ? 'var(--tp-quota-ok)'
-      : quotas?.source === 'error'
-        ? 'var(--tp-quota-crit)'
-        : 'var(--tp-muted)'
+  const defaultStatusText = `${sourceLabel}${syncRel ? ` · ${syncRel}` : ''}`
+  const riskSummary =
+    quotas && quotas.source === 'live' && !syncing && !quotasOff
+      ? buildQuotasRiskSummary(visibleProviders, quotas.alertPercent)
+      : null
+
+  const dotColor = riskSummary
+    ? riskSummary.topSeverity === 'crit'
+      ? 'var(--tp-quota-crit)'
+      : 'var(--tp-quota-warn)'
+    : syncing
+      ? 'var(--tp-quota-warn)'
+      : quotas?.source === 'live'
+        ? 'var(--tp-quota-ok)'
+        : quotas?.source === 'error'
+          ? 'var(--tp-quota-crit)'
+          : 'var(--tp-muted)'
+
+  const sourcePillCls = riskSummary
+    ? `tp-quota-source-pill tp-quota-risk-summary tp-quota-risk-${riskSummary.topSeverity}`
+    : 'tp-quota-source-pill'
+  const sourcePillTitle = riskSummary ? `${riskSummary.fullTitle} (${defaultStatusText})` : defaultStatusText
+
+  const sourcePillInnerHtml = riskSummary
+    ? `<span class="tp-quota-risk-text">${escapeHtml(riskSummary.text)}</span>${riskSummary.overflowCount > 0 ? `<span class="tp-quota-risk-more">+${riskSummary.overflowCount}</span>` : ''}`
+    : `<i class="tp-dot" style="background:${dotColor};margin-right:0"></i><span>${escapeHtml(defaultStatusText)}</span>`
 
   const toolbarHtml = `
     <div class="tp-quota-toolbar">
-      <span class="tp-quota-source-pill">
-        <i class="tp-dot" style="background:${dotColor};margin-right:0"></i>
-        <span>${escapeHtml(sourceLabel)}${syncRel ? ` · ${escapeHtml(syncRel)}` : ''}</span>
+      <span class="${sourcePillCls}"${riskSummary ? ' data-tp-quota-risk-summary="1"' : ''} title="${escapeHtml(sourcePillTitle)}">
+        ${sourcePillInnerHtml}
       </span>
       <button
         type="button"
@@ -3227,9 +3396,6 @@ export function renderQuotasView(
     `
   }
 
-  const visibleProviders = sortQuotaProvidersForDisplay(
-    quotas.providers.filter((p) => isQuotaProviderVisible(p))
-  )
   const isDense = visibleProviders.length >= 5
   const has3ColEligible = visibleProviders.filter((p) => p.pools.length <= 1).length >= 3
   const gridClasses = ['tp-quota-cards-grid']
@@ -4287,6 +4453,10 @@ export function patchMainBodyPreservingCanvases(mainEl: HTMLElement, nextHtml: s
           if (freshTitle != null && typeof oldBtn.setAttribute === 'function') {
             oldBtn.setAttribute('title', freshTitle)
           }
+          const freshAria = freshBtn.getAttribute?.('aria-label')
+          if (freshAria != null && typeof oldBtn.setAttribute === 'function') {
+            oldBtn.setAttribute('aria-label', freshAria)
+          }
         }
 
         for (let i = 0; i < oldOpts.length; i++) {
@@ -4298,9 +4468,19 @@ export function patchMainBodyPreservingCanvases(mainEl: HTMLElement, nextHtml: s
           if (freshSelected != null && typeof oldOpt.setAttribute === 'function') {
             oldOpt.setAttribute('aria-selected', freshSelected)
           }
+          const freshOptTitle = freshOpt.getAttribute?.('title')
+          if (freshOptTitle != null && typeof oldOpt.setAttribute === 'function') {
+            oldOpt.setAttribute('title', freshOptTitle)
+          }
           const oldCheck = oldOpt.querySelector?.('.tp-cockpit-opt-check')
           const freshCheck = freshOpt.querySelector?.('.tp-cockpit-opt-check')
           if (oldCheck && freshCheck) oldCheck.textContent = freshCheck.textContent
+          const oldOptDot = oldOpt.querySelector?.('.tp-cockpit-prov-dot')
+          const freshOptDot = freshOpt.querySelector?.('.tp-cockpit-prov-dot')
+          if (oldOptDot && freshOptDot) oldOptDot.className = freshOptDot.className
+          const oldOptAaa = oldOpt.querySelector?.('.tp-cockpit-opt-aaa')
+          const freshOptAaa = freshOpt.querySelector?.('.tp-cockpit-opt-aaa')
+          if (oldOptAaa && freshOptAaa) oldOptAaa.textContent = freshOptAaa.textContent
           const oldMeta = oldOpt.querySelector?.('.tp-cockpit-opt-meta')
           const freshMeta = freshOpt.querySelector?.('.tp-cockpit-opt-meta')
           if (oldMeta && freshMeta) oldMeta.textContent = freshMeta.textContent
@@ -5131,7 +5311,7 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
     setIoText(detailRoot, 'tok-cache', formatTokens(cacheTotal))
     const cacheHit = computeCacheHitPercent(agent.tokens)
     if (cacheHit !== null) {
-      setIoText(detailRoot, 'cache-hit', `${msg.cacheShort} ${cacheHit}%`)
+      setIoText(detailRoot, 'cache-hit', `${msg.cacheHitShort} ${cacheHit}%`)
       const cacheHitEl = detailRoot.querySelector<HTMLElement>('[data-io-text="cache-hit"]')
       if (cacheHitEl) {
         cacheHitEl.classList.toggle('tp-cache-hit-low', cacheHit < 50)
@@ -6252,11 +6432,11 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
         const nextCollapsed = !(collapsedGroups[groupKey] ?? true)
         collapsedGroups[groupKey] = nextCollapsed
         acctScopeToggleBtn.setAttribute('aria-expanded', nextCollapsed ? 'false' : 'true')
-        const detailsEl = appRoot?.querySelector<HTMLDetailsElement>(
-          `details[data-collapse-key="${groupKey.replace(/"/g, '\\"')}"]`
+        const panelEl = appRoot?.querySelector<HTMLElement>(
+          `[data-quota-acct-panel="${groupKey.replace(/"/g, '\\"')}"]`
         )
-        if (detailsEl) {
-          detailsEl.open = !nextCollapsed
+        if (panelEl) {
+          panelEl.hidden = nextCollapsed
         }
         try {
           localStorage.setItem('tp.collapsedGroups', JSON.stringify(collapsedGroups))

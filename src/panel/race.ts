@@ -191,9 +191,6 @@ export function renderBotPillHtml(botName: string | null | undefined, extraClass
 const RACE_FLAG_ICON_SVG =
   '<svg class="tp-race-chrome-ico tp-race-flag-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 2.5v11"/><path d="M3 3h9.5l-1.8 3.25L12.5 9.5H3"/></svg>'
 
-const RACE_CROWN_ICON_SVG =
-  '<svg class="tp-race-chrome-ico tp-race-crown-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 11.5L3.8 5l3 2.6L8 4l1.2 3.6 3-2.6 1.3 6.5H2.5z"/><path d="M3 13.5h10"/></svg>'
-
 const RACE_RUNNER_CROWN_SVG =
   '<svg class="tp-race-crown-svg tp-race-crown-default" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2.2 11.6L3.4 5l3.1 2.7L8 3.8l1.5 3.9L12.6 5l1.2 6.6H2.2zM2.8 13h10.4a.7.7 0 0 1 0 1.4H2.8a.7.7 0 0 1 0-1.4z"/></svg>'
 
@@ -205,15 +202,6 @@ const FESTIVE_SNOWFLAKE_SVG =
 
 const FESTIVE_SPARK_CRYSTAL_SVG =
   '<svg class="tp-festive-spark-svg" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" aria-hidden="true"><path d="M6 1.2v9.6M1.8 3.6l8.4 4.8M10.2 3.6L1.8 8.4"/><circle cx="6" cy="6" r="1.1" fill="currentColor" stroke="none"/></svg>'
-
-const RACE_THINKING_ICON_SVG =
-  '<svg class="tp-race-chrome-ico tp-race-think-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="4.2" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="11.8" cy="8" r="1.2" fill="currentColor" stroke="none"/></svg>'
-
-const RACE_WAITING_ICON_SVG =
-  '<svg class="tp-race-chrome-ico tp-race-wait-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M6.4 6v4"/><path d="M9.6 6v4"/></svg>'
-
-const RACE_DONE_CHECK_SVG =
-  '<svg class="tp-race-chrome-ico tp-race-done-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.2 8.4 6.6 11.8 12.8 4.4"/></svg>'
 
 const BADGE_PAUSE_ICON_SVG =
   '<svg class="tp-badge-ico tp-badge-pause-ico" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true"><rect x="2" y="1.5" width="2" height="7" rx="0.5"/><rect x="6" y="1.5" width="2" height="7" rx="0.5"/></svg>'
@@ -1130,9 +1118,6 @@ export function renderSessionRaceTrackHtml(
 
   const layout = computeRaceTrackLayout(trackItems.length, isAaa)
 
-  const workingSquads = squads.filter(
-    (sq) => sq.lead.state === 'working' || sq.subagents.some((c) => c.state === 'working')
-  )
   const sprintingSquads = squads.filter((sq) => sq.totalRate > 0)
   const leader =
     sprintingSquads.length > 0
@@ -1146,34 +1131,7 @@ export function renderSessionRaceTrackHtml(
     sprintingSquads.length > 0 || activeFinishing.some((item) => item.state.phase === 'boost')
   const anyFinishFlash = activeFinishing.some((item) => item.state.showFlash)
 
-  const leaderSlot = leader ? resolvedSlots.get(leader.lead.sessionKey) ?? 1 : null
-  const leaderBadgeHtml =
-    leader && leaderSlot !== null
-      ? renderCarBadgeHtml({ slot: leaderSlot, variant: 'leader', msg })
-      : ''
-  const leaderSuffix = leader && leader.subagents.length > 0 ? ` (+${leader.subagents.length})` : ''
-  const leaderBotName = leader ? normalizeBotName(leader.lead.botName) : null
-  const leaderBotHtml = leaderBotName
-    ? `<span class="tp-race-leader-bot">${escapeRaceHtml(leaderBotName)}</span>`
-    : ''
-  const leaderTitleAttr = leader
-    ? `${msg.raceCarNumberLabel(leaderSlot ?? 1)} · ${leaderBotName ? `${leaderBotName} · ` : ''}${leader.lead.title}`
-    : ''
-  const leaderHtml = leader
-    ? `<span class="tp-race-leader" title="${escapeRaceHtml(leaderTitleAttr)}">${RACE_CROWN_ICON_SVG}${leaderBadgeHtml}${leaderBotHtml}<span class="tp-race-leader-text">${escapeRaceHtml(leader.lead.title.trim())}</span><span class="tp-race-leader-meta">${leaderSuffix} · ${escapeRaceHtml(formatRate(leader.totalRate))}</span></span>`
-    : workingSquads.length > 0
-      ? `<span class="tp-race-leader tp-race-leader-idle">${RACE_THINKING_ICON_SVG}<span class="tp-race-leader-text">${escapeRaceHtml(msg.raceThinking(workingSquads.length))}</span></span>`
-      : squads.length > 0
-        ? `<span class="tp-race-leader tp-race-leader-idle">${RACE_WAITING_ICON_SVG}<span class="tp-race-leader-text">${escapeRaceHtml(msg.raceWaiting(squads.length))}</span></span>`
-        : `<span class="tp-race-leader tp-race-leader-done">${RACE_DONE_CHECK_SVG}<span class="tp-race-leader-text">${escapeRaceHtml(msg.raceDoneBadge)}</span></span>`
-
-  const trackCountLabel =
-    squads.length > 0
-      ? hasAnySubagents
-        ? `${squads.length} (${totalActiveCount})`
-        : `${squads.length}`
-      : `${activeFinishing.length}`
-  const trackTitle = `${RACE_FLAG_ICON_SVG}<span>${escapeRaceHtml(msg.liveRaceLabel)} · ${trackCountLabel}</span>`
+  const trackTitle = `${RACE_FLAG_ICON_SVG}<span>${escapeRaceHtml(msg.liveRaceLabel)}</span>`
 
   let laneDividersHtml = ''
   if (layout.laneCount > 1) {
@@ -1428,9 +1386,6 @@ export function renderSessionRaceTrackHtml(
         </div>
         ${filterStripHtml}
       </div>
-      <div class="tp-race-leader-row">
-        ${leaderHtml}
-      </div>
       <div class="tp-race-stage-wrap" data-race-stage-wrap="1">
         <div class="tp-race-stage${layout.scrollable ? ' tp-race-stage-scrollable' : ''}" data-race-stage="1" style="height:${layout.stageHeight}px">
           <div class="tp-race-stage-inner" style="height:${layout.innerHeight}px">
@@ -1450,9 +1405,6 @@ export function renderSessionRaceTrackHtml(
       </div>
       <div class="tp-race-ruler" aria-hidden="true">
         <span class="tp-race-ruler-start">${escapeRaceHtml(msg.raceRulerStart)}</span>
-        <span class="tp-race-ruler-mark" style="left:calc(var(--tp-finish-x, 81%) * 0.25)">25%</span>
-        <span class="tp-race-ruler-mark" style="left:calc(var(--tp-finish-x, 81%) * 0.5)">50%</span>
-        <span class="tp-race-ruler-mark" style="left:calc(var(--tp-finish-x, 81%) * 0.75)">75%</span>
         <span class="tp-race-ruler-finish">${escapeRaceHtml(msg.raceRulerFinish)} ${RACE_FLAG_ICON_SVG}<span class="tp-festive-finish-flake" aria-hidden="true">${FESTIVE_SNOWFLAKE_SVG}</span></span>
       </div>
     </div>

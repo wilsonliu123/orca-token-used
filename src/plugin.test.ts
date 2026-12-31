@@ -2536,10 +2536,11 @@ describe('Quotas & Limits Tab UI Rendering (renderDashboardShellHtml)', () => {
     assert.ok(progressBars[0].includes('tp-meter-fill-normal'))
     assert.ok(html.includes('tp-quota-val-normal" data-sev="ok"><span>41%</span>'))
 
-    // 5h·LOC dashed local row + weekly-only hint + reset credits pill
+    // 5h local est. dashed local row + Official: weekly only hint + reset credits pill
     assert.ok(html.includes('tp-local-dash'))
-    assert.ok(html.includes('5h·LOC'))
-    assert.ok(html.includes('Weekly-only plan · No 5h limit'))
+    assert.ok(html.includes('5h local est.'))
+    assert.ok(html.includes('data-tp-quota-5h-mode="local"'))
+    assert.ok(html.includes('Official: weekly only'))
     assert.ok(html.includes('tp-quota-credits-pill'))
     assert.ok(html.includes('3 reset credits'))
     assert.ok(html.includes('Resets in 2d'))
@@ -2638,8 +2639,9 @@ describe('Quotas & Limits Tab UI Rendering (renderDashboardShellHtml)', () => {
     const gaugePcts = [...html.matchAll(/class="tp-meter-pct tp-quota-val-[a-z]+"[^>]*><span>(\d+%)<\/span>/g)].map((m) => m[1])
     assert.deepEqual(gaugePcts, ['15%', '5%', '80%', '95%'])
 
-    // Multi-account list renders both accounts and active badge
-    assert.ok(html.includes('data-collapse-key="quotas:accounts:antigravity"'))
+    // Multi-account list renders both accounts and active badge via [×N] toggle + sibling accounts panel
+    assert.ok(html.includes('data-quota-acct-panel="quotas:accounts:antigravity"'))
+    assert.ok(html.includes('aria-controls="tp-quota-accounts-antigravity"'))
     assert.ok(html.includes('victor@example.com'))
     assert.ok(html.includes('backup@example.com'))
     assert.ok(html.includes('Gemini Models: 42%/20%'))
@@ -3324,7 +3326,8 @@ describe('Quotas & Limits Tab UI Rendering (renderDashboardShellHtml)', () => {
       assert.ok(html.includes(escapeHtml(msg.quotaRefreshAction)), `${locale}: missing quotaRefreshAction`)
       assert.ok(html.includes(escapeHtml(msg.quota5hLabel)), `${locale}: missing quota5hLabel`)
       assert.ok(html.includes(escapeHtml(msg.quotaWeeklyLabel)), `${locale}: missing quotaWeeklyLabel`)
-      assert.ok(html.includes('5h·LOC'), `${locale}: missing 5h·LOC local fallback for Codex`)
+      assert.ok(html.includes(escapeHtml(msg.quota5hLocalEstLabel)), `${locale}: missing localized 5h local est. fallback for Codex`)
+      assert.ok(html.includes('data-tp-quota-5h-mode="local"'), `${locale}: missing data-tp-quota-5h-mode="local"`)
       assert.ok(msg.quotaNotApplicable.length > 0, `${locale}: missing quotaNotApplicable`)
       assert.ok(html.includes(escapeHtml(msg.quotaWeeklyOnlyHint)), `${locale}: missing quotaWeeklyOnlyHint`)
       assert.ok(html.includes(escapeHtml(msg.quotaLocalUsage5h)), `${locale}: missing quotaLocalUsage5h`)
@@ -4444,7 +4447,8 @@ test('renderDashboardShellHtml merges orphan subagents into the same status grou
 
   assert.ok(html.includes('class="tp-nav-sticky"'))
   assert.ok(html.includes('class="tp-live-kpi-sticky"'))
-  assert.ok(html.includes('ACTIVE &amp; RECENT AGENTS (5)'))
+  assert.ok(!html.includes('ACTIVE &amp; RECENT AGENTS'))
+  assert.ok(html.includes('<span>working (1)</span>'))
   assert.equal((html.match(/data-collapse-key="live:done"/g) ?? []).length, 1)
   assert.ok(!html.includes('subagents:orphan:'))
   assert.ok(html.includes('<span>done (4)</span>'))
@@ -4520,8 +4524,9 @@ test('renderDashboardShellHtml renders shared session race track only for active
   // When working agents are all at 0 tok/s (thinking), do not crown a 0 tok/s leader
   snap.live.agents = [makeAgent('antigravity:s1', 'working', 'Thinking session', 0)]
   const thinkingHtml = renderDashboardShellHtml({ snap, tab: 'live', scope: 'all', locale: 'en', nowMs: now })
-  assert.ok(thinkingHtml.includes('tp-race-think-ico'))
-  assert.ok(thinkingHtml.includes('1 thinking'))
+  assert.ok(thinkingHtml.includes('tp-race-thinking'))
+  assert.ok(thinkingHtml.includes('data-tp-aaa-state-badge="THK"'))
+  assert.ok(!thinkingHtml.includes('tp-race-leader-row'))
   assert.ok(!thinkingHtml.includes('💭'))
   assert.ok(!thinkingHtml.includes('🏁'))
   assert.ok(!thinkingHtml.includes('👑'))
@@ -4647,7 +4652,7 @@ test('decluttered views remove subheaders & hero rate duplication, flatten Sessi
   assert.ok(!liveHtml.includes('tp-subheader'))
   assert.ok(liveHtml.includes('class="tp-footer-sync-btn'))
   assert.ok(liveHtml.includes('tp-cache-hit-low'))
-  assert.ok(liveHtml.includes('Cache 14%'))
+  assert.ok(liveHtml.includes('Hit 14%'))
 
   const detailHtml = renderDashboardShellHtml({
     snap,
@@ -4682,7 +4687,7 @@ test('decluttered views remove subheaders & hero rate duplication, flatten Sessi
   assert.ok(!sessionsHtml.includes('sessions:recent'))
   assert.ok(!sessionsHtml.includes('sessions:active'))
   assert.ok(sessionsHtml.includes('Flat session item'))
-  assert.ok(sessionsHtml.includes('Cache 80%'))
+  assert.ok(sessionsHtml.includes('Hit 80%'))
 
   snap.periods.all.day.tokens = {
     input: 6000,
@@ -4761,7 +4766,8 @@ test('Live Race groups parent + active subagents into family duckling squad trai
   snap.live.subagents = [sub1, sub2, sub3, sub4, orphan]
   const html = renderDashboardShellHtml({ snap, tab: 'live', scope: 'all', locale: 'en', nowMs: now })
   assert.ok(html.includes('tp-race-flag-ico'))
-  assert.ok(html.includes('LIVE RACE · 2 (6)'))
+  assert.ok(html.includes('<span>LIVE RACE</span>'))
+  assert.ok(!html.includes('LIVE RACE · 2 (6)'))
   assert.ok(!html.includes('🏁'))
   assert.equal((html.match(/data-race-agent-key="/g) ?? []).length, 2)
   assert.equal((html.match(/class="tp-race-duckling"/g) ?? []).length, 3)
@@ -4769,7 +4775,7 @@ test('Live Race groups parent + active subagents into family duckling squad trai
   assert.ok(html.includes('+1</span>'))
   assert.ok(html.includes('tp-car-badge-wing'))
   assert.ok(html.includes('↳ 1·a'))
-  assert.ok(html.includes('(+4)'))
+  assert.ok(html.includes('data-tp-run-count="1"'))
 })
 
 test('all 6 locales (including cs) have complete i18n keys, localized Live Race labels, and wrapped quota account rows', () => {
@@ -4782,8 +4788,10 @@ test('all 6 locales (including cs) have complete i18n keys, localized Live Race 
     assert.ok(msg.navShort.stats.length > 0, `locale ${loc} missing navShort.stats`)
     assert.ok(msg.breakdownModes.model.length > 0, `locale ${loc} missing breakdownModes.model`)
     assert.ok(msg.breakdownModes.project.length > 0, `locale ${loc} missing breakdownModes.project`)
-    assert.ok(msg.raceThinking(2).includes('2'), `locale ${loc} raceThinking`)
-    assert.ok(msg.raceWaiting(3).includes('3'), `locale ${loc} raceWaiting`)
+    assert.ok(msg.cacheHitShort.length > 0, `locale ${loc} missing cacheHitShort`)
+    assert.ok(msg.liveCostShort.length > 0, `locale ${loc} missing liveCostShort`)
+    assert.ok(msg.quota5hLocalEstLabel.length > 0, `locale ${loc} missing quota5hLocalEstLabel`)
+    assert.ok(msg.quotaAutoSourceTooltip('Claude').includes('Claude'), `locale ${loc} quotaAutoSourceTooltip`)
     assert.ok(msg.raceSubagentsShort(2).includes('2'), `locale ${loc} raceSubagentsShort`)
     assert.ok(msg.raceFilterAll.length > 0, `locale ${loc} missing raceFilterAll`)
     assert.ok(msg.raceFilterManual.length > 0, `locale ${loc} missing raceFilterManual`)
@@ -4887,7 +4895,8 @@ test('all 6 locales (including cs) have complete i18n keys, localized Live Race 
   ]
   const csLiveHtml = renderDashboardShellHtml({ snap, tab: 'live', scope: 'all', locale: 'cs', nowMs: now })
   assert.ok(csLiveHtml.includes('ŽIVÝ ZÁVOD'))
-  assert.ok(csLiveHtml.includes('1 přemýšlí'))
+  assert.ok(csLiveHtml.includes('MYSL'))
+  assert.ok(csLiveHtml.includes('CÍL'))
 })
 
 describe('Background task tracking, working-state preservation, and compact UI strip', () => {
@@ -7547,14 +7556,14 @@ describe('Live Race Orcabot Attribution & Style A1 v2 Regressions', () => {
 
     const withBotsHtml = renderDashboardShellHtml({ snap, tab: 'live', scope: 'all', locale: 'en', nowMs: now })
     assert.ok(withBotsHtml.includes('tp-bot-filter-strip'))
-    assert.ok(withBotsHtml.includes('class="tp-race-leader-bot">插件开发者</span>'), 'Leader readout must include neutral Orcabot name')
+    assert.ok(!withBotsHtml.includes('tp-race-leader-row'), 'Duplicate leader banner must be removed')
     assert.ok(!withBotsHtml.includes('tp-race-bot-pin'), 'Legacy rainbow bot pins under track cars must be removed')
     assert.ok(withBotsHtml.includes('tp-bot-mark-neutral'), 'Filter strip must use neutral marks instead of rainbow dots')
     assert.ok(withBotsHtml.includes('data-bot-filter-kind="all"'))
     assert.ok(withBotsHtml.includes('data-bot-filter-kind="bot" data-bot-filter="插件开发者"'))
     assert.ok(withBotsHtml.includes('<span class="tp-bot-chip-name">插件开发者</span><span class="tp-bot-chip-count">2</span>'))
     assert.ok(withBotsHtml.includes('data-bot-filter-kind="manual"'), 'Manual chip must appear when both bot and manual sessions are active')
-    assert.ok(withBotsHtml.includes('tp-race-crown-ico'))
+    assert.ok(withBotsHtml.includes('tp-race-crown'))
     assert.ok(withBotsHtml.includes('tp-race-crown-svg'))
 
     // 3) Click filter narrows active session cards below and dims non-matching runners; missing bot auto-resets to All
