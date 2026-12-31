@@ -103,6 +103,31 @@ function referenceResolveRate(
   if (Object.prototype.hasOwnProperty.call(rates, norm) && rates[norm]) {
     return rates[norm]
   }
+  const agyAliases: Record<string, readonly string[]> = {
+    'gemini-pro-orchestrator-neon': ['gemini-4-neon'],
+    'gemini-pro-orchestrator': ['gemini-4-carbon'],
+    'gemini-pro-orchestrator-carbon': ['gemini-4-carbon'],
+    'gemini-pro-orchestrator-argon': ['gemini-4-argon'],
+    'gemini-flash-worker-agy': ['gemini-helium', 'gemini-4-hydrogen']
+  }
+  const aliasTargets = Object.prototype.hasOwnProperty.call(agyAliases, norm)
+    ? agyAliases[norm]
+    : norm.startsWith('gemini-pro-orchestrator-neon-')
+      ? ['gemini-4-neon']
+      : norm.startsWith('gemini-pro-orchestrator-carbon-')
+        ? ['gemini-4-carbon']
+        : norm.startsWith('gemini-pro-orchestrator-argon-')
+          ? ['gemini-4-argon']
+          : norm.startsWith('gemini-flash-worker-agy-')
+            ? ['gemini-helium', 'gemini-4-hydrogen']
+            : null
+  if (aliasTargets) {
+    for (const candidate of aliasTargets) {
+      if (Object.prototype.hasOwnProperty.call(rates, candidate) && rates[candidate]) {
+        return rates[candidate]
+      }
+    }
+  }
   const sortedKnownIds = Object.keys(rates).sort((a, b) => b.length - a.length)
   for (const knownId of sortedKnownIds) {
     if (knownId.includes('/')) continue
@@ -131,7 +156,9 @@ function referenceResolveRate(
   }
   if (explicitProvider === 'google' || (!explicitProvider && (norm.startsWith('gemini-') || norm === 'gemini'))) {
     if (norm.includes('lite')) return rates['gemini-3.5-flash-lite'] || rates['gemini-2.5-flash-lite'] || BUILTIN_MODEL_RATES['gemini-3.5-flash-lite']
+    if (norm.includes('helium') || norm.includes('hydrogen')) return rates['gemini-helium'] || rates['gemini-4-hydrogen'] || BUILTIN_MODEL_RATES['gemini-helium']
     if (norm.includes('argon') || norm.includes('flash')) return rates['gemini-3-flash'] || BUILTIN_MODEL_RATES['gemini-3-flash']
+    if (norm.includes('neon')) return rates['gemini-4-neon'] || BUILTIN_MODEL_RATES['gemini-4-neon']
     if (norm.includes('gemini') || norm.includes('pro') || norm.includes('carbon') || norm.includes('ultra')) {
       return rates['gemini-3-pro'] || BUILTIN_MODEL_RATES['gemini-3-pro']
     }
@@ -210,6 +237,9 @@ describe('P0-1: PricingEngine memoization, pre-sorted index & cache invalidation
       ['codex', 'gpt-7-terra-preview'],
       ['codex', 'gpt-7-luna-tiny'],
       ['antigravity', 'gemini-5-argon-fast'],
+      ['antigravity', 'gemini-pro-orchestrator-neon'],
+      ['antigravity', 'gemini-pro-orchestrator'],
+      ['antigravity', 'gemini-flash-worker-agy'],
       ['gemini', 'gemini-5-ultra'],
       ['codex', 'codex-v9'],
       ['claude', 'deepseek-flash'],
