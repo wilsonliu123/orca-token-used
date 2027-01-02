@@ -24,7 +24,7 @@ The plugin uses Orca's `trusted-worker` profile. Orca will show the requested ac
 - Inline **Cache hit rate** (`Hit XX%` / localized 6-locale hit labels, highlighted below 50%) across the Live HUD, Live rows, Live I/O detail, Sessions history, and Stats summaries.
 - Claude Code (including `claude-agent-teams` and multi-account config homes), Codex (including multi-rollout session merging and cold-archived `.jsonl.zst` rollouts), Gemini CLI, Antigravity, and Pi (`~/.pi/agent/sessions/**/*.jsonl` v3 JSONL with native cost) transcript parsing with provider logos and reasoning effort metadata.
 - Antigravity background task tracking: Live rows keep sessions `working` while background tasks run and display a compact command strip with live elapsed time, with the full task list in the I/O detail view.
-- Nested subagent rows under parent sessions with parent status elevation while child subagents are active, unified status groups, and cost-focused **Sessions** history with **All** / **Worktree** scope toggle, **Newest** (`TODAY` / `EARLIER` time groups) / **Cost** sorting, non-truncating relative timestamps, and **Orcabot** attribution.
+- Nested subagent rows under parent sessions with recursive multi-layer ancestor-chain active propagation (including 4-layer Antigravity Teamwork trees), auto-expanded active subagent drawers, unified `WORKING` / `N RUN` family counting (with 1:1 Live Race car alignment and status-bar/header pulse sync), and cost-focused **Sessions** history with **All** / **Worktree** scope toggle, **Newest** (`TODAY` / `EARLIER` time groups) / **Cost** sorting, non-truncating relative timestamps, and **Orcabot** attribution.
 - Orca agent and terminal titles from the host API, with decoupled non-nested Live row interactions: clicking a row opens its I/O detail view (while preserving text selection), and a sibling `↗` button focuses the linked terminal.
 - Current model labels and provider-aware USD estimates (showing `—` when a model rate is unavailable and `$x.xx*` when an aggregate includes unpriced usage, with mixed-source breakdown bars falling back to token share when cost coverage is incomplete), with one-click pricing sync in the footer.
 - **Quotas** tab with flat precision linear meters (with non-color `⚠` / `[!]` severity markers across all themes, top-bar risk summary with pinned `+N` overflow when alerts trigger, header-right `N × 429` rate-limit badges, and `role="alert"` error banners) for 5-hour, weekly (7-day), and monthly (30-day) limits across up to 14 providers (Codex, Antigravity multi-pool / `Local only` view, Claude, plus dynamic Orca-configured providers such as Grok, OpenCode Go, Cursor, Copilot, Gemini, Kiro, MiniMax, Z.AI, and OpenRouter using anti-jitter Scheme A sorting and strict zero-fake-zero rules), paired with separated local rolling 5h/7d token/USD usage and a single interactive `[👥 ×N ▸]` multi-account scope pill toggling the sibling account breakdown panel.
@@ -39,9 +39,10 @@ The plugin uses Orca's `trusted-worker` profile. Orca will show the requested ac
 
 **Live TPS** adds up the output rates of individual agents and subagents across
 workspaces. Each card shows that session's own output. When a parent is waiting
-for a child, expand the group to see which session is producing tokens. Every
-session contributing to the total has a card, even when the recent list exceeds
-12 entries.
+for a working child or deep nested subagent, its family stays in **Working**
+(counted in `N RUN`) and active subagent drawers expand automatically so you can
+see which session is producing tokens. Every session contributing to the total
+has a card, even when the recent list exceeds 12 entries.
 
 The current rate uses the last 8 seconds of reported usage. A working agent can
 show 0 tok/s between usage reports. A finished session shows 0 tok/s and keeps
