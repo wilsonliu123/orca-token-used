@@ -2,6 +2,21 @@
 
 All notable changes to Token Pulse are documented in this file.
 
+## [0.7.1] - 2027-01-02
+
+### Fixed
+
+- **Nested multi-layer subagent & Antigravity Teamwork active-state visibility (`src/aggregator.ts`, `src/panel/app.ts`, `src/panel/race.ts`, `src/worker.ts`, #75)**:
+  - **Recursive ancestor-chain active propagation (`src/aggregator.ts`)**: Refactored `buildActiveParentIndex` to walk the entire `parentSessionId` ancestor chain (depth 3 → 2 → 1 → 0) with cycle protection (`visited`), `liveBySessionKey` (`ptyState`) priority, and `blocked` subagent handling. Keeps all active ancestors alive past the 15-minute `LIVE_RECENT_MS` window, across worktree filters, inside `pollSingleLiveAgent`, in **Sessions** (`active: true` / `進行中` badge), and safe from `boundDashboardSnapshotForIpc` done-card trimming without double-counting historical tokens.
+  - **Unified `WORKING` grouping, HUD `N RUN` & 1:1 Live Race alignment (`src/panel/app.ts`, `src/panel/race.ts`)**: Added recursive `resolveFamilyGroupState` (`working > blocked > waiting > done`) so any session family with a `working` descendant at any depth groups under **`WORKING` (`live:working`)** and counts in HUD **`N RUN`**, while pure `waiting`/`blocked` families never inflate `N RUN` (and blocked descendants map to `blocked` on both the Live list and Live Race). Added defensive broken-chain promotion so every Live Race car always has a matching visible `[N]` card and hover spotlight target.
+  - **Auto-expanded nested subagent drawers (`src/panel/app.ts`)**: Updated `renderSubagentGroups` to inspect entire descendant subtrees rather than direct children only, automatically expanding every nested subagent drawer (including across `done` intermediates) down to active leaves.
+  - **Status bar & panel header pulse sync (`src/worker.ts`, `src/panel/app.ts`)**: Included `live.subagents` in both worker status-bar `anyWorking` and panel header `.tp-brand-emblem` (`tp-brand-live`) checks so active subagents stay highlighted during `0 tok/s` thinking pauses.
+
+### Notes
+
+- **Permissions & compatibility**: Zero new capabilities (still 6), zero new settings (still 9), and zero new `backdrop-filter` layers — **zero re-consent required** (`needsReconsent: false`).
+- **Verification**: 348 / 348 tests pass across 26 test files (including 7 new tests in `src/teamwork-nested-active.test.ts`), `orca plugin check .`, and `orca plugin validate .` all pass.
+
 ## [0.7.0] - 2026-12-31
 
 ### Changed

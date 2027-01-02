@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "token-pulse",
   "name": "Token Pulse",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Real-time flat precision Live & Quotas meters, 3/4 3D F1 Live Race track, generation TPS, live model cost, SQLite WAL 100x fast loading, and 14-provider official quotas (including Grok) across Claude Code, Codex, Gemini, Antigravity, and Pi. Reads local agent transcripts and Orca metadata; sends only public pricing requests.",
   "author": {
     "name": "Wilson Liu",
