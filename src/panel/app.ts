@@ -3760,7 +3760,10 @@ function renderDashboardShellParts(params: DashboardShellParams): DashboardShell
     `
   }
 
-  const anyWorking = Boolean(snap?.live.agents.some((a) => a.state === 'working'))
+  const anyWorking = Boolean(
+    snap?.live.agents.some((a) => a.state === 'working') ||
+    snap?.live.subagents?.some((a) => a.state === 'working')
+  )
   return {
     msg,
     normalizedTheme,
@@ -7176,7 +7179,9 @@ export function initBrowserPanel(options?: { now?: () => Date }): void {
       if (currentTab === 'live' && selectedLiveAgentKey) {
         // Keep header emblem and sync-dot synced without tearing down the 60fps SVG stream
         const emblem = document.querySelector('.tp-brand-emblem')
-        const anyWorking = nextSnap.live.agents.some((a) => a.state === 'working')
+        const anyWorking =
+          nextSnap.live.agents.some((a) => a.state === 'working') ||
+          (nextSnap.live.subagents ?? []).some((a) => a.state === 'working')
         if (emblem) {
           emblem.classList.toggle('tp-brand-live', anyWorking)
         }

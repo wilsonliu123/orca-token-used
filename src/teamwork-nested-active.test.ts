@@ -368,6 +368,7 @@ describe('Teamwork nested subagent active propagation & Live UI alignment (Schem
 
     assert.ok(html.includes('data-tp-run-count="1"'), 'HUD RUN count must be 1 for root family with depth-3 working subagent')
     assert.ok(html.includes('● 1 RUN'), 'HUD pill must show active 1 RUN')
+    assert.ok(html.includes('tp-brand-live'), 'Header brand emblem must pulse (tp-brand-live) when nested subagent is working')
     assert.ok(html.includes('data-collapse-key="live:working"'), 'Family must be grouped under live:working')
     assert.ok(!html.includes('data-collapse-key="live:waiting"'), 'Family must NOT be relegated to live:waiting')
     assert.ok(html.includes('data-race-agent-key="antigravity:root"'), 'Live Race lead car must bind root')
@@ -395,6 +396,7 @@ describe('Teamwork nested subagent active propagation & Live UI alignment (Schem
 
     assert.ok(waitHtml.includes('data-tp-run-count="0"'), 'Waiting-only family must NOT count in RUN')
     assert.ok(waitHtml.includes('○ 0 RUN'))
+    assert.ok(!waitHtml.includes('tp-brand-live'), 'Header brand emblem must NOT pulse for waiting-only family')
     assert.ok(waitHtml.includes('data-collapse-key="live:waiting"'))
     assert.ok(!waitHtml.includes('data-collapse-key="live:working"'))
 
@@ -407,6 +409,7 @@ describe('Teamwork nested subagent active propagation & Live UI alignment (Schem
 
     const blkHtml = renderDashboardShellHtml({ snap: blkSnap, tab: 'live', scope: 'all', locale: 'en', nowMs: now })
     assert.ok(blkHtml.includes('data-tp-run-count="0"'), 'Blocked-only family must NOT count in RUN')
+    assert.ok(!blkHtml.includes('tp-brand-live'), 'Header brand emblem must NOT pulse for blocked-only family')
     assert.ok(blkHtml.includes('data-collapse-key="live:blocked"'), 'Blocked descendant family must group under live:blocked')
     assert.ok(!blkHtml.includes('data-collapse-key="live:working"'))
   })
