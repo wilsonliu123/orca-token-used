@@ -1677,29 +1677,82 @@ function renderLiveView(
   const alertPercent = snap.quotas?.alertPercent ?? null
   const liveSparkSeries = aggregateLiveOutSparkline([...agents, ...subagents])
 
-  const allSessionKeys = new Set([...agents, ...subagents].map((agent) => agent.sessionKey))
-  const parentByChild = new Map<string, string>()
+  const cardByKey = new Map<string, LiveAgentCard>()
+  for (const card of [...agents, ...subagents]) {
+    if (!cardByKey.has(card.sessionKey)) cardByKey.set(card.sessionKey, card)
+  }
+  const rawParentByChild = new Map<string, string>()
+  for (const child of subagents) {
+    const parent = child.parentSessionKey
+    if (!parent || !cardByKey.has(parent) || parent === child.sessionKey) continue
+    // Drop the edge that would close a malformed parent cycle.
+    let ancestor: string | undefined = parent
+    while (ancestor && ancestor !== child.sessionKey) ancestor = rawParentByChild.get(ancestor)
+    if (ancestor !== child.sessionKey) {
+      rawParentByChild.set(child.sessionKey, parent)
+    }
+  }
+  const hasNonDoneAncestor = (key: string): boolean => {
+    let cur = rawParentByChild.get(key)
+    const visited = new Set<string>([key])
+    while (cur && !visited.has(cur)) {
+      visited.add(cur)
+      const anc = cardByKey.get(cur)
+      if (anc && anc.state !== 'done') return true
+      cur = rawParentByChild.get(cur)
+    }
+    return false
+  }
   const childrenByParent = new Map<string, LiveAgentCard[]>()
   const orphanSubagents: LiveAgentCard[] = []
   for (const child of subagents) {
-    const parent = child.parentSessionKey
-    // Drop the edge that would close a malformed parent cycle.
-    let ancestor = parent
-    while (ancestor && ancestor !== child.sessionKey) ancestor = parentByChild.get(ancestor)
-    if (!parent || !allSessionKeys.has(parent) || ancestor === child.sessionKey) {
+    const parent = rawParentByChild.get(child.sessionKey)
+    // Defensive alignment with buildActiveRaceSquads: promote any non-done subagent whose
+    // parent is missing/cyclic or whose entire ancestor chain is done so every Live Race car
+    // has a visible 1:1 card in the Live list.
+    if (!parent || (child.state !== 'done' && !hasNonDoneAncestor(child.sessionKey))) {
       orphanSubagents.push(child)
       continue
     }
-    parentByChild.set(child.sessionKey, parent)
     const children = childrenByParent.get(parent) ?? []
     children.push(child)
     childrenByParent.set(parent, children)
   }
 
-  // Count strictly state === 'working' root & orphan agents so HUD `N RUN` matches `WORKING (N)` identically
+  // Resolve a family's effective group state across its entire descendant subtree:
+  // working > blocked > waiting > done (matching Live Race squad visual precedence).
+  const familyGroupStateCache = new Map<string, AgentRunState>()
+  const resolveFamilyGroupState = (
+    card: LiveAgentCard,
+    visiting = new Set<string>()
+  ): AgentRunState => {
+    const cached = familyGroupStateCache.get(card.sessionKey)
+    if (cached) return cached
+    if (visiting.has(card.sessionKey)) return card.state
+    visiting.add(card.sessionKey)
+    let effective: AgentRunState = card.state
+    const children = childrenByParent.get(card.sessionKey) ?? []
+    for (const child of children) {
+      const childState = resolveFamilyGroupState(child, visiting)
+      if (childState === 'working') {
+        effective = 'working'
+        break
+      }
+      if (childState === 'blocked' && effective !== 'working') {
+        effective = 'blocked'
+      } else if (childState === 'waiting' && effective === 'done') {
+        effective = 'waiting'
+      }
+    }
+    visiting.delete(card.sessionKey)
+    familyGroupStateCache.set(card.sessionKey, effective)
+    return effective
+  }
+
+  // Count root & orphan families with any working node (self or descendant) so HUD `N RUN` matches `WORKING (N)` identically
   const activeRunCount =
-    agents.filter((a) => a.state === 'working').length +
-    orphanSubagents.filter((a) => a.state === 'working').length
+    agents.filter((a) => resolveFamilyGroupState(a) === 'working').length +
+    orphanSubagents.filter((a) => resolveFamilyGroupState(a) === 'working').length
 
   const finishingLeadKeys = finishingEntries.map((entry) => entry.squad.lead.sessionKey)
   const { squads, mascotByKey, slotByKey } = buildActiveRaceSquads(
@@ -2041,10 +2094,15 @@ function renderLiveView(
       const stateSummary = groups
         .map((group) => `${msg.states[group.state]} ${group.items.length}`)
         .join(' · ')
-      const collapsed = collapsedGroups[parentKey] ?? groups.every((group) => group.state === 'done')
+      const collapsed =
+        collapsedGroups[parentKey] ??
+        children.every((child) => resolveFamilyGroupState(child) === 'done')
       const content = groups
         .map((group) => {
           const stateKey = `${parentKey}:${group.state}`
+          const defaultGroupCollapsed =
+            group.state === 'done' &&
+            group.items.every((child) => resolveFamilyGroupState(child) === 'done')
           return renderCollapseGroup(
             stateKey,
             msg.states[group.state],
@@ -2052,7 +2110,7 @@ function renderLiveView(
             `<div class="tp-subagent-status-cards">${group.items
               .map((child) => renderTree(child, depth + 1))
               .join('')}</div>`,
-            collapsedGroups[stateKey] ?? group.state === 'done'
+            collapsedGroups[stateKey] ?? defaultGroupCollapsed
           )
         })
         .join('')
@@ -2121,8 +2179,8 @@ function renderLiveView(
       ? `<div class="tp-empty">${escapeHtml(msg.noLiveAgents)}</div>`
       : groupOrder
           .map((state) => {
-            const rootItems = filteredAgents.filter((agent) => agent.state === state)
-            const orphanItems = visibleOrphanSubagents.filter((agent) => agent.state === state)
+            const rootItems = filteredAgents.filter((agent) => resolveFamilyGroupState(agent) === state)
+            const orphanItems = visibleOrphanSubagents.filter((agent) => resolveFamilyGroupState(agent) === state)
             const totalItems = rootItems.length + orphanItems.length
             if (totalItems === 0) return ''
             const key = `live:${state}`

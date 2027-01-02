@@ -1721,7 +1721,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const quotaAlert = evaluateStatusBarQuotaAlert(snap.quotas, quotaAlertPercent)
     const msg = getMessages(currentLocale)
     const dayTokens = snap.periods.all.day.tokens
-    const anyWorking = snap.live.tps.liveTps > 0 || snap.live.agents.some((a) => a.state === 'working')
+    const anyWorking =
+      snap.live.tps.liveTps > 0 ||
+      snap.live.agents.some((a) => a.state === 'working') ||
+      (snap.live.subagents ?? []).some((a) => a.state === 'working')
     const tpsVal = anyWorking ? snap.live.tps.liveTps : snap.periods.all.day.tps.avgTps
     const tokStr = formatTokens(dayTokens.total)
     const costStr = formatCostDisplay(dayTokens)

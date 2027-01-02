@@ -4775,7 +4775,16 @@ test('Live Race groups parent + active subagents into family duckling squad trai
   assert.ok(html.includes('+1</span>'))
   assert.ok(html.includes('tp-car-badge-wing'))
   assert.ok(html.includes('↳ 1·a'))
-  assert.ok(html.includes('data-tp-run-count="1"'))
+  // Scheme A: parent family with working subagents + working orphan both group under WORKING and count in HUD `N RUN` (2)
+  assert.ok(html.includes('data-tp-run-count="2"'))
+  assert.match(html, /WORKING\s*\(2\)/i)
+
+  // Negative guard: when parent only has waiting/blocked subagents (zero working descendants), parent does NOT count in `N RUN`
+  const waitSub = makeCard('agy:sub-wait', 'waiting', 'wait-worker', 0, 'agy:parent-1')
+  const blockedSub = makeCard('agy:sub-blocked', 'blocked', 'blocked-worker', 0, 'agy:parent-1')
+  snap.live.subagents = [waitSub, blockedSub, orphan]
+  const htmlNoParentRun = renderDashboardShellHtml({ snap, tab: 'live', scope: 'all', locale: 'en', nowMs: now })
+  assert.ok(htmlNoParentRun.includes('data-tp-run-count="1"'))
 })
 
 test('all 6 locales (including cs) have complete i18n keys, localized Live Race labels, and wrapped quota account rows', () => {

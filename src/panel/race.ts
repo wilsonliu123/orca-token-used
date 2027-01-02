@@ -213,7 +213,9 @@ export function resolveRaceVisualState(sq: RaceSquad): RaceVisualState {
     sq.lead.state === 'working' || sq.subagents.some((c) => c.state === 'working')
   if (sq.totalRate > 0) return 'working'
   if (isWorking) return 'thinking'
-  if (sq.lead.state === 'blocked') return 'blocked'
+  const isBlocked =
+    sq.lead.state === 'blocked' || sq.subagents.some((c) => c.state === 'blocked')
+  if (isBlocked) return 'blocked'
   return 'waiting'
 }
 
@@ -664,6 +666,8 @@ export function computeRaceSquadPct(
 ): { pct: number; isWorking: boolean; isSprinting: boolean } {
   const isWorking =
     sq.lead.state === 'working' || sq.subagents.some((c) => c.state === 'working')
+  const isBlocked =
+    sq.lead.state === 'blocked' || sq.subagents.some((c) => c.state === 'blocked')
   const isSprinting = sq.totalRate > 0
   let pct: number
   if (isSprinting) {
@@ -672,7 +676,7 @@ export function computeRaceSquadPct(
   } else if (isWorking) {
     // Thinking readiness band: 22%–28% (never fabricates fake progress lead)
     pct = 22 + ((idx * 2) % 7)
-  } else if (sq.lead.state === 'blocked') {
+  } else if (isBlocked) {
     // Blocked left band: 12%–18%
     pct = 12 + ((idx * 2) % 7)
   } else {
