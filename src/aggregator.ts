@@ -2593,7 +2593,7 @@ export function buildDashboardSnapshot(
     : runtime.focusedId ? [] : enrichedAll
   const worktreeUserSessions = worktreeAllSessions.filter((s) => !s.isSubagent)
 
-  const activeParents = buildActiveParentIndex(enrichedAll, now)
+  const activeParents = buildActiveParentIndex(enrichedAll, now, liveBySessionKey)
 
   // Compute fast memo key for periods + periodsBySource when historical enrich cache matched.
   // Note: `sessions` and `sessionsAll` are NEVER memoized here because `item.active` decays with `now`.
@@ -2724,6 +2724,7 @@ export function buildDashboardSnapshot(
   const allSubagentCards = buildLiveAgentCards({
     userSessions: subagentSessions.filter((s) =>
       liveBySessionKey.has(`${s.state.agent}:${s.state.sessionId}`) ||
+      hasActiveChildInIndex(activeParents, s.state.agent, s.state.sessionId) ||
       Math.max(s.state.updatedAtMs, s.state.lastMtimeMs) >= recentCutoffMs ||
       !effectivePathNorm || isSameOrChildWorktreePath(s.workspacePath, effectivePathNorm)
     ),
@@ -2746,7 +2747,11 @@ export function buildDashboardSnapshot(
   for (const seed of [
     ...allMainCards.slice(0, 12),
     ...recentChildren.slice(0, 12),
-    ...allCards.filter((card) => card.liveOutRate > 0 || (card.backgroundTasks?.length ?? 0) > 0)
+    ...allCards.filter((card) =>
+      card.state !== 'done' ||
+      card.liveOutRate > 0 ||
+      (card.backgroundTasks?.length ?? 0) > 0
+    )
   ]) {
     let card: LiveAgentCard | undefined = seed
     while (card && !visible.has(card)) {
@@ -3045,27 +3050,83 @@ export function resolveSessionRunState(
 interface ActiveParentIndex {
   qualifiedKeys: Set<string>
   rawIds: Set<string>
+  workingQualifiedKeys: Set<string>
+  blockedQualifiedKeys: Set<string>
 }
 
 function buildActiveParentIndex(
   allSessions: Iterable<EnrichedSession> | undefined,
-  now: number
+  now: number,
+  liveBySessionKey?: ReadonlyMap<string, OrcaLiveAgentInfo>
 ): ActiveParentIndex {
   const qualifiedKeys = new Set<string>()
   const rawIds = new Set<string>()
-  if (!allSessions) return { qualifiedKeys, rawIds }
-  for (const sub of allSessions) {
+  const workingQualifiedKeys = new Set<string>()
+  const blockedQualifiedKeys = new Set<string>()
+  if (!allSessions) {
+    return {
+      qualifiedKeys,
+      rawIds,
+      workingQualifiedKeys,
+      blockedQualifiedKeys
+    }
+  }
+  const sessionList = Array.isArray(allSessions) ? allSessions : Array.from(allSessions)
+  const sessionByKey = new Map<string, EnrichedSession>()
+  for (const s of sessionList) {
+    sessionByKey.set(`${s.state.agent}:${s.state.sessionId}`, s)
+  }
+
+  for (const sub of sessionList) {
     if (!sub.isSubagent) continue
     const rawParent = sub.state.parentSessionId?.trim() ?? ''
     if (!rawParent) continue
-    const subState = resolveSessionRunState(sub.state, null, now)
-    if (subState !== 'working' && subState !== 'waiting') continue
-    rawIds.add(rawParent)
-    qualifiedKeys.add(rawParent)
-    const normParent = parentSessionKey(sub.state.agent, rawParent)
-    if (normParent) qualifiedKeys.add(normParent)
+    const subKey = `${sub.state.agent}:${sub.state.sessionId}`
+    const matchedPty = liveBySessionKey?.get(subKey)
+    const subState = resolveSessionRunState(
+      sub.state,
+      matchedPty?.state ?? null,
+      now,
+      matchedPty?.stateStartedAt ?? 0
+    )
+    if (subState !== 'working' && subState !== 'waiting' && subState !== 'blocked') continue
+
+    // Recursively propagate active status up the full ancestor chain (with cycle guard)
+    const visited = new Set<string>([subKey])
+    let curAgent: AgentKind = sub.state.agent
+    let curRawParent = rawParent
+    while (curRawParent) {
+      const normParent = parentSessionKey(curAgent, curRawParent)
+      const visitKey = normParent ?? curRawParent
+      if (visited.has(visitKey)) break
+      visited.add(visitKey)
+
+      rawIds.add(curRawParent)
+      qualifiedKeys.add(curRawParent)
+      if (normParent) qualifiedKeys.add(normParent)
+
+      if (subState === 'working') {
+        workingQualifiedKeys.add(curRawParent)
+        if (normParent) workingQualifiedKeys.add(normParent)
+      } else if (subState === 'blocked') {
+        blockedQualifiedKeys.add(curRawParent)
+        if (normParent) blockedQualifiedKeys.add(normParent)
+      }
+
+      const parentSession = normParent ? sessionByKey.get(normParent) : undefined
+      if (!parentSession) break
+      const nextRawParent = parentSession.state.parentSessionId?.trim() ?? ''
+      if (!nextRawParent) break
+      curAgent = parentSession.state.agent
+      curRawParent = nextRawParent
+    }
   }
-  return { qualifiedKeys, rawIds }
+  return {
+    qualifiedKeys,
+    rawIds,
+    workingQualifiedKeys,
+    blockedQualifiedKeys
+  }
 }
 
 function hasActiveChildInIndex(
@@ -3332,10 +3393,10 @@ function buildLiveAgentCards(params: {
   const claimedSessionKeys = new Set<string>()
   const cards: LiveAgentCard[] = []
 
-  const activeParentIndex = activeParents ?? buildActiveParentIndex(allSessions, now)
+  const liveByKey = indexLiveAgents(runtime.liveAgents)
+  const activeParentIndex = activeParents ?? buildActiveParentIndex(allSessions, now, liveByKey)
   const indexedWorkspaces = preIndexedWorkspaces ?? indexKnownWorkspaces(runtime.knownWorkspaces ?? [])
   const homeNorm = normalizeFsPath(os.homedir())
-  const liveByKey = indexLiveAgents(runtime.liveAgents)
   const sessionsByKey = new Map<string, EnrichedSession>()
   if (liveByKey.size > 0) {
     for (const session of userSessions) {
@@ -3353,10 +3414,24 @@ function buildLiveAgentCards(params: {
     if (!mappedKind) continue
     const publicKey = liveSessionKey(la, mappedKind)
     if (publicKey && liveByKey.get(publicKey) !== la) continue
-    if (la.state === 'done' && la.stateStartedAt > 0 && la.stateStartedAt < recentLiveCutoffMs) continue
 
     const termWsPath = la.workspacePath ?? null
     const matchedSession = publicKey ? sessionsByKey.get(publicKey) : undefined
+    const hasMatchedActiveChild = matchedSession
+      ? hasActiveChildInIndex(
+          activeParentIndex,
+          matchedSession.state.agent,
+          matchedSession.state.sessionId
+        )
+      : false
+    if (
+      !hasMatchedActiveChild &&
+      la.state === 'done' &&
+      la.stateStartedAt > 0 &&
+      la.stateStartedAt < recentLiveCutoffMs
+    ) {
+      continue
+    }
     const publicTitle = liveAgentTitle(la)
 
     if (matchedSession) {
@@ -3376,13 +3451,7 @@ function buildLiveAgentCards(params: {
         la.stateStartedAt || 0
       )
       const isWorking = resolvedState === 'working'
-      if (
-        hasActiveChildInIndex(
-          activeParentIndex,
-          matchedSession.state.agent,
-          matchedSession.state.sessionId
-        )
-      ) {
+      if (hasMatchedActiveChild && resolvedState !== 'blocked') {
         resolvedState = 'waiting'
       }
       const io = compute60sIoSeries(
@@ -3506,7 +3575,7 @@ function buildLiveAgentCards(params: {
     claimedSessionKeys.add(sKey)
     let state = resolveSessionRunState(s.state, null, now)
     const isWorking = state === 'working'
-    if (hasActiveChild) {
+    if (hasActiveChild && state !== 'blocked') {
       state = 'waiting'
     }
     const io = compute60sIoSeries(s.state.turnsByKey.values(), isWorking, now)
@@ -3549,8 +3618,18 @@ function buildLiveAgentCards(params: {
     })
   }
 
+  const effectiveSortWeight = (card: LiveAgentCard): number => {
+    if (card.state === 'working' || activeParentIndex.workingQualifiedKeys.has(card.sessionKey)) {
+      return STATE_SORT_WEIGHT.working
+    }
+    if (card.state === 'blocked' || activeParentIndex.blockedQualifiedKeys.has(card.sessionKey)) {
+      return STATE_SORT_WEIGHT.blocked
+    }
+    return STATE_SORT_WEIGHT[card.state]
+  }
+
   cards.sort((a, b) => {
-    const sw = STATE_SORT_WEIGHT[a.state] - STATE_SORT_WEIGHT[b.state]
+    const sw = effectiveSortWeight(a) - effectiveSortWeight(b)
     if (sw !== 0) return sw
     const aFocused =
       effectivePathNorm && a.workspacePath
@@ -3602,15 +3681,24 @@ export function pollSingleLiveAgent(
   }
 
   const rawByKey = new Map<string, SessionTranscriptState[]>()
+  const childrenByParentKey = new Map<string, SessionTranscriptState[]>()
   const hotSet = new Set<SessionTranscriptState>()
-  const queue: SessionTranscriptState[] = []
+  const parentQueue: SessionTranscriptState[] = []
+  const childQueue: SessionTranscriptState[] = []
 
-  // First pass: index keys and collect ONLY target session(s) + direct children (O(N), avoids enriching 100+ unrelated sessions!)
+  // First pass: index keys and parent->children links, collecting target session(s)
   for (const st of rawSessions) {
     const k = `${st.agent}:${st.sessionId}`
     const list = rawByKey.get(k)
     if (list) list.push(st)
     else rawByKey.set(k, [st])
+
+    const pKey = parentSessionKey(st.agent, st.parentSessionId)
+    if (pKey) {
+      const children = childrenByParentKey.get(pKey)
+      if (children) children.push(st)
+      else childrenByParentKey.set(pKey, [st])
+    }
 
     const isTarget = targetKeys.has(k) || bareTargetIds.has(st.sessionId)
     const isDirectChild =
@@ -3620,14 +3708,32 @@ export function pollSingleLiveAgent(
         targetKeys.has(`${st.agent}:${st.parentSessionId}`))
     if (isTarget || isDirectChild) {
       hotSet.add(st)
-      queue.push(st)
+      parentQueue.push(st)
+      childQueue.push(st)
+    }
+  }
+  // Walk descendant subagent chains (with cycle guard) so deep active subagents elevate the polled parent
+  const visitedChildKeys = new Set<string>()
+  while (childQueue.length > 0) {
+    const cur = childQueue.pop()!
+    const curKey = `${cur.agent}:${cur.sessionId}`
+    if (visitedChildKeys.has(curKey)) continue
+    visitedChildKeys.add(curKey)
+    const children = childrenByParentKey.get(curKey)
+    if (!children) continue
+    for (const child of children) {
+      if (!hotSet.has(child)) {
+        hotSet.add(child)
+        parentQueue.push(child)
+        childQueue.push(child)
+      }
     }
   }
   // Walk ancestor parentSessionId chains (with cycle guard) so subagent provenance inheritance
   // matches full dashboard snapshots even when the parent session was last updated >6h ago.
   const visitedParentKeys = new Set<string>()
-  while (queue.length > 0) {
-    const cur = queue.pop()!
+  while (parentQueue.length > 0) {
+    const cur = parentQueue.pop()!
     const pKey = parentSessionKey(cur.agent, cur.parentSessionId)
     if (!pKey || visitedParentKeys.has(pKey)) continue
     visitedParentKeys.add(pKey)
@@ -3636,18 +3742,19 @@ export function pollSingleLiveAgent(
     for (const parent of parents) {
       if (!hotSet.has(parent)) {
         hotSet.add(parent)
-        queue.push(parent)
+        parentQueue.push(parent)
       }
     }
   }
   const hotRaw = Array.from(hotSet)
   const indexedWorkspaces = indexKnownWorkspaces(runtime.knownWorkspaces ?? [])
+  const liveByKey = indexLiveAgents(runtime.liveAgents)
   const enrichedAll = enrichSessions(
     hotRaw,
     journal,
     pricing,
     indexedWorkspaces,
-    indexLiveAgents(runtime.liveAgents),
+    liveByKey,
     hotRaw,
     {
       botByWorkspacePath: runtime.botByWorkspacePath,
@@ -3657,7 +3764,7 @@ export function pollSingleLiveAgent(
     }
   )
   const focusedPathNorm = normalizeFsPath(runtime.focusedPath)
-  const activeParents = buildActiveParentIndex(enrichedAll, now)
+  const activeParents = buildActiveParentIndex(enrichedAll, now, liveByKey)
   const liveCards = buildLiveAgentCards({
     userSessions: enrichedAll,
     journal,
@@ -3687,6 +3794,7 @@ export function pollSingleLiveAgent(
   const activeBgTasks = getActiveBackgroundTasks(fallback.state, null, now)
   const isWorking = state === 'working'
   if (
+    state !== 'blocked' &&
     hasActiveChildInIndex(
       activeParents,
       fallback.state.agent,
